@@ -123,6 +123,14 @@ class AdapterParityTests:
         card = dict(close_id='receipt', profile='方案甲', side='internal', outcome='sl',
                     tp='接近 1 單結束', sl='接近 5 單結束', balance_status='pending')
         self.w.close_history.upsert(card)
+        # 本交易日 by Taiwan time, as the cards are dated: on a UTC machine
+        # (GitHub) the local clock gave another day between 23:00 and 07:00 UTC.
+        from datetime import datetime, timedelta, timezone
+        from trading_helper.trading_day import trading_day_key
+        today = trading_day_key(datetime.now(timezone(timedelta(hours=8))))[0]
+        day = patch.object(self.w, '_trading_day_now', return_value=today)
+        day.start()
+        self.addCleanup(day.stop)
         query = dict(tab='close', profile='', offset=0, limit=25)
         before = self.controller._history_page(query)
         self.assertEqual(before['total'], 1)
