@@ -15,17 +15,80 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position
+from .products import INDEX_PRODUCTS, index_name_matches, index_product
 from .test_mode import effective_test_symbol
-from .phase_timing_report import timed_call
-from .windows import AutomationError, WindowInfo, WindowController
-from .uia_inventory import fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID
+from .phase_timing_report import timed_call, timed_phase
+from .windows import AutomationError, MODIFY_RETYPES, WindowInfo, WindowController
+from .uia_inventory import (
+    fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, SYMBOL_DESCRIPTION_ID,
+)
 
 CTRADER_DESCRIPTIONS = {
     "GOLD": "Gold vs US Dollar", "XAUUSD": "Gold vs US Dollar",
     "XAGUSD": "Silver vs US Dollar", "SILVER": "Silver vs US Dollar",
     "EURUSD": "Euro vs US Dollar", "BTCUSD": "Bitcoin vs US Dollar",
     "ETHUSD": "Ethereum vs US Dollar",
+    # Indices: GooeyTrade's own full names (another broker's name is
+    # confirmed once by its keywords and remembered per 方案).
+    **{code: product.ctrader_description
+       for code, product in INDEX_PRODUCTS.items()
+       if product.ctrader_description},
 }
+
+
+# What a cTrader window showed lately (account number, how many positions),
+# by window handle - from any read, e.g. the 15 s background close list.
+# Only used to decide the ORDER of steps (bring cTrader to the front first:
+# a background cTrader answers screen reads several times slower); every
+# action still re-reads the account fresh before it clicks or types.
+RECENT_SECONDS = 60.0
+_RECENT_CTRADER: dict = {}
+
+
+def _digits(text) -> str:
+    return "".join(ch for ch in str(text or "") if ch.isdigit())
+
+
+def remember_ctrader(handle, **values) -> None:
+    try:
+        handle = int(handle)
+    except (TypeError, ValueError):
+        return
+    if not handle:
+        return
+    now = time.monotonic()
+    entry = _RECENT_CTRADER.setdefault(handle, {})
+    for key, value in values.items():
+        entry[key] = (value, now)
+    if "account" in values:
+        from .windows import note_display_account
+        note_display_account(handle, values["account"])
+
+
+def recent_ctrader(handle, key, max_age=RECENT_SECONDS):
+    """The value read lately for this window, None when unknown / too old."""
+    try:
+        value, at = _RECENT_CTRADER.get(int(handle), {})[key]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if 0 <= time.monotonic() - at <= max_age else None
+
+
+def recent_account(handle):
+    """The account seen on this cTrader window within a minute, by any read."""
+    from .windows import recent_display_account
+    return recent_ctrader(handle, "account") or recent_display_account(handle, RECENT_SECONDS)
+
+
+def recent_ctrader_has_position(handle, expected_account) -> bool:
+    """Seen lately: this window shows the bound account AND holds a position."""
+    expected = _digits(expected_account)
+    return bool(expected and recent_ctrader(handle, "account") == expected
+                and (recent_ctrader(handle, "positions") or 0) > 0)
+
+
+class WrongProductError(AutomationError):
+    """The platform shows another product: LAB can switch it, then check again."""
 
 
 class DemoUiBrokerPort:
@@ -94,10 +157,27 @@ class DemoUiBrokerPort:
 
     def _fresh_form_controls(self, window):
         from pywinauto import Desktop
-        description = CTRADER_DESCRIPTIONS.get(self._test_symbol_override or self._expected_symbol)
+        symbol = self._test_symbol_override or self._expected_symbol
+        description = CTRADER_DESCRIPTIONS.get(symbol)
+        text_ids = (ACCOUNT_ID,)
+        if index_product(symbol) is not None:
+            # An index's full name differs per broker: read the name box.
+            text_ids += (SYMBOL_DESCRIPTION_ID,)
         return fresh_controls(Desktop(backend='uia').window(handle=window.handle),
-                              text_ids=(ACCOUNT_ID,), text_names=(description,),
+                              text_ids=text_ids, text_names=(description,),
                               button_ids=(PLACE_ORDER_ID,))
+
+    def _learned_name(self, platform, role, symbol) -> str:
+        reader = getattr(self.automation, "learned_ctrader", None)
+        if reader is None:
+            return ""
+        value = reader("name", platform, role, symbol)
+        return value if isinstance(value, str) else ""
+
+    def _learn_name(self, platform, role, symbol, name) -> None:
+        writer = getattr(self.automation, "learn_ctrader", None)
+        if writer is not None:
+            writer("name", platform, role, symbol, name)
 
     def set_expected_accounts(
         self, accounts: dict[tuple[str,str],DemoAccount]
@@ -138,23 +218,15 @@ class DemoUiBrokerPort:
         # test ticker for the spreadsheet symbol, while still requiring the
         # live order pane to match that ticker.
         if "MT5" in platform.upper():
-            title=str(win.title or "").upper()
-            accepted=(
-                ("XAUUSD",) if verification_symbol in ("GOLD","XAUUSD")
-                else ("XAGUSD",) if verification_symbol in ("SILVER","XAGUSD")
-                else (verification_symbol,)
-            )
-            if not any(
-                re.search(r"(?<![A-Z])"+re.escape(s)+r"(?![A-Z])",title)
-                for s in accepted
-            ):
-                raise AutomationError(
+            if not self.mt5_symbol_matcher(verification_symbol)(win.title):
+                raise WrongProductError(
                     f"MT5 訂單商品與試算表 {expected} 未核對成功。"
                 )
             return
         from pywinauto import Desktop
         wanted=CTRADER_DESCRIPTIONS.get(verification_symbol)
-        if not wanted:
+        index=index_product(verification_symbol)
+        if not wanted and index is None:
             raise AutomationError(
                 f"cTrader 尚未驗證 {verification_symbol} 商品描述欄位，拒絕送單。"
             )
@@ -163,19 +235,145 @@ class DemoUiBrokerPort:
             controls=info.descendants(control_type="Text")
         else:
             controls=_controls
-        matches=[
-            item for item in controls
+        if index is None:
+            matches=[
+                item for item in controls
+                if str(item.element_info.control_type)=="Text"
+                and str(item.element_info.automation_id).endswith(
+                    "SymbolQuickInfoTemplates__TextBlock_Description_AId"
+                ) and item.is_visible() and str(item.window_text()).strip()==wanted
+                and item.rectangle().left>=1400
+                and 145<=item.rectangle().top<=280
+            ]
+            if len(matches)!=1:
+                self._raise_if_panel_moved(controls)
+                self._seen(platform,role,win,"")
+                raise WrongProductError(
+                    f"cTrader 目前開單商品不是唯一的 {wanted}，禁止送單。"
+                )
+            self._seen(platform,role,win,verification_symbol)
+            return
+        names=[
+            str(item.window_text()).strip() for item in controls
             if str(item.element_info.control_type)=="Text"
             and str(item.element_info.automation_id).endswith(
                 "SymbolQuickInfoTemplates__TextBlock_Description_AId"
-            ) and item.is_visible() and str(item.window_text()).strip()==wanted
+            ) and item.is_visible()
             and item.rectangle().left>=1400
             and 145<=item.rectangle().top<=280
         ]
-        if len(matches)!=1:
-            raise AutomationError(
-                f"cTrader 目前開單商品不是唯一的 {wanted}，禁止送單。"
+        # Index: GooeyTrade's own name, a name this 方案 confirmed before,
+        # or - the first time - a name that plainly says this index.
+        accepted={name for name in (
+            wanted, self._learned_name(platform,role,verification_symbol)
+        ) if name}
+        if sum(1 for name in names if name in accepted)==1:
+            self._seen(platform,role,win,verification_symbol)
+            return
+        shown=[name for name in names if name]
+        if len(shown)==1 and index_name_matches(index,shown[0]):
+            self._learn_name(platform,role,verification_symbol,shown[0])
+            self.log(
+                f"cTrader 商品名稱「{shown[0]}」第一次出現，判定是 "
+                f"{index.label}，已記到這個方案。"
             )
+            self._seen(platform,role,win,verification_symbol)
+            return
+        if not shown:
+            self._raise_if_panel_moved(controls)
+        seen=f"「{shown[0]}」" if len(shown)==1 else ""
+        self._seen(platform,role,win,"")
+        raise WrongProductError(
+            f"cTrader 目前開單商品{seen}不是 {index.label}，禁止送單。"
+        )
+
+    def _seen(self, platform, role, win, symbol) -> None:
+        """Which product this cTrader window's order panel showed at its last
+        check ("" = another one): the fill skips the extra check before
+        typing while nothing changed; the check at Send stays."""
+        seen=getattr(self.automation,"product_seen",None)
+        if isinstance(seen,dict):
+            seen[(platform,role)]=(getattr(win,"handle",None),symbol)
+
+    @staticmethod
+    def mt5_symbol_matcher(verification_symbol):
+        """text -> does it name this product (an MT5 order title, or a
+        chart's product 「XAUUSD+」)."""
+        index=index_product(verification_symbol)
+        accepted=(
+            ("XAUUSD",) if verification_symbol in ("GOLD","XAUUSD")
+            else ("XAGUSD",) if verification_symbol in ("SILVER","XAGUSD")
+            else index.aliases if index is not None
+            else (verification_symbol,)
+        )
+        # Index codes end in digits: NAS100 must not match NAS1000.
+        tail=r"(?![A-Z0-9])" if index is not None else r"(?![A-Z])"
+        patterns=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in accepted]
+        return lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+
+    def switch_symbol(self):
+        """The product this fill must show, for switching; "" when the
+        product check is off (LAB holiday test) - then nothing is switched."""
+        if self._skip_symbol_check_for_test:
+            return ""
+        return self._test_symbol_override or self._expected_symbol
+
+    def ctrader_symbol_codes(self, platform, role, symbol):
+        """What to type in cTrader's product search, in order: the code this
+        方案 picked before, then the usual codes (IC: JP225, Lark: JPN225)."""
+        index=index_product(symbol)
+        usual=(("XAUUSD",) if symbol in ("GOLD","XAUUSD")
+               else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
+               else index.aliases if index is not None else (symbol,))
+        reader=getattr(self.automation,"learned_ctrader",None)
+        learned=reader("code",platform,role,symbol) if reader is not None else ""
+        codes=[]
+        for code in (learned,*usual):
+            code=str(code or "").strip().upper()
+            if code and code not in codes:
+                codes.append(code)
+        return codes
+
+    def wrong_mt5_order_dialogs(self, platform, role):
+        """MT5 order windows of this account that show another product."""
+        profile,main=self._bound(platform,role)
+        wrong=[]
+        for candidate in self.automation.windows.list_windows():
+            if candidate.handle==main.handle or not re.match(
+                r"^(?:Order|訂單|订单)\s*[:：]\s*",str(candidate.title or ""),re.IGNORECASE):
+                continue
+            if not self._mt5_owned_order_dialog(main.handle,candidate.handle):
+                continue
+            try:
+                self._verify_instrument(platform,role,candidate)
+            except WrongProductError:
+                wrong.append(candidate)
+            except AutomationError:
+                continue
+        return main,wrong
+
+    @staticmethod
+    def _raise_if_panel_moved(controls) -> None:
+        """The name box IS there, just not where the order panel's top puts
+        it (the panel was scrolled): say so instead of 'wrong product'."""
+        for item in controls:
+            try:
+                if (str(item.element_info.control_type)=="Text"
+                        and str(item.element_info.automation_id).endswith(
+                            "SymbolQuickInfoTemplates__TextBlock_Description_AId")
+                        and item.is_visible()
+                        and str(item.window_text()).strip()
+                        and item.rectangle().left>=1400
+                        and not 145<=item.rectangle().top<=280):
+                    break
+            except Exception:
+                continue
+        else:
+            return
+        raise AutomationError(
+            "cTrader 右邊下單面板的位置跟校準時不一樣（可能被往下捲了），"
+            "看不到商品名稱；已停止，未送單。請把下單面板捲回最上面再試。"
+        )
 
     def _bind_verified_account(
         self, platform: str, role: str, account: DemoAccount
@@ -196,16 +394,44 @@ class DemoUiBrokerPort:
         self._account_binding[key]=account
         return account
 
+    def put_back_minimized(self):
+        """Re-minimize every window restore_minimized opened for a read."""
+        for handle in self.__dict__.pop("_restored_for_reading", []):
+            try:
+                self.automation.windows.minimize_quietly(handle)
+            except Exception:
+                pass
+
     def _bound(self, platform, role):
         profile=self.automation.config["platforms"][platform]
         pattern=profile["window_title"][role]
         account=profile.get("account_number",{}).get(role,"")
         account_options={"expected_account":account} if account else {}
+        if (getattr(self, "view_only", False)
+                and isinstance(self.automation.windows, WindowController)):
+            # Read-only checks never restore or maximize either platform.
+            # The bound account is checked even with one window open.
+            window=self.automation.windows.find_broker_main_for_display(
+                pattern,platform=platform,**account_options,
+            )
+            if "MT5" not in platform.upper() and self.automation.windows.is_minimized(window.handle):
+                if not getattr(self, "restore_minimized", False):
+                    raise AutomationError("cTrader 縮小中，略過這次讀取。")
+                # A check that must not be skipped (close confirmation, next
+                # SL): show it without focus, read, then minimize it again.
+                window=self.automation.windows.show_for_reading(window)
+                self.__dict__.setdefault("_restored_for_reading", []).append(window.handle)
+            return profile,window
         if (platform in ("cTrader", "GooeyTrade")
                 and isinstance(self.automation.windows, WindowController)):
             # Production entrypoints all share WindowController's
             # calibrated MAIN HWND resolver. Fake adapters keep the older
             # shape to preserve offline compatibility without OS windows.
+            # The fill's first check may pick the window by an account seen
+            # lately: the fill re-checks it fresh, in front, before typing.
+            if (account and getattr(self,"prefer_recent_account",False)
+                    and profile.get("points",{}).get("account_number")):
+                account_options["known_account"]=recent_account
             return profile,self.automation.windows.find_calibrated_main(
                 pattern,profile.get("points",{}).get("lot_input",{}),
                 platform=platform,**account_options,
@@ -311,6 +537,38 @@ class DemoUiBrokerPort:
         if text in ("sell","short","賣出","空"):return "SELL"
         raise AutomationError(f"持倉方向無法可靠辨識：{raw!r}")
 
+    def ctrader_to_front(self, platform: str, role: str) -> None:
+        """One-side entry: put the bound cTrader in front BEFORE its account /
+        position checks. A background cTrader answers each read in seconds
+        (seen: 26 s for the account alone, nothing on screen meanwhile), one
+        in front in a moment. The window is picked by the account seen on it
+        lately, like a fill; the account is read fresh right after, and the
+        fill checks it again before typing. Last seen with another account,
+        or Windows refuses the switch: the checks simply run as before."""
+        if ("MT5" in platform.upper()
+                or not isinstance(self.automation.windows, WindowController)):
+            return
+        profile=self.automation.config["platforms"][platform]
+        points=profile.get("points",{})
+        account=profile.get("account_number",{}).get(role,"")
+        if not account or not points.get("account_number") or not points.get("lot_input"):
+            return          # the fill could not re-check the account in front
+        from .windows import ACCOUNT_HINT_SECONDS, EmergencyStopped, recent_display_account
+        seen=lambda handle: recent_display_account(handle,ACCOUNT_HINT_SECONDS)
+        window=self.automation.windows.find_calibrated_main(
+            profile["window_title"][role],points["lot_input"],
+            platform=platform,expected_account=account,known_account=seen,
+        )
+        if seen(window.handle) not in (None,_digits(account)):
+            return          # the only cTrader open shows another account
+        try:
+            with timed_phase("cTrader 先切到前景",platform=platform,role=role):
+                self.automation.windows.focus(window)
+        except EmergencyStopped:
+            raise
+        except AutomationError as exc:
+            self.log(f"cTrader 沒有先切到前景（{exc}），照原本順序核對。")
+
     def inspect_account(
         self, platform: str, role: str, *, _controls=None, _window=None
     ) -> DemoAccount:
@@ -319,6 +577,16 @@ class DemoUiBrokerPort:
         else:
             window=_window
         title=str(window.title or "")
+        if "MT5" not in platform.upper():
+            self._last_ctrader_handle=getattr(window,"handle",None)
+            recent=(recent_account(self._last_ctrader_handle)
+                    if getattr(self,"prefer_recent_account",False) else None)
+            if recent:
+                # Read moments ago (e.g. by the background close list): no
+                # slow read of a background window; the fill re-checks the
+                # account fresh, in front, before typing anything.
+                return self._bind_verified_account(
+                    platform,role,DemoAccount(platform,recent,"",None,True))
         if "MT5" in platform.upper():
             m=re.search(r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
                         title,re.IGNORECASE)
@@ -359,6 +627,7 @@ class DemoUiBrokerPort:
                     if not number.isdigit() or len(number)<5:
                         incomplete_reason="帳號文字尚未完整讀到"
                     else:
+                        remember_ctrader(window.handle,account=number)
                         return self._bind_verified_account(
                             platform,role,
                             DemoAccount(
@@ -385,12 +654,71 @@ class DemoUiBrokerPort:
     def _ctrader_grid(self, platform, role):
         from pywinauto import Desktop
         _,win=self._bound(platform,role)
-        root=Desktop(backend="uia").window(handle=win.handle)
-        grids=[g for g in root.descendants(control_type="DataGrid") if
-               g.is_visible() and
-               str(g.element_info.automation_id)=="PositionListDataGrid_AId"]
+        def visible_grids():
+            root=Desktop(backend="uia").window(handle=win.handle)
+            return [g for g in root.descendants(control_type="DataGrid") if
+                    g.is_visible() and
+                    str(g.element_info.automation_id)=="PositionListDataGrid_AId"]
+        grids=visible_grids()
+        if (not grids and getattr(self,"view_only",False)
+                and getattr(self,"restore_minimized",False)
+                and self._ctrader_nothing_to_close(platform,role)):
+            # No position at all: cTrader shows no Positions list. Do not
+            # flip its Orders / Positions tabs for nothing (after a 方案
+            # switch that looked like LAB taking cTrader over, and the slow
+            # re-reads below kept LAB busy).
+            raise AutomationError("cTrader 沒有持倉（全部平倉按鈕顯示 Nothing to close）。")
+        if (not grids and getattr(self,"view_only",False)
+                and getattr(self,"restore_minimized",False)):
+            # A check that must not be skipped (close confirmation, next SL)
+            # while cTrader shows History / Orders: select the Positions tab
+            # (a tab select only, no focus), then read again. Just restored
+            # from minimized, Positions may already be selected but its list
+            # not rebuilt: Orders -> Positions once forces it. Tabs found
+            # before the window was minimized can be stale: look them up again.
+            for _attempt in range(2):
+                try:
+                    tabs=self.find_ctrader_tabs(win.handle)
+                    if tabs is None:
+                        time.sleep(0.5)
+                        continue
+                    from .windows import note_window_touch
+                    note_window_touch(f"cTrader 切 Orders→Positions 分頁來唯讀（{win.handle}）")
+                    tabs[0].select()
+                    time.sleep(0.3)
+                    tabs[1].select()
+                    # At most about 3 s: each look at a background cTrader
+                    # can itself take seconds (was 12 looks: up to a minute).
+                    waited=time.monotonic()+3.0
+                    while time.monotonic()<waited:
+                        time.sleep(0.25)
+                        grids=visible_grids()
+                        if grids:break
+                    if grids:break
+                except Exception:
+                    pass
+                type(self)._ctrader_tabs.pop(int(win.handle),None)
+        if len(grids)!=1 and getattr(self,"view_only",False):
+            raise AutomationError(f"cTrader 持倉分頁未確認（{len(grids)} 個可見清單），略過這次唯讀檢查。")
         if len(grids)!=1:
-            raise AutomationError("cTrader Positions 清單不唯一或未顯示。")
+            # Entry preflight runs BEFORE fill restores the platform. A tab
+            # toggle on a minimized/background window may expose no grid.
+            # Restore this exact bound window first; never touch order controls.
+            windows=getattr(self.automation,"windows",None)
+            emergency=getattr(self.automation,"emergency",None)
+            if emergency is not None:emergency.guard()
+            if windows is not None:
+                self.log(f"cTrader {role} 持倉預檢：可見清單 {len(grids)}，先啟用綁定視窗並重讀 Positions。")
+                windows.focus(win)
+            self.refresh_ctrader_positions_tab(win)
+            for attempt in range(3):
+                if emergency is not None:emergency.guard()
+                grids=visible_grids()
+                if len(grids)==1:break
+                if attempt<2:time.sleep(0.12)
+        if len(grids)!=1:
+            raise AutomationError(f"cTrader Positions 持倉清單未確認（{len(grids)} 個可見清單）。"
+                                  "請確認該平台的 Positions 持倉面板已展開，再核對實際持倉。")
         return grids[0]
 
     _ctrader_tabs: dict = {}
@@ -429,7 +757,17 @@ class DemoUiBrokerPort:
         for gap,settle in ((0.12,0.0),(0.5,1.0)):
             try:
                 tabs=self.find_ctrader_tabs(handle)
+                # Just restored / maximized: cTrader may not have built its
+                # bottom panel yet. Wait up to 2.5 s for the tabs instead of
+                # giving up without switching.
+                waited=time.monotonic()+2.5
+                while tabs is None and time.monotonic()<waited:
+                    if self._ctrader_grid_readable(handle):
+                        return
+                    time.sleep(0.3)
+                    tabs=self.find_ctrader_tabs(handle)
                 if tabs is None:
+                    self.log("cTrader 找不到 Orders／Positions 分頁（等了 2.5 秒）。")
                     break
                 orders,positions=tabs
                 orders.select()
@@ -465,8 +803,28 @@ class DemoUiBrokerPort:
         except Exception:
             return False
 
+    def _ctrader_nothing_to_close(self, platform, role) -> bool:
+        """READ ONLY: the bound account's close-all button says it has no
+        position at all ('Nothing to close'). False when unsure."""
+        try:
+            from .bulk_close_calibration import ctrader_close_all_state
+            from .close_both import NOTHING_TO_CLOSE
+            _,win=self._bound(platform,role)
+            rect,caption=ctrader_close_all_state(win)
+            return rect is not None and bool(NOTHING_TO_CLOSE.search(caption or ""))
+        except Exception:
+            return False
+
     def _ctrader_positions(self, platform, role, account):
-        grid=self._ctrader_grid(platform,role)
+        try:
+            grid=self._ctrader_grid(platform,role)
+        except AutomationError:
+            # With no position at all cTrader shows no Positions list, only
+            # its close-all button says 'Nothing to close': a read-only check
+            # takes that as "none" (else a closed 單邊 position never ends).
+            if getattr(self,"view_only",False) and self._ctrader_nothing_to_close(platform,role):
+                return ()
+            raise
         rows=timed_call("cTrader持倉列讀取",self._ctrader_rows,grid,
                         platform=platform,role=role)
         if not rows:
@@ -474,19 +832,30 @@ class DemoUiBrokerPort:
         row_count=int(grid.iface_grid.CurrentRowCount)
         if row_count != len(rows):
             raise AutomationError("cTrader 持倉表在讀取中更新，請重新核對持倉。")
-        headers={}
-        for h in grid.descendants(control_type="HeaderItem"):
-            name=str(h.window_text()).strip().casefold()
-            if name in ("symbol","quantity","direction","entry price",
-                        "sl","tp","created (utc+0)"):
-                if name in headers:raise AutomationError(
-                    f"cTrader 持倉表欄名重複：{name}"
-                )
-                headers[name]=h.rectangle()
         required=("symbol","quantity","direction","entry price",
                   "sl","tp","created (utc+0)")
-        if any(k not in headers for k in required):
-            raise AutomationError("cTrader 持倉清單必要欄名缺失，拒絕辨識成交。")
+        def read_headers():
+            found_headers={}
+            for h in grid.descendants(control_type="HeaderItem"):
+                name=str(h.window_text()).strip().casefold()
+                if name in required:
+                    if name in found_headers:raise AutomationError(
+                        f"cTrader 持倉表欄名重複：{name}"
+                    )
+                    found_headers[name]=h.rectangle()
+            return found_headers
+        # Right after a new position appears cTrader may rebuild the list and
+        # briefly expose it without some column headers: re-read (read only)
+        # for up to ~1.5 s before refusing.
+        headers=read_headers()
+        deadline=time.monotonic()+1.5
+        while any(k not in headers for k in required) and time.monotonic()<deadline:
+            time.sleep(0.25)
+            headers=read_headers()
+        missing=[k for k in required if k not in headers]
+        if missing:
+            raise AutomationError(
+                "cTrader 持倉清單必要欄名缺失（"+"、".join(missing)+"），拒絕辨識成交。")
         found=[]
         for row in rows:
             rr=row.rectangle()
@@ -697,7 +1066,11 @@ class DemoUiBrokerPort:
             "SILVER":{"SILVER","XAGUSD"},
             "XAGUSD":{"SILVER","XAGUSD"},
         }
-        accepted=aliases.get(expected_symbol,{expected_symbol})
+        index=index_product(expected_symbol)
+        accepted=aliases.get(
+            expected_symbol,
+            set(index.aliases) if index is not None else {expected_symbol},
+        )
 
         def same_symbol(actual):
             actual=str(actual or "").strip().upper()
@@ -804,7 +1177,9 @@ class DemoUiBrokerPort:
                 terminal_path=terminal_path,
                 allow_pending_orders=allow_pending_orders,
             )
-        return self._ctrader_positions(platform,role,account)
+        positions=self._ctrader_positions(platform,role,account)
+        remember_ctrader(getattr(self,"_last_ctrader_handle",None),positions=len(positions))
+        return positions
 
     @staticmethod
     def _mt5_owned_order_dialog(main_handle: int, dialog_handle: int) -> bool:
@@ -1054,8 +1429,12 @@ class DemoUiBrokerPort:
         self.automation.fill(platform,role,instruction)
 
     def submit_once(
-        self,platform,role,direction,lot,key,submit_deadline=None
+        self,platform,role,direction,lot,key,submit_deadline=None,
+        before_click=None,dry_run=False,
     ):
+        """dry_run: every check below, but stop before the click (used right
+        after a countdown entry's fill, so a problem shows up at 填入, not at
+        zero). The real call still repeats all checks fresh."""
         verified_fills=getattr(self.automation,"_last_verified_fills",None)
         expected=(
             verified_fills.get((platform,role))
@@ -1194,6 +1573,8 @@ class DemoUiBrokerPort:
                 )
         timestamps["submit_target_verified"]=time.perf_counter()
         self.automation.emergency.guard()
+        if dry_run:
+            return
         if submit_deadline is not None:
             remaining=(submit_deadline-time.monotonic())*1000
             timestamps["deadline_remaining_ms"]=remaining
@@ -1203,6 +1584,15 @@ class DemoUiBrokerPort:
                 raise AutomationError(
                     "15 秒補進時限已過；已在送單前停止，未點擊送單鍵。"
                 )
+        if before_click is not None:
+            # Countdown entry: every fresh check above is done; wait here
+            # for zero (ESC / right-click / phone stop still cancel).
+            before_click()
+            self.automation.emergency.guard()
+        # 開始進場: from this click to the end the user can no longer stop it.
+        commit=getattr(self.automation.emergency,"commit",None)
+        if callable(commit):
+            commit()
         # The ONLY broker order submission click in this module.
         # Never retry it in case of timeout or uncertain acknowledgement.
         timestamps["click_started"]=time.perf_counter()
@@ -1298,6 +1688,11 @@ class DemoUiBrokerPort:
             raise AutomationError(
                 f"{pos.platform} 修改持倉前缺少校準：{', '.join(missing)}"
             )
+        if "MT5" in pos.platform.upper() and points.get("trade_tab"):
+            # 工具箱 may be on 歷史: the position row is only on 「交易」.
+            self.log("正在切到 MT5 交易分頁。")
+            self.automation.windows.click(win,points["trade_tab"])
+            getattr(self.automation.windows,"wait",time.sleep)(0.2)
         self.automation.windows.double_click(
             win,points["position_order_row"]
         )
@@ -1320,13 +1715,27 @@ class DemoUiBrokerPort:
         ):
             self.automation.emergency.guard()
             text=str(value)
-            self.automation.windows.click_and_type(
-                modify,points[key],text
-            )
-            readback=self.automation.windows.read_edit_value(
-                modify,points[key]
-            )
-            actual=self.automation._normalize_numeric_input(readback,value)
+
+            def type_and_read():
+                self.automation.windows.click_and_type(
+                    modify,points[key],text
+                )
+                read=self.automation.windows.read_edit_value(
+                    modify,points[key]
+                )
+                return read,self.automation._normalize_numeric_input(read,value)
+
+            readback,actual=type_and_read()
+            for _ in range(MODIFY_RETYPES):
+                if actual==value:
+                    break
+                # The typing did not land (the box still shows the old
+                # price). Nothing is sent before it reads back right, so
+                # filling the box again is safe; the order is not resent.
+                self.log(f"{key} 讀回 {readback}，應為 {value}；重新輸入。")
+                getattr(self.automation.windows,"wait",time.sleep)(0.3)
+                with timed_phase("改單價格重新輸入",platform=pos.platform,role=role):
+                    readback,actual=type_and_read()
             if actual!=value:
                 raise AutomationError(
                     f"{key} 修改框讀回 {readback} 與目標 {value} 不符，"

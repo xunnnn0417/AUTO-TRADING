@@ -119,7 +119,7 @@ class FastPairTimingTests(unittest.TestCase):
     def test_fill_both_reports_each_side_elapsed_time(self):
         fake=SimpleNamespace(
             automation=SimpleNamespace(fill=MagicMock()),
-            _require_instruction=MagicMock(return_value=instruction()),
+            _entry_sl_ready=lambda:True, _require_instruction=MagicMock(return_value=instruction()),
             log=MagicMock()
         )
         TradingHelperApp._fill_both_task(

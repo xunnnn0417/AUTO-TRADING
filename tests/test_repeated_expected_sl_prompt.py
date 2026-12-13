@@ -55,20 +55,36 @@ class RepeatedExpectedSlPromptTests(unittest.TestCase):
         self.assertIn("-8.35", prompt.call_args.args[2])
         self.assertIn("手數", prompt.call_args.args[2])
 
-    def test_auto_adjust_option_replaces_without_asking(self):
+    def test_auto_adjust_option_is_already_prepared_before_entry(self):
         self.ui.auto_adjust_repeat_sl = QCheckBox()
         self.addCleanup(self.ui.auto_adjust_repeat_sl.close)
         self.ui.auto_adjust_repeat_sl.setChecked(True)
         self.ui.log = MagicMock()
+        # Prepared after the close: no question.
+        self.ui._close_followup_card = lambda: {"next_sl_status": "unchanged"}
         with patch("trading_helper.gui.choose_repeat_adjustment",
                    return_value=Decimal("-9.12")),              patch("trading_helper.gui.QMessageBox.question") as prompt:
             adjusted, did_adjust = TradingHelperApp._maybe_adjust_repeated_expected_sl(
                 self.ui, self.item, roles=("internal", "external"), dirty=(),
             )
         prompt.assert_not_called()
-        self.assertTrue(did_adjust)
-        self.assertEqual(adjusted.expected_sl_points, Decimal("-9.12"))
-        self.ui.log.assert_called_once()
+        self.assertFalse(did_adjust)
+        self.assertIs(adjusted,self.item)
+        self.ui.log.assert_not_called()
+
+    def test_auto_adjust_not_prepared_asks_as_before(self):
+        # e.g. the helper was closed when the position closed: no new SL was
+        # prepared, so the same SL must not repeat silently.
+        self.ui.auto_adjust_repeat_sl = QCheckBox()
+        self.addCleanup(self.ui.auto_adjust_repeat_sl.close)
+        self.ui.auto_adjust_repeat_sl.setChecked(True)
+        self.ui._close_followup_card = lambda: None
+        with patch("trading_helper.gui.choose_repeat_adjustment",
+                   return_value=Decimal("-9.12")), \
+             patch("trading_helper.gui.QMessageBox.question", return_value=QMessageBox.No) as prompt:
+            TradingHelperApp._maybe_adjust_repeated_expected_sl(
+                self.ui, self.item, roles=("internal", "external"), dirty=())
+        prompt.assert_called_once()
 
     def test_same_cell_percent_alias_does_not_suppress_repeat_prompt(self):
         item = replace(self.item, expected_sl_percent=Decimal("-8.59"))
@@ -96,21 +112,12 @@ class RepeatedExpectedSlPromptTests(unittest.TestCase):
         self.assertEqual(adjusted.expected_sl_points, Decimal("-9.12"))
         prompt.assert_called_once()
 
-    def test_does_not_prompt_if_input_changed_or_single_side_fill(self):
-        with patch("trading_helper.gui.QMessageBox.question") as prompt:
-            same, changed = TradingHelperApp._maybe_adjust_repeated_expected_sl(
-                self.ui, self.item, roles=("internal", "external"),
-                dirty=("expected_sl_combined",),
-            )
-            single_item, single_changed = TradingHelperApp._maybe_adjust_repeated_expected_sl(
-                self.ui, self.item, roles=("internal",),
-                dirty=(),
-            )
-        self.assertIs(same, self.item)
-        self.assertIs(single_item, self.item)
-        self.assertFalse(changed)
-        self.assertFalse(single_changed)
-        prompt.assert_not_called()
+    def test_custom_input_does_not_prompt_but_single_side_uses_same_rule(self):
+        with patch("trading_helper.gui.QMessageBox.question", return_value=QMessageBox.No) as prompt:
+            same,changed=TradingHelperApp._maybe_adjust_repeated_expected_sl(self.ui,self.item,roles=("internal",),dirty=("expected_sl_combined",))
+            self.assertIs(same,self.item);self.assertFalse(changed);prompt.assert_not_called()
+            TradingHelperApp._maybe_adjust_repeated_expected_sl(self.ui,self.item,roles=("internal",),dirty=())
+            prompt.assert_called_once()
 
     def test_fill_only_does_not_change_repeated_stop_when_auto_entry_is_off(self):
         self.ui.auto_entry_on_fill_both.setChecked(False)
@@ -127,6 +134,7 @@ class RepeatedExpectedSlPromptTests(unittest.TestCase):
         prompt.assert_not_called()
 
     def test_only_successful_result_remembers_the_last_points(self):
+        self.ui._profile_config=lambda name:self.ui.store.data
         self.ui.instruction = self.item
         self.ui.save_config = MagicMock()
         saved = TradingHelperApp._expected_sl_repeat_signature(
@@ -169,7 +177,8 @@ class WidenedSlWarningTests(unittest.TestCase):
             _expected_sl_warning_values=lambda: (Decimal("-6.70"), Decimal("-6")),
             expected_sl_warning_badge=MagicMock(), parameter_inputs={"expected_sl_combined": field},
             _fill_confirmed_text={"expected_sl_combined": "-6"}, parameter_update_button=button,
-            log=lambda _t: None)
+            log=lambda _t: None,
+            _expected_sl_message=TradingHelperApp._expected_sl_message)
         return ui, field, clicks
 
     def test_accepting_the_suggestion_fills_it_and_presses_update(self):
@@ -177,7 +186,9 @@ class WidenedSlWarningTests(unittest.TestCase):
         with patch("trading_helper.gui.choose_widened_sl", return_value=Decimal("-7.43")), \
              patch("trading_helper.gui.QMessageBox.question", return_value=QMessageBox.Yes) as prompt:
             TradingHelperApp._show_expected_sl_warning(ui)
-        self.assertIn("-8.20", prompt.call_args.args[2])
+        # Same short text as 填入兩邊: no random range in brackets.
+        self.assertIn("建議改為 -7.43 點。", prompt.call_args.args[2])
+        self.assertNotIn("隨機", prompt.call_args.args[2])
         self.assertEqual(prompt.call_args.kwargs["yes_text"], "改為 -7.43 並更新")
         self.assertEqual(field.text(), "-7.43")
         self.assertEqual(clicks, [1])

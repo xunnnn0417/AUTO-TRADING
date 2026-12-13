@@ -31,6 +31,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda _self:None):
             self.w=gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.w.internal_platform.setCurrentText("cTrader")
+            self.w.external_platform.setCurrentText("MT5")
         self.w.show()
         self.qtapp.processEvents()
 
@@ -341,13 +344,61 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         with patch.object(self.w.windows,"foreground_top_level_window",
                           side_effect=RuntimeError("模擬擷取失敗")), \
              patch.object(gui.time,"sleep",return_value=None), \
-             patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()):
+             patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()), \
+             patch.object(self.w,"_wait_for_clicked_window",
+                          side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
             box.findChild(QPushButton,"windowBindingChangeButton").click()
             self.qtapp.processEvents()
         self.assertTrue(bool(box.windowFlags() & Qt.WindowStaysOnTopHint))
         self.assertIn("未完成",box.windowTitle())
         self.assertIn("未更改",box.findChild(QLabel,"windowBindingResultLabel").text())
         box.close()
+
+    def test_binding_waits_for_a_click_on_another_window(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from trading_helper import mouse_guard
+        clicks = iter([False, True, True, False])       # press ... release
+        target = SimpleNamespace(handle=901, title="cTrader")
+        hints = []
+        self.w.signals.operation_hint_text.connect(hints.append)
+        with patch.object(gui, "_left_button_down", side_effect=lambda: next(clicks, False)),              patch.object(mouse_guard, "PhysicalMouseGuard", lambda *a, **k: nullcontext()),              patch.object(self.w.windows, "foreground_top_level_window", return_value=target),              patch("trading_helper.gui.process_id_for_window", return_value=123),              patch("trading_helper.gui.os.getpid", return_value=456),              patch.object(gui.time, "sleep", return_value=None):
+            self.assertIs(self.w._wait_for_clicked_window("場內", "cTrader"), target)
+        self.assertIn("按 ESC 或右鍵取消", hints[-1])
+
+    def test_binding_hides_its_panel_and_cancel_keeps_the_old_binding(self):
+        from PySide6.QtWidgets import QLabel
+        from trading_helper.windows import EmergencyStopped
+        self.w._save_bound_window("MT5","external","saved-rule")
+        self.w.bind_role_window("external")
+        box=self.w._window_binding_dialog
+        seen={}
+
+        def start(name, task, **kw):
+            seen.update(kw, visible=box.isVisible())
+            task()
+        with patch.object(self.w,"_wait_for_clicked_window",side_effect=EmergencyStopped("ESC")),              patch.object(self.w,"_start",side_effect=start):
+            box.findChild(QPushButton,"windowBindingChangeButton").click()
+            self.qtapp.processEvents()
+        self.assertFalse(seen["visible"])                 # panel out of the way
+        self.assertTrue(seen["hide_during"])              # main window too
+        self.assertEqual(self.w.store.data["platforms"]["MT5"]["window_title"]["external"],
+                         "saved-rule")
+        self.assertIn("已取消，原綁定不變",
+                      box.findChild(QLabel,"windowBindingResultLabel").text())
+        box.close()
+
+    def test_switching_profile_closes_the_binding_window(self):
+        self.w.bind_role_window("external")
+        box = self.w._window_binding_dialog
+        self.assertTrue(box.isVisible())
+        import copy
+        profiles = self.w.profiles.data["profiles"]
+        profiles["另一個方案"] = copy.deepcopy(profiles[self.w.profiles.active_name])
+        with patch.object(self.w, "read_sheet"):
+            self.w.switch_profile("另一個方案")
+        self.assertFalse(box.isVisible())
+        self.assertIsNone(self.w._window_binding_dialog)
 
     def test_simulated_window_capture_changes_binding_only(self):
         from types import SimpleNamespace
@@ -359,6 +410,8 @@ class CompactFollowUpControlsTests(unittest.TestCase):
                           return_value=SimpleNamespace(title="ICMarkets Terminal - 7777")), \
              patch.object(gui.time,"sleep",return_value=None), \
              patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()), \
+             patch.object(self.w,"_wait_for_clicked_window",
+                          side_effect=lambda *a:self.w.windows.foreground_top_level_window()), \
              patch.object(gui.QMessageBox,"question") as ask:
             box.findChild(QPushButton,"windowBindingChangeButton").click()
             self.qtapp.processEvents()
@@ -389,7 +442,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
                    side_effect=lambda handle:123 if handle==901 else 456), \
              patch.object(gui.time,"sleep",return_value=None), \
              patch.object(self.w,"_start",
-                          side_effect=lambda name,task,**kw:task()):
+                          side_effect=lambda name,task,**kw:task()), \
+             patch.object(self.w,"_wait_for_clicked_window",
+                          side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
             panel.findChild(QPushButton,"windowBindingChangeButton").click()
             self.qtapp.processEvents()
             foreground.assert_called_once()
@@ -416,7 +471,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
              patch("trading_helper.gui.os.getpid",return_value=123), \
              patch.object(gui.time,"sleep",return_value=None), \
              patch.object(self.w,"_start",
-                          side_effect=lambda name,task,**kw:task()):
+                          side_effect=lambda name,task,**kw:task()), \
+             patch.object(self.w,"_wait_for_clicked_window",
+                          side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
             panel.findChild(QPushButton,"windowBindingChangeButton").click()
             self.qtapp.processEvents()
         self.assertEqual(self.w.store.data[
@@ -433,7 +490,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         with patch.object(self.w.windows,"foreground_top_level_window",
                           side_effect=RuntimeError("無效視窗")), \
              patch.object(gui.time,"sleep",return_value=None), \
-             patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()):
+             patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()), \
+             patch.object(self.w,"_wait_for_clicked_window",
+                          side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
             box.findChild(QPushButton,"windowBindingChangeButton").click()
             self.qtapp.processEvents()
         self.assertEqual(
@@ -454,7 +513,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
                  patch.object(self.w.windows,'read_ctrader_account',return_value='222222') as native, \
                  patch.object(gui,'process_id_for_window',return_value=123), \
                  patch.object(gui.time,'sleep',return_value=None), \
-                 patch.object(self.w,'_start',side_effect=lambda name,task,**kw:task()):
+                 patch.object(self.w,'_start',side_effect=lambda name,task,**kw:task()), \
+                 patch.object(self.w,'_wait_for_clicked_window',
+                              side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
                 panel.findChild(QPushButton,'windowBindingChangeButton').click()
                 self.qtapp.processEvents()
             native.assert_called_once()
@@ -474,7 +535,9 @@ class CompactFollowUpControlsTests(unittest.TestCase):
              patch.object(self.w.windows,'read_ctrader_account',side_effect=gui.AutomationError('unreadable')), \
              patch.object(gui,'process_id_for_window',return_value=123), \
              patch.object(gui.time,'sleep',return_value=None), \
-             patch.object(self.w,'_start',side_effect=lambda name,task,**kw:task()):
+             patch.object(self.w,'_start',side_effect=lambda name,task,**kw:task()), \
+                 patch.object(self.w,'_wait_for_clicked_window',
+                              side_effect=lambda *a:self.w.windows.foreground_top_level_window()):
             panel.findChild(QPushButton,'windowBindingChangeButton').click()
             self.qtapp.processEvents()
         profile=self.w.store.data['platforms']['cTrader']
@@ -642,6 +705,7 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         operations=SimpleNamespace(fill=MagicMock())
         pending=MagicMock()
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             _require_instruction=lambda:"sample-no-broker",
             automation=operations,
             _auto_entry_after_fill_both_pending=pending,
@@ -659,6 +723,7 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         self.assertFalse(self.w.entry_price_value.isVisible())
         self.w.switch_workspace("紀錄")
         self.assertFalse(self.w.daily_pnl_history_button.isVisible())
+        self.w.record_tabs.setCurrentIndex(1)
         self.assertTrue(self.w.log_text.isVisible())
         self.w.switch_workspace("交易")
         self.assertTrue(self.w.parameter_inputs["internal_entry_price"].isVisible())
@@ -680,10 +745,11 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         group=self.w.trade_page.findChild(QGroupBox,"afterEntryCard")
         self.assertIsNotNone(group)
         self.assertTrue(group.isHidden())
-        # The manual sync is a small button at the end of the automation row.
+        # The manual sync sits right of 「填入兩邊」, before 「兩邊平倉」.
         sync=self.w.findChild(QPushButton,"manualSyncSlTp")
         self.assertTrue(sync.isVisible())
-        self.assertTrue(self.w.trade_page.findChild(gui.QWidget,"automationOptionRow").isAncestorOf(sync))
+        self.assertTrue(self.w.trade_page.findChild(QGroupBox,"actionsCard").isAncestorOf(sync))
+        self.assertFalse(self.w.trade_page.findChild(gui.QWidget,"automationOptionRow").isAncestorOf(sync))
         self.assertIn("同步場外止盈止損",sync.toolTip())
 
 if __name__=="__main__":

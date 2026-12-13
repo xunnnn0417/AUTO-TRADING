@@ -24,6 +24,17 @@ def sample():
     )
 
 
+
+def sl_box(choice, seen):
+    """Answer the 「確認止損與保證金」 box: choice is a button-text prefix or None (✕)."""
+    def run(box):
+        texts = [b.text() for b in box._buttons]
+        seen.append((box.windowTitle(), box._primary_text.text(), texts))
+        hit = next((b for b in box._buttons if choice and b.text().startswith(choice)), None)
+        box._clicked_button = hit
+        return 0
+    return run
+
 class FillGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -43,6 +54,9 @@ class FillGuardTests(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda self:None):
             self.w=gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.w.internal_platform.setCurrentText("cTrader")
+            self.w.external_platform.setCurrentText("MT5")
         self.w.instruction=sample()
         self.w._show_instruction(self.w.instruction)
         self.w.internal_platform.setCurrentText("cTrader")
@@ -248,18 +262,104 @@ class FillGuardTests(unittest.TestCase):
         for internal, external in (('cTrader', 'MT5'), ('MT5', 'cTrader')):
             w.internal_platform.setCurrentText(internal)
             w.external_platform.setCurrentText(external)
-            for answer in (QMessageBox.No, QMessageBox.Yes):
-                with self.subTest(internal=internal, answer=answer), \
-                     patch.object(gui.QMessageBox, 'question', return_value=answer) as ask, \
+            for choice in ('取消', None, '維持原值並進場'):
+                seen = []
+                with self.subTest(internal=internal, choice=choice), \
+                     patch.object(gui.ThemedMessageBox, 'exec', sl_box(choice, seen)), \
                      patch.object(w, '_start_fill_worker') as start, \
                      patch.object(w, 'update_all_trade_parameters') as write:
                     w.fill_both()
-                    ask.assert_called_once()
-                    self.assertIn('請先確認保證金比例相關規則，仍要進場嗎？', ask.call_args.args[2])
-                    self.assertEqual(ask.call_args.args[4], QMessageBox.No)
-                    self.assertEqual(ask.call_args.kwargs['yes_text'], '繼續進場')
+                    self.assertEqual(len(seen), 1)
+                    title, text, buttons = seen[0]
+                    self.assertEqual(title, '確認止損與保證金')
+                    self.assertIn('請先確認保證金比例相關規則', text)
+                    self.assertTrue(buttons[0].startswith('改為 ') and buttons[0].endswith('並進場'))
+                    self.assertEqual(buttons[1:], ['維持原值並進場', '取消'])
                     write.assert_not_called()
-                    self.assertEqual(start.call_count, int(answer == QMessageBox.Yes))
+                    self.assertEqual(start.call_count, int(choice == '維持原值並進場'))
+
+    def test_tighter_sl_confirmation_also_asks_when_one_side_is_another_device(self):
+        # Same rule whatever the other side is: 其他裝置 / 無 used to skip it.
+        self.calibrated()
+        w = self.w
+        w.instruction = gui.replace(
+            sample(), original_sl_points=D('-8.35'), expected_sl_points=D('-7.59'),
+        )
+        w._show_instruction(w.instruction)
+        w.auto_entry_on_fill_both.blockSignals(True)
+        w.auto_entry_on_fill_both.setChecked(True)
+        w.auto_entry_on_fill_both.blockSignals(False)
+        w.internal_platform.setCurrentText('cTrader')
+        for other in (gui.SIDE_OTHER, gui.SIDE_NONE):
+            w.external_platform.setCurrentText(other)
+            for choice in ('取消', None, '維持原值並進場'):
+                seen = []
+                with self.subTest(other=other, choice=choice),                      patch.object(gui.ThemedMessageBox, 'exec', sl_box(choice, seen)),                      patch.object(w, '_start_fill_worker') as start,                      patch.object(w, 'update_all_trade_parameters') as write:
+                    w.fill_both()
+                    self.assertEqual([s[0] for s in seen], ['確認止損與保證金'])
+                    write.assert_not_called()
+                    self.assertEqual(start.call_count, int(choice == '維持原值並進場'))
+                    if start.called:
+                        self.assertEqual(start.call_args.args[0], ('internal',))
+        w.external_platform.setCurrentText('MT5')
+
+    def test_side_panel_fill_asks_the_same_sl_confirmation_as_the_main_window(self):
+        # 側邊快捷「填入兩邊」: same stop as the main window, two sides or one.
+        self.calibrated()
+        w = self.w
+        w.instruction = gui.replace(
+            sample(), original_sl_points=D('-8.35'), expected_sl_points=D('-7.59'),
+        )
+        w._show_instruction(w.instruction)
+        w.auto_entry_on_fill_both.blockSignals(True)
+        w.auto_entry_on_fill_both.setChecked(True)
+        w.auto_entry_on_fill_both.blockSignals(False)
+        with patch('trading_helper.calendar_events.EconomicCalendar.refresh'):
+            w.toggle_side_panel(True)
+        self.qtapp.processEvents()
+        panel = w.side_panel
+        self.addCleanup(lambda: w.toggle_side_panel(False))
+        w.internal_platform.setCurrentText('cTrader')
+        for external, roles in (('MT5', ('internal', 'external')),
+                                (gui.SIDE_OTHER, ('internal',)), (gui.SIDE_NONE, ('internal',))):
+            w.external_platform.setCurrentText(external)
+            panel.sync_from_main()
+            self.assertTrue(panel.fill_button.isEnabled())
+            for choice in ('取消', None, '維持原值並進場'):
+                seen = []
+                with self.subTest(external=external, choice=choice), \
+                     patch.object(gui.ThemedMessageBox, 'exec', sl_box(choice, seen)), \
+                     patch.object(w, '_start_fill_worker') as start, \
+                     patch.object(w, 'update_all_trade_parameters') as write:
+                    panel.fill_button.click()
+                    self.assertEqual([s[0] for s in seen], ['確認止損與保證金'])
+                    write.assert_not_called()
+                    self.assertEqual(start.call_count, int(choice == '維持原值並進場'))
+                    if start.called:
+                        self.assertEqual(start.call_args.args[0], roles)
+                w._side_fill_active = False
+        w.external_platform.setCurrentText('MT5')
+
+    def test_tighter_sl_replacement_is_written_back_before_filling(self):
+        self.calibrated()
+        w = self.w
+        w.instruction = gui.replace(
+            sample(), original_sl_points=D('-8.35'), expected_sl_points=D('-7.59'),
+        )
+        w._show_instruction(w.instruction)
+        seen = []
+        with patch.object(gui.ThemedMessageBox, 'exec', sl_box('改為 ', seen)), \
+             patch.object(w, '_start_fill_worker') as start, \
+             patch.object(w, 'update_all_trade_parameters') as write:
+            w.fill_both()
+        proposed = seen[0][2][0].split()[1]
+        self.assertEqual(w.parameter_inputs['expected_sl_combined'].text(), proposed)
+        self.assertNotEqual(proposed, '-7.59')
+        # The new SL goes to the sheet first; the fill waits for it.
+        self.assertIsNotNone(w._fill_waiting_for_sheet)
+        self.assertIn('expected_sl_combined', w._fill_waiting_for_sheet['fields'])
+        start.assert_not_called()
+        w._fill_waiting_for_sheet = None    # no sheet here: drop the waiting fill
 
     def test_tighter_sl_cancel_prevents_pending_sheet_write(self):
         self.calibrated()
@@ -269,13 +369,14 @@ class FillGuardTests(unittest.TestCase):
         )
         w._show_instruction(w.instruction)
         w.parameter_inputs['expected_sl_combined'].setText('-7.59')
-        answers = iter((QMessageBox.Yes, QMessageBox.No))
-        with patch.object(gui.QMessageBox, 'question', side_effect=lambda *a, **k: next(answers)) as ask, \
+        seen = []
+        with patch.object(gui.QMessageBox, 'question', return_value=QMessageBox.Yes) as ask, \
+             patch.object(gui.ThemedMessageBox, 'exec', sl_box('取消', seen)), \
              patch.object(w, '_start_fill_worker') as start, \
              patch.object(w, 'update_all_trade_parameters') as write:
             w.fill_both()
-        self.assertEqual(ask.call_count, 2)
-        self.assertIn('保證金比例相關規則', ask.call_args.args[2])
+        self.assertEqual(ask.call_count, 1)
+        self.assertIn('保證金比例相關規則', seen[0][1])
         write.assert_not_called()
         start.assert_not_called()
         self.assertIsNone(w._fill_waiting_for_sheet)
@@ -302,12 +403,32 @@ class FillGuardTests(unittest.TestCase):
         )
         w._show_instruction(w.instruction)
         w.auto_entry_on_fill_both.setChecked(False)
-        with patch.object(gui.QMessageBox, 'question', return_value=QMessageBox.No) as ask, \
+        seen = []
+        with patch.object(gui.ThemedMessageBox, 'exec', sl_box('取消', seen)), \
              patch.object(w, '_start_fill_worker') as start:
             w.fill_both()
-        ask.assert_called_once()
-        self.assertEqual(ask.call_args.kwargs['yes_text'], '繼續填入')
+        self.assertEqual(len(seen), 1)
+        self.assertIn('維持原值並填入', seen[0][2])
+        self.assertFalse(any('進場' in b for b in seen[0][2]))
         start.assert_not_called()
+
+    def test_fill_failure_offers_to_fill_both_again(self):
+        w = self.w
+        for choice, refills in (('再填入兩邊', 1), ('關閉', 0)):
+            seen = []
+            w._refill_offer = True
+            with patch.object(gui.ThemedMessageBox, 'exec', sl_box(choice, seen)), \
+                 patch.object(w, 'fill_both') as again:
+                w._show_error('MT5 報價讀不到，已停止填寫。')
+                QApplication.processEvents()
+            self.assertEqual(seen[0][0], '填入沒有完成')
+            self.assertIn('還沒有送出任何單', seen[0][1])
+            self.assertEqual(again.call_count, refills)
+            self.assertFalse(w._refill_offer)
+        # Any other error (e.g. after sending started) keeps the plain box.
+        with patch.object(gui.QMessageBox, 'critical') as plain:
+            w._show_error('自動進場中斷')
+        plain.assert_called_once()
 
 
 if __name__=="__main__":

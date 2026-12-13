@@ -9,9 +9,18 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Mapping
 
-from PySide6.QtCore import Qt, QRectF
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
+
+from .number_style import draw_big_number, number_font
+
+TEXT, SUB, MUTED = "#f5f5fa", "#c9c4d4", "#8d879b"
+GAIN, LOSS = "#55e597", "#ff6b74"
+# Scale from now to the loss limit / to the profit goal (the earlier design).
+LOSS_ROOM, WIN_ROOM = "#9279e7", "#cbc9d1"
+# Milestone dots, one step dimmer than pure white.
+NODE_TICK, NODE_EDGE, NODE_FILL = "#a9a3b4", "#c9c3d3", "#bdb7c7"
 
 
 FIELDS = (
@@ -67,6 +76,8 @@ class RulerState:
     loss_crossing: int
     tp_cash: Decimal
     sl_cash: Decimal
+    # 今日盈虧 (shown under the big balance); None = unknown.
+    daily_pnl: Decimal | None = None
 
 
 def prioritized_markers(
@@ -154,6 +165,7 @@ def calculate_ruler(
         loss_crossing=loss_crossing,
         tp_cash=tp_cash,
         sl_cash=sl_cash,
+        daily_pnl=daily_pnl,
     ), ""
 
 
@@ -280,17 +292,19 @@ def calculate_ruler_from_sheet(
         loss_crossing=loss_crossing,
         tp_cash=tp_cash,
         sl_cash=sl_cash,
+        daily_pnl=daily_pnl,
     ), ""
 
 
-def render_mobile_ruler(state):
+def render_mobile_ruler(state, counter_side="external"):
     """Use the desktop painter at phone width, including all grouping/labels."""
     if state is None:
         return b''
     from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPoint
-    from PySide6.QtGui import QImage, QRegion
+    from PySide6.QtGui import QBitmap, QImage, QRegion
     widget = AccountRuler(compact=True)
-    widget.resize(340, 166)
+    widget.counter_side = counter_side
+    widget.resize(340, widget.minimumHeight())
     widget.set_state(state)
     image = QImage(680, widget.height()*2, QImage.Format_ARGB32)
     image.fill(Qt.transparent)
@@ -301,12 +315,22 @@ def render_mobile_ruler(state):
     finally:
         painter.end()
         widget.deleteLater()
+    # Remove only fully transparent top rows on phones. Stacked labels
+    # remain intact; the desktop widget and its geometry are unchanged.
+    bounds = QRegion(QBitmap.fromImage(image.createAlphaMask())).boundingRect()
+    trim = max(0, bounds.top() - 4) if not bounds.isEmpty() else 0
+    if trim:
+        image = image.copy(0, trim, image.width(), image.height() - trim)
     output = QByteArray()
     buffer = QBuffer(output)
     buffer.open(QIODevice.WriteOnly)
     image.save(buffer, 'PNG')
     buffer.close()
     return bytes(output)
+
+
+# The account-level limits sit under the scale at its two ends; the daily ones above.
+ACCOUNT_LIMITS = ("最大虧損", "帳號獲利目標")
 
 
 class AccountRuler(QWidget):
@@ -327,9 +351,11 @@ class AccountRuler(QWidget):
         self._hit_regions: list[tuple[QRectF, Decimal]] = []
         self._segment_regions: list[tuple[QRectF, str]] = []
         self.setMouseTracking(True)
-        # Keep enough room for two labels at the SAME amount (for example
-        # current balance == initial balance), without cropping the last row.
-        self.setMinimumHeight(186 if compact else 206)
+        # Big balance + 今日 (0-48), labels above the scale, the scale, labels
+        # below it, then the two 「接近 N 單」 hints (axis + 46 .. + 62).
+        self.setMinimumHeight(self.AXIS + 64)   # same height everywhere
+
+    AXIS = 104
 
     def set_state(self, state: RulerState | None, reason: str = "") -> None:
         self.state = state
@@ -351,8 +377,8 @@ class AccountRuler(QWidget):
         }.get(name, name)
 
     @staticmethod
-    def _segment_text(hint: str, *, win: bool) -> str:
-        event = "場外止損" if win else "場外止盈"
+    def _segment_text(hint: str, *, win: bool, side: str = "external") -> str:
+        event = ("場內止盈" if win else "場內止損") if side == "internal" else ("場外止損" if win else "場外止盈")
         if hint.startswith("已"):
             return f"{event} · {hint}"
         if hint.startswith("接近"):
@@ -386,35 +412,11 @@ class AccountRuler(QWidget):
         span = max(all_anchors) - min_anchor
         if span <= 0:
             span = Decimal(1)
-        inset = 37
+        inset = 10
         extent = max(self.width() - 2 * inset, 1)
         def x_for(value):
             return inset + float((value - min_anchor) / span) * extent
         return groups, {anchor: x_for(anchor) for anchor, _ in groups}, x_for
-
-    def _balance_labels(self):
-        """Move both text slots together; monetary ticks keep their linear scale."""
-        if self.state is None:
-            return []
-        amounts = dict(self.state.markers)
-        initial = amounts["帳號初始餘額"]
-        current = ("當前餘額", self.state.balance)
-        historical = ("帳號初始餘額", initial)
-        ordered = (historical, current) if self.state.balance >= initial else (current, historical)
-        metrics = QFontMetrics(QFont("Microsoft JhengHei UI", 8, QFont.DemiBold))
-        width = min(max(1, self.width()/2-10), max(66, max(
-            metrics.horizontalAdvance(label) for label in
-            ("當前餘額", "初始餘額", money(initial), money(self.state.balance)))+10))
-        edge = width/2+5
-        positive = self.state.balance >= initial
-        distance = amounts["帳號獲利目標"]-initial if positive else initial-amounts["最大虧損"]
-        change = self.state.balance-initial if positive else initial-self.state.balance
-        ratio = float(min(Decimal(1), max(Decimal(0), change/distance))) if distance > 0 else float(change > 0)
-        travel = min(self.width()*.05, max(0, self.width()*.25-edge))
-        shift = ratio*travel*(1 if positive else -1)
-        top = 128 if self.compact else 140
-        return [(name, value, QRectF(self.width()*fraction+shift-width/2, top, width, 27))
-                for fraction, (name, value) in zip((.25, .75), ordered)]
 
     def mouseMoveEvent(self, event) -> None:
         px, py = event.position().x(), event.position().y()
@@ -443,7 +445,9 @@ class AccountRuler(QWidget):
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
-        """Short tick marks and one connected, two-color interval bracket."""
+        """Big balance + 今日 line, then ONE scale: milestone labels take turns
+        above / below it, violet runs to the loss limit and silver to the goal, and
+        the two 「接近 N 單」 hints sit in the bottom corners."""
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -462,131 +466,177 @@ class AccountRuler(QWidget):
         goal = min(amounts["今天獲利目標"], amounts["帳號獲利目標"])
         balance = self.state.balance
         width = self.width()
-        axis = 82 if self.compact else 89
-        p.setPen(QPen(QColor("#65616e"), 1.8))
-        # Endpoints sit exactly on the outermost milestone dots: no tails.
+        axis = self.AXIS
+        label_font = QFont("Microsoft JhengHei UI", 8)
+
+        # -- big current balance and today's P/L under it --------------------
+        hot_balance = self._hot_anchor == balance
+        big_w = draw_big_number(p, 1, 0, 30, money(balance),
+                                "#ffffff" if hot_balance else TEXT, 20 if self.compact else 22)
+        self._hit_regions.append((QRectF(0, 0, big_w + 4, 30), balance))
+        pnl = getattr(self.state, "daily_pnl", None)
+        if pnl is not None:
+            color = QColor(GAIN if pnl > 0 else LOSS if pnl < 0 else MUTED)
+            x = 2.0
+            if pnl:
+                p.setFont(QFont("Microsoft JhengHei UI", 7))
+                p.setPen(color)
+                arrow = "▲" if pnl > 0 else "▼"
+                p.drawText(QRectF(x, 32, 14, 16), Qt.AlignLeft | Qt.AlignVCenter, arrow)
+                x += QFontMetrics(p.font()).horizontalAdvance(arrow) + 4
+            p.setFont(number_font(13))
+            p.setPen(color)
+            amount = money(abs(pnl))
+            p.drawText(QRectF(x, 32, 120, 16), Qt.AlignLeft | Qt.AlignVCenter, amount)
+            x += QFontMetrics(p.font()).horizontalAdvance(amount) + 8
+            p.setFont(label_font)
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(x, 32, 40, 16), Qt.AlignLeft | Qt.AlignVCenter, "今日")
+
+        # -- the scale: violet from now down to the nearer loss limit, silver
+        #    from now up to the nearer profit goal (how far each can go) -----
         minimum_x = coordinates[groups[0][0]]
         maximum_x = coordinates[groups[-1][0]]
-        p.drawLine(int(minimum_x), axis, int(maximum_x), axis)
+        p.setPen(QPen(QColor("#65616e"), 1.8))
+        p.drawLine(QPointF(minimum_x, axis), QPointF(maximum_x, axis))
+        current_x = x_for(balance)
+        lo = x_for(risk)
+        hi = x_for(goal)
+        for side, left, right, base in (("loss", lo, current_x, LOSS_ROOM),
+                                        ("win", current_x, hi, WIN_ROOM)):
+            hot = self._hot_segment == side
+            p.setPen(QPen(QColor("#ffffff") if hot else QColor(base), 2.8 if hot else 2.2))
+            p.drawLine(QPointF(min(left, right), axis), QPointF(max(left, right), axis))
+            self._segment_regions.append((QRectF(min(left, right), axis - 10, max(abs(right - left), 6), 20), side))
 
-        upper = []
+        # -- milestone dots: a short bar through each -------------------------
+        lanes = []
         for anchor, nodes in groups:
             labels = tuple((name, value) for name, value in nodes
                            if name not in ("當前餘額", "帳號初始餘額"))
             if labels:
-                upper.append((coordinates[anchor], (anchor, labels)))
+                lanes.append((coordinates[anchor], (anchor, labels)))
             x = coordinates[anchor]
             active = self._hot_anchor == anchor
-            current = any(name == "當前餘額" for name, _ in nodes)
-            initial_only = len(nodes) == 1 and nodes[0][0] == "帳號初始餘額"
-            ink = QColor("#ffffff") if active else QColor("#b9b3c2")
-            p.setPen(QPen(ink, 1.2))
-            p.drawLine(int(x), axis-6, int(x), axis+6)
-            dot_size = 10 if active else (9 if current else (4 if initial_only else 6))
-            p.setPen(QPen(QColor("#ddd2ff") if current else ink, 1.0))
-            p.setBrush(QColor("#ffffff") if active else QColor(
-                "#7752ed" if current else "#67626f" if initial_only else "#b9b3c2"))
-            p.drawEllipse(QRectF(x-dot_size/2, axis-dot_size/2, dot_size, dot_size))
-            self._hit_regions.append((QRectF(x-11, axis-11, 22, 22), anchor))
-        upper.sort(key=lambda e: e[0])
-        label_width, label_starts = self._label_positions(upper, width, min_width=66 if self.compact else 74)
-        for (x, (anchor, nodes)), label_x in zip(upper, label_starts):
-            active = self._hot_anchor == anchor
-            top_y = (0 if len(nodes) > 1 else 14) if self.compact else (2 if len(nodes) > 1 else 34)
-            p.setPen(QPen(QColor("#726b7e"), 1.05))
-            p.drawLine(int(x), axis-11, int(x), axis-7)
-            p.setFont(QFont("Microsoft JhengHei UI", 8, QFont.DemiBold if active else QFont.Normal))
-            for i, (name, value) in enumerate(nodes):
-                yy = top_y+i*27
-                p.setPen(QColor("#ffffff") if active else QColor("#b6b0c2"))
-                p.drawText(QRectF(label_x, yy, label_width, 13), Qt.AlignCenter, self._short_label(name))
-                p.setPen(QColor("#ffffff") if active else QColor("#ddd7e7"))
-                p.drawText(QRectF(label_x, yy+13, label_width, 14), Qt.AlignCenter, money(value))
-            self._hit_regions.append((QRectF(label_x-2, top_y-1, label_width+4, len(nodes)*27+2), anchor))
-
-        for name, value, rect in self._balance_labels():
-            active = self._hot_anchor == value
-            current = name == "當前餘額"
-            p.setFont(QFont("Microsoft JhengHei UI", 8, QFont.DemiBold if active or current else QFont.Normal))
-            p.setPen(QColor("#ffffff") if active else QColor("#f1eef9" if current else "#908b9a"))
-            p.drawText(QRectF(rect.x(), rect.y(), rect.width(), 13), Qt.AlignCenter, self._short_label(name))
-            p.setPen(QColor("#ffffff") if active else QColor("#ddd7e7" if current else "#a9a3b1"))
-            p.drawText(QRectF(rect.x(), rect.y()+13, rect.width(), 14), Qt.AlignCenter, money(value))
-            self._hit_regions.append((rect.adjusted(-2, -1, 2, 1), value))
-
-        # ONE continuous line, colored by the active risk/profit intervals.
-        # Place captions immediately above/below this line, not on a second
-        # bracket or on long leaders extending into empty space.
-        current_x = x_for(balance)
-        loss_x = x_for(risk)
-        win_x = x_for(goal)
-        # Scheme B: violet highlights the desired outside-TP / loss-side
-        # interval; the opposite direction stays neutral silver-grey.
-        # Both captions keep the SAME neutral text color.
-        intervals = (
-            ("loss", loss_x, current_x, self.state.loss_hint, False,
-             QColor("#9279e7")),
-            ("win", current_x, win_x, self.state.win_hint, True,
-             QColor("#cbc9d1")),
-        )
-        for side, begin, end, hint, is_win, base in intervals:
-            left, right = sorted((begin, end))
-            hovering = self._hot_segment == side
-            color = QColor("#ffffff") if hovering else base
-            p.setPen(QPen(color, 2.8 if hovering else 2.2))
-            # Highlight only the corresponding portion of the actual scale.
-            p.drawLine(int(left), axis, int(right), axis)
-            # A tiny midpoint tick visually ties the short caption back to
-            # its actual segment; there is no extra horizontal line.
-            middle = (left + right) / 2
-            p.setPen(QPen(color, 1.25))
-            if side == "loss":
-                p.drawLine(int(middle), axis+4, int(middle), axis+8)
+            if any(name == "當前餘額" for name, _ in nodes):
+                continue                      # the violet diamond is drawn last
+            if len(nodes) == 1 and nodes[0][0] == "帳號初始餘額":
+                size = 7 if active else 4
+                p.setPen(QPen(QColor("#ffffff") if active else QColor("#77717e"), 0.8))
+                p.setBrush(QColor("#ffffff") if active else QColor("#67626f"))
+                p.drawEllipse(QRectF(x-size/2, axis-size/2, size, size))
             else:
-                p.drawLine(int(middle), axis-8, int(middle), axis-4)
+                p.setPen(QPen(QColor("#ffffff") if active else QColor(NODE_TICK), 1.4))
+                p.drawLine(QPointF(x, axis - 7), QPointF(x, axis + 7))
+                radius = 5 if active else 3.6
+                p.setPen(QPen(QColor("#ffffff") if active else QColor(NODE_EDGE), 1))
+                p.setBrush(QColor("#ffffff") if active else QColor(NODE_FILL))
+                p.drawEllipse(QPointF(x, axis), radius, radius)
+            self._hit_regions.append((QRectF(x-11, axis-11, 22, 22), anchor))
 
-            title = self._segment_text(hint, win=is_win)
-            p.setFont(QFont("Microsoft JhengHei UI", 8,
-                            QFont.DemiBold if hovering else QFont.Normal))
-            target_w = p.fontMetrics().horizontalAdvance(title) + 10
-            label_w = min(max(104, target_w), max(104, width - 10))
-            # Alternate sides of ONE ruler: win above, loss below.
-            # Even when the profit segment is short, its caption stays on
-            # the same scale with a four-pixel midpoint tick.
-            text_y = axis + 13 if side == "loss" else axis - 24
-            label_left = max(3, min(width - label_w - 3,
-                                    middle - label_w / 2))
-            rect = QRectF(label_left, text_y, label_w, 16)
-            # Both explanatory sentences have the same typographic color.
-            # The interval itself, not one randomly colored caption,
-            # distinguishes the profit side from the loss side.
-            p.setPen(QColor("#ffffff") if hovering else QColor("#e1dfea"))
-            p.drawText(rect, Qt.AlignCenter, title)
-            self._segment_regions.append((
-                QRectF(min(left, label_left), min(text_y, axis-4),
-                       max(right, label_left+label_w) - min(left,label_left),
-                       max(text_y+16, axis+6) - min(text_y, axis-4)),
-                side,
-            ))
-        # Repaint the historical initial marker above the active segment:
-        # otherwise the purple risk line would falsely make it a focus dot.
+        # -- labels: today's two above the scale, each over its own dot; the
+        #    account's two below it, pinned to the two ends ------------------
+        taken = []
+        rows = {True: [], False: []}
+        for x, (anchor, nodes) in sorted(lanes, key=lambda e: e[0]):
+            # A merged dot (e.g. today's goal past the account goal) is split:
+            # each name still goes to its own row, at the same dot.
+            for upper in (True, False):
+                mine = tuple((name, value) for name, value in nodes
+                             if (name in ACCOUNT_LIMITS) != upper)
+                if mine:
+                    rows[upper].append((x, anchor, mine))
+        for upper, items in rows.items():
+            placed = []
+            for x, anchor, nodes in items:
+                active = self._hot_anchor == anchor
+                font = QFont("Microsoft JhengHei UI", 8, QFont.DemiBold if active else QFont.Normal)
+                metrics = QFontMetrics(font)
+                block_w = max(max(metrics.horizontalAdvance(self._short_label(name)),
+                                  metrics.horizontalAdvance(money(value))) for name, value in nodes) + 4
+                # 2 px in from the edges: the hover box stays inside the widget
+                if upper:
+                    left = min(max(x - block_w / 2, 2.0), max(2.0, width - 2 - block_w))
+                else:
+                    left = 2.0 if x < width / 2 else max(2.0, width - 2 - block_w)
+                placed.append([x, anchor, nodes, font, block_w, left])
+            # neighbours on one row never overlap; pushed back in from the right
+            for prev, item in zip(placed, placed[1:]):
+                item[5] = max(item[5], prev[5] + prev[4] + 6)
+            if placed and placed[-1][5] + placed[-1][4] > width - 2:
+                placed[-1][5] = max(2.0, width - 2 - placed[-1][4])
+                for i in range(len(placed) - 2, -1, -1):
+                    placed[i][5] = min(placed[i][5], placed[i + 1][5] - placed[i][4] - 6)
+            for x, anchor, nodes, font, block_w, left in placed:
+                active = self._hot_anchor == anchor
+                height = len(nodes) * 27
+                top = axis - 17 - height if upper else axis + 14
+                if left <= 2.5:
+                    align = Qt.AlignLeft
+                elif left + block_w >= width - 2.5:
+                    align = Qt.AlignRight
+                else:
+                    align = Qt.AlignHCenter
+                p.setPen(QPen(QColor("#726b7e"), 1.05))
+                if upper:
+                    p.drawLine(QPointF(x, axis - 11), QPointF(x, axis - 8))
+                else:
+                    p.drawLine(QPointF(x, axis + 8), QPointF(x, axis + 11))
+                p.setFont(font)
+                for i, (name, value) in enumerate(nodes):
+                    y = top + i * 27
+                    p.setPen(QColor("#ffffff") if active else QColor(MUTED))
+                    p.drawText(QRectF(left, y, block_w, 13), align | Qt.AlignVCenter, self._short_label(name))
+                    p.setPen(QColor("#ffffff") if active else QColor(SUB))
+                    p.drawText(QRectF(left, y + 13, block_w, 14), align | Qt.AlignVCenter, money(value))
+                rect = QRectF(left - 2, top - 1, block_w + 4, height + 2)
+                taken.append(rect)
+                self._hit_regions.append((rect, anchor))
+
+        # -- 初始 under (or above) its quiet dot, only where there is room -----
         initial = amounts["帳號初始餘額"]
-        initial_nodes = next(
-            (nodes for anchor, nodes in groups if anchor == initial), ()
-        )
-        if len(initial_nodes) == 1 and initial_nodes[0][0] == "帳號初始餘額":
-            initial_hot = self._hot_anchor == initial
-            initial_x = x_for(initial)
-            size = 7 if initial_hot else 4
-            p.setPen(QPen(QColor("#ffffff") if initial_hot else QColor("#77717e"), 0.8))
-            p.setBrush(QColor("#ffffff") if initial_hot else QColor("#67626f"))
-            p.drawEllipse(QRectF(initial_x-size/2, axis-size/2, size, size))
-        # Draw the current-equity marker LAST so the crossing colored
-        # segments cannot cover its violet center. This is the focal point.
+        caption = f"初始 {money(initial)}"
+        p.setFont(label_font)
+        caption_w = QFontMetrics(label_font).horizontalAdvance(caption) + 6
+        ix = x_for(initial)
+        left = max(0.0, min(width - caption_w, ix - caption_w / 2))
+        initial_hot = self._hot_anchor == initial
+        for top in (axis + 14, axis - 31):
+            rect = QRectF(left, top, caption_w, 15)
+            if not any(rect.intersects(other) for other in taken):
+                p.setPen(QColor("#ffffff") if initial_hot else QColor(MUTED))
+                p.drawText(rect, Qt.AlignCenter, caption)
+                self._hit_regions.append((rect, initial))
+                break
+
+        # -- 「接近 N 單」 in the bottom corners --------------------------------
+        side_name = getattr(self, "counter_side", "external")
+        hint_y = axis + 46
+        half = max(10.0, width / 2 - 4)
+        for side, text, align, left in (
+                ("loss", "← " + self._segment_text(self.state.loss_hint, win=False, side=side_name),
+                 Qt.AlignLeft, 0.0),
+                ("win", self._segment_text(self.state.win_hint, win=True, side=side_name) + " →",
+                 Qt.AlignRight, width - half)):
+            hot = self._hot_segment == side
+            font = QFont("Microsoft JhengHei UI", 8, QFont.DemiBold if hot else QFont.Normal)
+            p.setFont(font)
+            p.setPen(QColor("#ffffff") if hot else QColor(SUB))
+            text = QFontMetrics(font).elidedText(text, Qt.ElideMiddle, int(half))
+            rect = QRectF(left, hint_y, half, 16)
+            p.drawText(rect, align | Qt.AlignVCenter, text)
+            self._segment_regions.append((rect, side))
+
+        # -- current balance last: a violet diamond with a soft halo ----------
         highlighted = self._hot_anchor == balance
-        p.setPen(QPen(QColor("#e3d9ff"), 1.0))
+        p.setPen(Qt.NoPen)
+        for radius in (12, 10, 8, 6):
+            p.setBrush(QColor(124, 92, 255, 20))
+            p.drawEllipse(QPointF(current_x, axis), radius, radius)
+        d = 7
+        p.setPen(QPen(QColor("#e3d9ff"), 1))
         p.setBrush(QColor("#ffffff") if highlighted else QColor("#7752ed"))
-        diameter = 10 if highlighted else 9
-        p.drawEllipse(QRectF(current_x-diameter/2, axis-diameter/2,
-                             diameter, diameter))
+        p.drawPolygon(QPolygonF([QPointF(current_x, axis - d), QPointF(current_x + d, axis),
+                                 QPointF(current_x, axis + d), QPointF(current_x - d, axis)]))
+        self._hit_regions.append((QRectF(current_x-11, axis-11, 22, 22), balance))
         p.end()

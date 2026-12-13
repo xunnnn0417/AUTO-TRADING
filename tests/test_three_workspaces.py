@@ -44,6 +44,9 @@ class ThreeWorkspaceTests(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda _:None):
             self.win=gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.win.internal_platform.setCurrentText("cTrader")
+            self.win.external_platform.setCurrentText("MT5")
         self.win.show()
         self.qtapp.processEvents()
 
@@ -127,6 +130,7 @@ class ThreeWorkspaceTests(unittest.TestCase):
         w=self.win
         self.assertTrue(w.records_page.isVisible())
         self.assertFalse(w.daily_pnl_history_button.isVisible())
+        w.record_tabs.setCurrentIndex(1)
         self.assertTrue(w.log_text.isVisible())
         self.assertTrue(w.log_text.isReadOnly())
         w._append_log("Offline QA record")
@@ -192,10 +196,9 @@ class ThreeWorkspaceTests(unittest.TestCase):
         ix,iy,iw,ih=in_trade(info)
         px,py,pw,ph=in_trade(params)
         ax,ay,aw,ah=in_trade(actions)
-        self.assertTrue(manual.isHidden())  # its button moved into the automation row
+        self.assertTrue(manual.isHidden())  # its button moved beside 「填入兩邊」
         sync=w.findChild(QPushButton,"manualSyncSlTp")
-        options=w.trade_page.findChild(gui.QWidget,"automationOptionRow")
-        self.assertTrue(options.isAncestorOf(sync))
+        self.assertTrue(actions.isAncestorOf(sync))
         self.assertGreater(px,ix+iw)
         self.assertLessEqual(abs(py-iy),24)
         self.assertGreaterEqual(ax,px)
@@ -321,7 +324,11 @@ class ThreeWorkspaceTests(unittest.TestCase):
                 self.assertLess(pos(fill_both).y()+fill_both.height(), pos(options).y())
                 sync = w.findChild(QPushButton, "manualSyncSlTp")
                 self.assertTrue(sync.isVisible())
-                self.assertTrue(options.isAncestorOf(sync))
+                self.assertTrue(actions.isAncestorOf(sync))
+                # 填入兩邊 → 同步 SL/TP → 兩邊平倉 on one row.
+                self.assertLessEqual(abs(pos(sync).y()-pos(fill_both).y()), 3)
+                self.assertGreater(pos(sync).x(), pos(fill_both).x()+fill_both.width()-1)
+                self.assertLess(pos(sync).x()+sync.width(), pos(w.close_both_button).x()+1)
                 self.assertLessEqual(pos(sync).x()+sync.width(), w.trade_page.width())
                 for button in (fill_internal, fill_external, fill_both,
                                *((w.findChild(QPushButton, "manualDrawTv"),) if gui.TRADINGVIEW_ENABLED else ())):
@@ -340,7 +347,7 @@ class ThreeWorkspaceTests(unittest.TestCase):
         self.assertEqual(w.auto_entry_on_fill_both.isChecked(),False)
         self.assertEqual(
             [a.text() for a in w.profile_manage_menu.actions() if not a.isSeparator()],
-            ["建立新方案","儲存目前方案","重新命名目前方案","刪除目前方案","手機連線"]
+            ["建立新方案","重新命名目前方案","刪除目前方案","手機連線"]
         )
         # Page navigation never writes a trading config or triggers a trade.
         w.store.data["ui"]["test_marker"]="not modified"

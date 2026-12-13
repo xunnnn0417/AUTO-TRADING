@@ -71,25 +71,16 @@ class DuplicateDialogTests(unittest.TestCase):
         self.assertIn("上次進場紀錄", dialog.setText.call_args.args[0])
         self.assertIn("2025-01-01 05:25:00", dialog.setInformativeText.call_args.args[0])
         self.assertIn("重新核對帳戶", dialog.setInformativeText.call_args.args[0])
-        self.ui._start.assert_called_once()
-        name,task=self.ui._start.call_args.args
-        self.assertEqual(name,"重新確認進場")
-        task()
-        args=self.ui._fill_both_task.call_args
-        self.assertEqual(args.args[:3],("cTrader","MT5",True))
-        self.assertTrue(args.kwargs["sync_sl_tp"])
-        self.assertEqual(
-            args.kwargs["duplicate_confirmation"],
-            ("abc","complete","2025-01-01 05:25:00","T-1/T-2"),
-        )
-        self.assertFalse(args.kwargs.get("manual_reconciliation_confirmed",False))
+        self.ui._begin_balance_reentry.assert_called_once_with(
+            self.data, ("abc","complete","2025-01-01 05:25:00","T-1/T-2"))
+        self.ui._start.assert_not_called()  # reading and sheet readback must finish first
+        self.ui._fill_both_task.assert_not_called()
 
-    def test_late_duplicate_confirmation_does_not_fill_forms_twice(self):
+    def test_late_duplicate_must_refresh_before_reusing_or_refilling_forms(self):
         self.data["request"]["fields_filled"]=True
         self.decision(True)
-        _name,task=self.ui._start.call_args.args
-        task()
-        self.ui._auto_entry_after_fill_both_pending.assert_called_once()
+        self.ui._begin_balance_reentry.assert_called_once()
+        self.ui._auto_entry_after_fill_both_pending.assert_not_called()
         self.ui._fill_both_task.assert_not_called()
 
     def test_changed_trade_instruction_blocks_continuation(self):

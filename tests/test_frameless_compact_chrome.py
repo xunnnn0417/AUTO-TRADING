@@ -45,6 +45,9 @@ class FramelessHeaderTests(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda _:None):
             self.w=gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.w.internal_platform.setCurrentText("cTrader")
+            self.w.external_platform.setCurrentText("MT5")
         self.w.show()
         self.app.processEvents()
 
@@ -60,8 +63,8 @@ class FramelessHeaderTests(unittest.TestCase):
         self.assertIsInstance(w.title_bar,CompactTitleBar)
         self.assertEqual(w.title_bar.height(),39)
         # Compact trade page must fit the ruler with reduced empty footer.
-        self.assertEqual(w.minimumHeight(),660)
-        self.assertGreaterEqual(w.height(),660)
+        self.assertEqual(w.minimumHeight(),620)
+        self.assertGreaterEqual(w.height(),620)
         self.assertLessEqual(w.width(),1150)
         for role in ("minimize","maximize","close"):
             button=getattr(w,"chrome_"+role)
@@ -319,3 +322,54 @@ class FramelessHeaderTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+
+class TaskbarCloseTests(unittest.TestCase):
+    def test_taskbar_close_asks_like_the_x_button(self):
+        import ctypes
+        from ctypes import wintypes
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        import test_compact_followup_controls as fixtures
+        app = QApplication.instance() or QApplication([])
+        holder = fixtures.CompactFollowUpControlsTests()
+        holder.qtapp = app
+        fixtures.CompactFollowUpControlsTests.setUp(holder)
+        self.addCleanup(fixtures.CompactFollowUpControlsTests.tearDown, holder)
+        w = holder.w
+        msg = wintypes.MSG()
+        msg.message, msg.wParam = 0x0112, 0xF060          # WM_SYSCOMMAND, SC_CLOSE
+        with patch.object(type(w), "_close_from_taskbar") as close:
+            handled = w.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+            app.processEvents()
+        self.assertEqual(handled, (True, 0))
+        close.assert_called_once()
+
+
+class ToastRowsTests(unittest.TestCase):
+    def test_too_many_rows_fold_into_a_pointer_to_the_log(self):
+        from PySide6.QtWidgets import QApplication, QWidget
+        from trading_helper import gui
+        QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(800, 600)
+        logged = []
+        host.log = logged.append
+        toast = gui.flash_toast(host, "一；二；三；四；五；六；七；八")
+        self.assertIn("六　…另有 2 則，完整內容在紀錄頁的操作紀錄", toast.text())   # after the last line
+        self.assertNotIn("七", toast.text())
+        self.assertEqual(logged, ["一；二；三；四；五；六；七；八"])
+        toast = gui.flash_toast(host, "一；二；三；四；五；六")      # 6 rows: all shown
+        self.assertIn("六", toast.text())
+        self.assertEqual(len(logged), 1)
+
+    def test_items_inside_a_row_count_as_lines_too(self):
+        from PySide6.QtWidgets import QApplication, QWidget
+        from trading_helper import gui
+        QApplication.instance() or QApplication([])
+        host = QWidget()
+        host.resize(800, 600)
+        host.log = lambda *_a: None
+        toast = gui.flash_toast(host, "標題；甲\n乙\n丙\n丁\n戊\n己\n庚")   # 8 lines
+        self.assertIn("…另有 2 則", toast.text())
+        self.assertNotIn("庚", toast.text())

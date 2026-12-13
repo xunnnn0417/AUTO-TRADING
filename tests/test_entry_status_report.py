@@ -297,7 +297,7 @@ class ReceiptWindowTests(unittest.TestCase):
             dialog.close()
 
     def test_result_is_queued_after_operation_minimizes(self):
-        fake=SimpleNamespace()
+        fake=SimpleNamespace(_remember_successful_expected_sl=MagicMock())
         payload={"title":"雙邊開倉已確認","message":"TEST"}
         with patch("trading_helper.gui.QTimer.singleShot") as q:
             TradingHelperApp._queue_auto_entry_result(fake,payload)

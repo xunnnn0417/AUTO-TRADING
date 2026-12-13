@@ -67,6 +67,18 @@ class TradeInstruction:
     original_sl_points: Decimal | None = None
     expected_sl_points: Decimal | None = None
     expected_sl_percent: Decimal | None = None
+    # 指數：試算表 運算區 B46 點數倍數（黃金與舊表 None＝1）。
+    point_multiplier: Decimal | None = None
+    # 非美元指數（GER40、JPN225）：試算表換成美元的每手每點金額
+    # （運算區 B43 場內、B51 場外）。其他商品 None。
+    internal_usd_per_point: Decimal | None = None
+    external_usd_per_point: Decimal | None = None
+    # 平台每手每點美元跟試算表不同（LAB 在平台上核對過、記在方案）時：
+    # 平台自己的值，和換算前試算表的手數。其他情況 None（照試算表）。
+    internal_platform_usd: Decimal | None = None
+    external_platform_usd: Decimal | None = None
+    internal_sheet_lot: Decimal | None = None
+    external_sheet_lot: Decimal | None = None
 
     @property
     def internal_direction(self) -> str:
@@ -111,6 +123,9 @@ class TradeInstruction:
         original_sl_points_raw = str(values.get("original_sl_points", "")).strip()
         expected_sl_points_raw = str(values.get("expected_sl_points", "")).strip()
         expected_sl_percent_raw = str(values.get("expected_sl_percent", "")).strip()
+        multiplier_raw = str(values.get("point_multiplier", "") or "").strip()
+        internal_usd_raw = str(values.get("internal_usd_per_point", "") or "").strip()
+        external_usd_raw = str(values.get("external_usd_per_point", "") or "").strip()
         point_size_raw = values.get("point_size", "0.0001")
         digits_raw = str(values.get("price_digits", "5")).strip() or "5"
 
@@ -173,6 +188,15 @@ class TradeInstruction:
                 allow_zero=True,
                 allow_negative=True,
             ) if expected_sl_percent_raw else None,
+            point_multiplier=_decimal(
+                multiplier_raw, "點數倍數"
+            ) if multiplier_raw else None,
+            internal_usd_per_point=_decimal(
+                internal_usd_raw, "場內每手每點美元"
+            ) if internal_usd_raw else None,
+            external_usd_per_point=_decimal(
+                external_usd_raw, "場外每手每點美元"
+            ) if external_usd_raw else None,
         )
 
     def estimated_prices(

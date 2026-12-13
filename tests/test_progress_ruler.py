@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea
+from PySide6.QtWidgets import QApplication, QGroupBox, QScrollArea, QWidget
 from PySide6.QtCore import QPoint
 from PySide6.QtTest import QTest
 
@@ -41,9 +41,40 @@ class MobileRulerRenderingTests(unittest.TestCase):
         image = QImage.fromData(raw)
         self.assertFalse(image.isNull())
         self.assertEqual(image.width(), 680)
-        self.assertEqual(image.height(), 372)
+        self.assertLessEqual(image.height(), 2 * (__import__("trading_helper.progress_ruler", fromlist=["AccountRuler"]).AccountRuler.AXIS + 64))
+        self.assertGreater(image.height(), 300)  # bottom 「接近 N 單」 row remains
         self.assertEqual(image.pixelColor(0, 0).alpha(), 0)
+        first_ink = next(y for y in range(image.height())
+                         if any(image.pixelColor(x, y).alpha() for x in range(image.width())))
+        self.assertLessEqual(first_ink, 4)  # no duplicated heading gap inside PNG
         app.processEvents()
+
+    def test_phone_trim_preserves_stacked_labels_and_desktop_geometry(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtGui import QImage, QPainter, QRegion
+        from trading_helper.progress_ruler import AccountRuler, render_mobile_ruler
+        app = QApplication.instance() or QApplication([])
+        values = sheet_values()
+        values['運算區']['B9'] = '50000'  # today/account goals co-locate and stack
+        state, reason = calculate_ruler_from_sheet(values, balance=D('50000'), daily_pnl=D('0'))
+        self.assertFalse(reason)
+        self.assertTrue(any(len(nodes) > 1 for _anchor, nodes in display_groups(state.markers)))
+        widget = AccountRuler(compact=True)
+        widget.resize(340, widget.minimumHeight())
+        widget.set_state(state)
+        full = QImage(680, widget.height()*2, QImage.Format_ARGB32)
+        full.fill(Qt.transparent)
+        painter = QPainter(full)
+        painter.scale(2, 2)
+        widget.render(painter, QPoint(), QRegion(), QWidget.DrawChildren)
+        painter.end()
+        trimmed = QImage.fromData(render_mobile_ruler(state))
+        removed = full.height() - trimmed.height()
+        self.assertEqual(full.copy(0, removed, 680, trimmed.height()), trimmed)
+        self.assertTrue(all(full.pixelColor(x, y).alpha() == 0
+                            for y in range(removed) for x in range(680)))
+        self.assertEqual(widget.minimumHeight(), AccountRuler.AXIS + 64)
+        widget.deleteLater()
 
 
 def instruction():
@@ -211,6 +242,9 @@ class RulerGui(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda _:None):
             self.win = gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.win.internal_platform.setCurrentText("cTrader")
+            self.win.external_platform.setCurrentText("MT5")
         self.win.show()
         self.app.processEvents()
 
@@ -256,8 +290,13 @@ class RulerGui(unittest.TestCase):
             return {key:sheet_values()[config["worksheet"]].get(key, "") for key in refs}
         w.reader.read_a1_values = stub
         w._read_sheet_task()
-        # The optional normal-trade cells are read in the same request.
-        self.assertIn(("運算區", ("B2", "F7", "F6", "B9", "C20", "B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16")), observed)
+        # The optional normal-trade cells are read in the same request,
+        # and so are the margin cells (槓桿 B31 with 手數 E8 / 餘額 C6).
+        tabs = dict(v for v in observed if v[1] != ("A12", "A20", "E12"))
+        self.assertEqual(tabs["運算區"][:13], ("B2", "F7", "F6", "B9", "C20", "B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16"))
+        self.assertEqual(tabs["運算區"][13:], ("A31", "B31", "A32", "B32", "A33", "B33", "B43"))
+        self.assertIn("E8", tabs["主要計算區"])
+        self.assertIn("C6", tabs["主要計算區"])
         self.assertEqual(
             [v[0] for v in observed if v[1]!=("A12", "A20", "E12")],
             ["運算區", "主要計算區"]
@@ -336,10 +375,10 @@ class RulerGui(unittest.TestCase):
             {"今天獲利目標", "帳號獲利目標"},
         )
         dot_x = round(xs[D("55000")])
-        normal = ruler.grab().toImage().pixelColor(dot_x, 94)
-        QTest.mouseMove(ruler, QPoint(dot_x, 94))
+        normal = ruler.grab().toImage().pixelColor(dot_x, ruler.AXIS + 5)
+        QTest.mouseMove(ruler, QPoint(dot_x, ruler.AXIS + 5))
         self.app.processEvents()
-        hovered = ruler.grab().toImage().pixelColor(dot_x, 94)
+        hovered = ruler.grab().toImage().pixelColor(dot_x, ruler.AXIS + 5)
         self.assertGreater(
             hovered.red() + hovered.green() + hovered.blue(),
             normal.red() + normal.green() + normal.blue(),
@@ -347,7 +386,7 @@ class RulerGui(unittest.TestCase):
         self.assertEqual(ruler._hot_anchor, D("55000"))
         self.assertIn("55,035", ruler.toolTip())
         self.assertIn("55,000", ruler.toolTip())
-        QTest.mouseMove(ruler, QPoint(200, 80))
+        QTest.mouseMove(ruler, QPoint(ruler.width() // 2, 40))
         self.app.processEvents()
         self.assertIsNone(ruler._hot_anchor)
 
@@ -361,13 +400,13 @@ class RulerGui(unittest.TestCase):
         ruler = w.account_ruler
         _, xs, _ = ruler._geometry()
         x = round(xs[D("54551")])
-        normal = ruler.grab().toImage().pixelColor(x, 89)
+        normal = ruler.grab().toImage().pixelColor(x, ruler.AXIS)
         # Current equity marker is noticeably purple, not pale grey.
         self.assertGreater(normal.blue(), normal.red() + 30)
         self.assertGreater(normal.red(), normal.green() + 20)
-        QTest.mouseMove(ruler, QPoint(x, 89))
+        QTest.mouseMove(ruler, QPoint(x, ruler.AXIS))
         self.app.processEvents()
-        hovered = ruler.grab().toImage().pixelColor(x, 89)
+        hovered = ruler.grab().toImage().pixelColor(x, ruler.AXIS)
         self.assertGreater(sum((hovered.red(), hovered.green(), hovered.blue())),
                            sum((normal.red(), normal.green(), normal.blue())))
         self.assertEqual(ruler._hot_anchor, D("54551"))
@@ -384,14 +423,14 @@ class RulerGui(unittest.TestCase):
         initial_x = round(coords[D("50000")])
         current_x = round(coords[D("54551")])
         img = ruler.grab().toImage()
-        initial = img.pixelColor(initial_x, 89)
-        current = img.pixelColor(current_x, 89)
+        initial = img.pixelColor(initial_x, ruler.AXIS)
+        current = img.pixelColor(current_x, ruler.AXIS)
         # The initial dot stays neutral grey and less luminous than current.
         self.assertLess(max(initial.red(), initial.green(), initial.blue()), 155)
         self.assertGreater(current.blue() - current.red(), 30)
-        QTest.mouseMove(ruler, QPoint(initial_x, 89))
+        QTest.mouseMove(ruler, QPoint(initial_x, ruler.AXIS))
         self.app.processEvents()
-        highlighted = ruler.grab().toImage().pixelColor(initial_x, 89)
+        highlighted = ruler.grab().toImage().pixelColor(initial_x, ruler.AXIS)
         self.assertGreater(
             highlighted.red() + highlighted.green() + highlighted.blue(),
             initial.red() + initial.green() + initial.blue() + 120,
@@ -412,7 +451,7 @@ class RulerGui(unittest.TestCase):
             w.parameter_inputs["internal_balance"].returnPressed.emit()
         self.app.processEvents()
         _, coords, _ = ruler._geometry()
-        pix = ruler.grab().toImage().pixelColor(round(coords[D("50000")]), 89)
+        pix = ruler.grab().toImage().pixelColor(round(coords[D("50000")]), ruler.AXIS)
         self.assertLess(max(pix.red(), pix.green(), pix.blue()), 155)
 
     def test_dynamic_middle_segment_and_inverse_hedge_labels(self):
@@ -430,7 +469,7 @@ class RulerGui(unittest.TestCase):
         self.assertFalse(w.ruler_win_label.isVisible())
         self.assertFalse(w.ruler_loss_label.isVisible())
         self.assertTrue(ruler.isVisible())
-        self.assertEqual(len(ruler._segment_regions), 2)
+        self.assertEqual({side for _, side in ruler._segment_regions}, {"loss", "win"})
         original_centers = [rect.center().x() for rect, _ in ruler._segment_regions]
         # Typing is only a draft and must not move the ruler.
         entry = w.parameter_inputs["internal_balance"]
@@ -541,20 +580,15 @@ class RulerGui(unittest.TestCase):
         self.app.processEvents()
         ruler = w.account_ruler
         ruler.grab()
-        matches = [
-            rect for rect, anchor in ruler._hit_regions
-            if anchor == D("50000") and rect.width() > 70
-        ]
-        self.assertEqual(len(matches), 2)
+        matches = [rect for rect, anchor in ruler._hit_regions if anchor == D("50000")]
+        self.assertTrue(matches)
         for rect in matches:
             self.assertLess(rect.bottom(), ruler.height())
-        self.assertAlmostEqual(sorted(rect.center().x() for rect in matches)[0], ruler.width()*.25)
-        self.assertAlmostEqual(sorted(rect.center().x() for rect in matches)[1], ruler.width()*.75)
         grouped = dict(display_groups(ruler.state.markers))
         self.assertEqual({name for name, _ in grouped[D("50000")]},
                          {"帳號初始餘額", "當前餘額"})
 
-    def test_balance_labels_translate_together_and_only_swap_on_loss(self):
+    def test_scale_stays_linear_and_everything_fits_inside(self):
         from trading_helper.progress_ruler import AccountRuler
         for compact in (False, True):
             ruler = AccountRuler(compact=compact)
@@ -564,43 +598,19 @@ class RulerGui(unittest.TestCase):
                     with self.subTest(compact=compact, goal=goal, balance=balance):
                         data = sheet_values()
                         data['運算區']['B9'] = goal
-                        state, error = calculate_ruler_from_sheet(data, balance=D(balance), daily_pnl=D('0'))
+                        state, error = calculate_ruler_from_sheet(data, balance=D(balance), daily_pnl=D('12.5'))
                         self.assertFalse(error)
+                        self.assertEqual(state.daily_pnl, D('12.5'))
                         ruler.set_state(state)
-                        labels = ruler._balance_labels()
-                        self.assertEqual(len(labels), 2)
-                        centers = [label[2].center().x() for label in labels]
-                        self.assertAlmostEqual(centers[1]-centers[0], ruler.width()*.5)
-                        direction = D(balance)-D('50000')
-                        self.assertGreaterEqual((centers[0]-ruler.width()*.25)*float(direction), 0)
-                        if not direction:
-                            self.assertAlmostEqual(centers[0], ruler.width()*.25)
-                        self.assertGreaterEqual(labels[0][2].left(), 5)
-                        self.assertLessEqual(labels[1][2].right(), ruler.width()-5)
-                        self.assertEqual(labels[1][0], '當前餘額' if D(balance)>=D('50000') else '帳號初始餘額')
-                        self.assertLessEqual(labels[0][2].right(), labels[1][2].left())
-                        # Positioning labels must not turn the scale into two independent half-scales.
+                        ruler.grab()
                         _, coordinates, x_for = ruler._geometry()
                         low, high = min(coordinates), max(coordinates)
-                        expected = 37 + float((state.balance-low)/(high-low))*(ruler.width()-74)
+                        expected = 10 + float((state.balance-low)/(high-low))*(ruler.width()-20)
                         self.assertAlmostEqual(x_for(state.balance), expected)
-                        ruler.grab()
-
-    def test_balance_pair_moves_proportionally_and_stops_at_loss_or_goal(self):
-        from trading_helper.progress_ruler import AccountRuler
-        ruler = AccountRuler(compact=True)
-        ruler.resize(312, 186)
-        positions = {}
-        for balance in ('43000', '46500', '48250', '50000', '52500', '55000', '57000'):
-            state, _ = calculate_ruler_from_sheet(sheet_values(), balance=D(balance), daily_pnl=D('0'))
-            ruler.set_state(state)
-            positions[balance] = ruler._balance_labels()[0][2].center().x()
-        self.assertAlmostEqual(positions['43000'], positions['46500'])
-        self.assertAlmostEqual(positions['55000'], positions['57000'])
-        self.assertAlmostEqual(positions['46500'], ruler.width()*.20)
-        self.assertAlmostEqual(positions['55000'], ruler.width()*.30)
-        self.assertAlmostEqual(positions['48250'], (positions['46500']+positions['50000'])/2)
-        self.assertAlmostEqual(positions['52500'], (positions['55000']+positions['50000'])/2)
+                        for rect, _ in ruler._hit_regions + ruler._segment_regions:
+                            self.assertGreaterEqual(rect.left(), -2)
+                            self.assertLessEqual(rect.right(), ruler.width() + 2)
+                            self.assertLessEqual(rect.bottom(), ruler.height())
 
     def test_layout_c_keeps_label_lanes_separate_at_small_window(self):
         w = self.win
@@ -614,8 +624,8 @@ class RulerGui(unittest.TestCase):
                 self.app.processEvents()
                 ruler = w.account_ruler
                 ruler.grab()
-                self.assertGreaterEqual(w.height(), 660)
-                self.assertGreaterEqual(ruler.height(), 206)
+                self.assertGreaterEqual(w.height(), 620)
+                self.assertGreaterEqual(ruler.height(), ruler.AXIS + 64)
                 from PySide6.QtWidgets import QGroupBox
                 from PySide6.QtCore import QPoint
                 data = w.trade_page.findChild(QGroupBox, "dataCard")
@@ -629,24 +639,69 @@ class RulerGui(unittest.TestCase):
                     w.trade_page.height()
                 )
                 self.assertFalse(w.ruler_settings_button.isVisible())
-                self.assertEqual(len(ruler._segment_regions), 2)
-                # Label boxes occupy independent upper and lower rows.
+                self.assertEqual({side for _, side in ruler._segment_regions}, {"loss", "win"})
+                # Today's labels above the scale, the account's below it.
                 label_rects = [
-                    rect for rect, _ in ruler._hit_regions
-                    if rect.width() > 70
+                    rect for rect, anchor in ruler._hit_regions
+                    if rect.width() > 30 and rect.height() > 24 and anchor != ruler.state.balance
                 ]
-                top = sorted((r for r in label_rects if r.y() < 100),
+                top = sorted((r for r in label_rects if r.bottom() < ruler.AXIS),
                              key=lambda r:r.left())
-                bottom = sorted((r for r in label_rects if r.y() >= 100),
+                bottom = sorted((r for r in label_rects if r.top() > ruler.AXIS),
                                 key=lambda r:r.left())
-                self.assertEqual(len(top), 3)
-                self.assertEqual(len(bottom), 2)
+                self.assertGreaterEqual(len(top), 2)
+                self.assertGreaterEqual(len(bottom), 1)
+                self.assertEqual(len(top) + len(bottom), len(label_rects))
                 for lane in (top, bottom):
                     for left, right in zip(lane, lane[1:]):
                         self.assertLessEqual(left.right(), right.left() + 1)
                 for rect in label_rects:
                     self.assertGreaterEqual(rect.left(), 0)
                     self.assertLessEqual(rect.right(), ruler.width())
+
+    def test_today_labels_above_and_account_labels_pinned_below_at_the_ends(self):
+        from trading_helper.progress_ruler import AccountRuler
+        for compact, width in ((True, 312), (True, 340), (False, 600)):
+            with self.subTest(compact=compact, width=width):
+                ruler = AccountRuler(compact=compact)
+                ruler.resize(width, ruler.minimumHeight())
+                state, error = calculate_ruler_from_sheet(sheet_values(), balance=D("50301.95"),
+                                                          daily_pnl=D("12.5"))
+                self.assertFalse(error)
+                ruler.set_state(state)
+                ruler.grab()
+                amounts = dict(state.markers)
+                rects = {anchor: rect for rect, anchor in ruler._hit_regions
+                         if rect.height() > 24 and anchor != state.balance}
+                for name in ("每日最大虧損", "今天獲利目標"):
+                    self.assertLess(rects[amounts[name]].bottom(), ruler.AXIS, name)
+                left, right = rects[amounts["最大虧損"]], rects[amounts["帳號獲利目標"]]
+                self.assertGreater(left.top(), ruler.AXIS)
+                self.assertGreater(right.top(), ruler.AXIS)
+                self.assertAlmostEqual(left.left(), 0, delta=0.5)             # pinned to the left end
+                self.assertAlmostEqual(right.right(), ruler.width(), delta=0.5)
+
+    def test_scale_colors_now_to_daily_loss_limit_and_now_to_today_goal(self):
+        # Violet: current balance down to the nearer loss limit; silver: up to
+        # the nearer goal - not where one more trade lands.
+        from trading_helper.progress_ruler import AccountRuler
+        ruler = AccountRuler()
+        ruler.resize(600, ruler.minimumHeight())
+        state, error = calculate_ruler_from_sheet(sheet_values(), balance=D("50301.95"),
+                                                  daily_pnl=D("12.5"))
+        self.assertFalse(error)
+        ruler.set_state(state)
+        ruler.grab()
+        amounts = dict(state.markers)
+        _groups, _coords, x_for = ruler._geometry()
+        segments = {side: rect for rect, side in ruler._segment_regions
+                    if rect.height() == 20}
+        risk = max(amounts["最大虧損"], amounts["每日最大虧損"])
+        goal = min(amounts["今天獲利目標"], amounts["帳號獲利目標"])
+        self.assertAlmostEqual(segments["loss"].left(), x_for(risk), delta=0.5)
+        self.assertAlmostEqual(segments["loss"].right(), x_for(state.balance), delta=0.5)
+        self.assertAlmostEqual(segments["win"].left(), x_for(state.balance), delta=0.5)
+        self.assertAlmostEqual(segments["win"].right(), max(x_for(goal), x_for(state.balance) + 6), delta=0.5)
 
     def test_no_injected_trade_callbacks(self):
         w = self.win

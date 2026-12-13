@@ -184,9 +184,12 @@ class StageBalanceWarningTests(unittest.TestCase):
         self.assertTrue(self.w._balance_warning_active())
         self.w.reader.read = lambda _: replace(self.w.instruction, internal_balance=Decimal('54000'))
         self.w.reader.read_a1_values = MagicMock(side_effect=ValidationError('無法讀取門檻'))
-        self.w._read_sheet_task()
+        with self.assertRaises(ValidationError):
+            self.w._read_sheet_task()
         self.qtapp.processEvents()
         self.assertTrue(self.w._balance_warning_active())
+        with self.assertRaises(gui.AutomationError):
+            self.w._require_instruction()
 
     def test_previous_worksheet_readback_cannot_release_new_warning(self):
         self.load()
@@ -294,14 +297,28 @@ class StageBalanceWarningTests(unittest.TestCase):
         self.change_stage()
         self.assertEqual(self.w.reader.writes, [{'A4': '真金階段'}])
         self.assertEqual(self.w.stage_selector.currentText(), '真金階段')
+        # The confirmed stage stays selected. Its follow-up cash read only
+        # WAITS here (start-up platform check): waiting locks nothing (only
+        # reading / writing does). Missing bindings finish without a broker.
+        manager=self.w._sheet_balance_sync_manager
+        self.assertTrue(manager.busy)
+        self.assertFalse(manager.active)
+        self.w._refresh_operation_controls()
+        self.assertTrue(self.w.stage_selector.isEnabled())
+        # This test has no startup platform flow; release its constructor flag.
+        self.w._startup_platform_check_pending=False
+        with patch.object(self.w,'read_internal_balance') as platform_read:
+            manager.advance()
+        platform_read.assert_not_called()
+        self.w._refresh_operation_controls()
         self.assertTrue(self.w.stage_selector.isEnabled())
         self.assertTrue(self.w.balance_warning_badge.isVisible())
         self.assertIs(type(self.w.balance_warning_badge), type(self.w.expected_sl_warning_badge))
         self.assertEqual(self.w.balance_warning_badge.size(), self.w.expected_sl_warning_badge.size())
         entry = self.w.parameter_inputs['internal_balance']
-        # corner of the text box, left of the flush-right read button
+        # Whole-field corner, shared with the sidebar and introduction marker.
         self.assertEqual(self.w.balance_warning_badge.x(),
-                         entry.geometry().right()+1-self.w.read_balance_button.width()-14)
+                         entry.geometry().right()+1-14)
         self.assertEqual(self.w.balance_warning_badge.y(), 1)
         self.assertIsNone(self.w.instruction)
         self.assertEqual(self.w.data_labels['internal_tp'].text(), '0')
@@ -502,5 +519,6 @@ class ProfitTargetBadgeTests(unittest.TestCase):
         from trading_helper.gui import TradingHelperApp
         note = "已達到獲利目標,如有開啟來回打請確認當天起始階段是否在前一天的每日最大虧損附近"
         self.assertTrue(TradingHelperApp._pnl_warning(note))
-        self.assertEqual(TradingHelperApp._trade_value_message(note)[0], "請確認每日獲利/虧損")
+        self.assertEqual(TradingHelperApp._trade_value_message(note)[0], "今日獲利目標已達成")
+        self.assertIn("無須繼續進場", TradingHelperApp._trade_value_message(note)[1])
         self.assertFalse(TradingHelperApp._pnl_warning("場內餘額高於帳號獲利目標 $51,750.00。"))

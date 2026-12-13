@@ -3,12 +3,16 @@ from __future__ import annotations
 import csv
 import io
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
 from typing import Any
 
 from .models import TradeInstruction, ValidationError
+from .products import (
+    INDEX_CALC_CELLS, INDEX_CALC_TAB, PRODUCT_CELL, apply_sheet_product, index_from_sheet,
+)
 
 
 MISSING_SPREADSHEET_URL_MESSAGE = (
@@ -103,10 +107,18 @@ def _csv_export_url(url: str, gid: str) -> str:
 
 class SheetReader:
     def __init__(self) -> None:
+        # The rows the last read() of this thread fetched (A12 / A20 / E12
+        # are then taken from the same moment of the sheet, one request less).
+        self._last_read = threading.local()
         self._worksheet_cache: dict[tuple[str, str, str], Any] = {}
+        # Every tab of a workbook, fetched once (sign-in + open + one tab
+        # list): a 方案's other tabs (運算區) then need no extra opening.
+        self._workbook_tabs: dict[tuple[str, str], list[Any]] = {}
 
     def read(self, config: dict[str, Any]) -> TradeInstruction:
+        self._last_read.rows = None
         rows = self._fetch_rows(config)
+        self._last_read.rows = (self._rows_key(config), rows)
         if not rows:
             raise ValidationError("工作表沒有資料。")
         if config.get("data_layout", "row") == "cells":
@@ -153,6 +165,9 @@ class SheetReader:
             # These are actual read-back values, for display only, never an order.
             if not hasattr(exc, "display_values"):
                 exc.display_values = dict(mapped)
+                # The row the values came from: 場內餘額 / 每日獲利/虧損 can
+                # still be written there (see TradingHelperApp._profile_sheet_cash).
+                exc.source_row = row_number
             raise
 
     def _read_cells(
@@ -224,6 +239,22 @@ class SheetReader:
             mapped["point_size"] = defaults.get("point_size", "0.0001")
         if not mapped.get("price_digits"):
             mapped["price_digits"] = defaults.get("price_digits", "5")
+        # 主要計算區 D2 names the product. Only an exact index name changes
+        # anything; gold / blank / other keeps the same values as before.
+        try:
+            product_text, _ = _cell_or_literal(
+                rows, PRODUCT_CELL, allow_literal=False
+            )
+        except ValidationError:
+            product_text = ""
+        calc = None
+        if index_from_sheet(product_text) is not None:
+            # 指數才多讀一次 運算區（黃金完全不變、不多花時間）。
+            calc = self.read_a1_values(
+                {**config, "worksheet": INDEX_CALC_TAB, "_worksheet_name_override": True},
+                list(INDEX_CALC_CELLS),
+            )
+        mapped = apply_sheet_product(mapped, product_text, calc)
         return self._instruction_from_values(min(source_rows, default=1), mapped)
 
     def _fetch_rows(self, config: dict[str, Any]) -> list[list[str]]:
@@ -272,25 +303,54 @@ class SheetReader:
         cached = self._worksheet_cache.get(cache_key)
         if cached is not None:
             return cached
+        book_key = (credential_file, spreadsheet_url)
         try:
+            def find(tabs):
+                for tab in tabs:
+                    if (str(tab.id) == str(gid) if target[0] == "gid"
+                            else tab.title == worksheet_name):
+                        return tab
+                return None
+
             def open_worksheet():
-                spreadsheet = gspread.service_account(
-                    filename=credential_file
-                ).open_by_url(spreadsheet_url)
-                if target[0] == "gid":
-                    worksheet = spreadsheet.get_worksheet_by_id(int(gid))
-                    if worksheet is None:
+                tabs = self._workbook_tabs.get(book_key)
+                worksheet = find(tabs) if tabs is not None else None
+                if worksheet is None:
+                    # First time, or a tab added / renamed since: list again.
+                    tabs = gspread.service_account(
+                        filename=credential_file
+                    ).open_by_url(spreadsheet_url).worksheets()
+                    self._workbook_tabs[book_key] = tabs
+                    worksheet = find(tabs)
+                if worksheet is None:
+                    if target[0] == "gid":
                         raise ValidationError(
                             f"網址中的工作表 GID {gid} 不存在。"
                         )
-                    return worksheet
-                return spreadsheet.worksheet(worksheet_name)
+                    raise gspread.exceptions.WorksheetNotFound(worksheet_name)
+                return worksheet
 
             worksheet = self._run_gspread(open_worksheet)
             self._worksheet_cache[cache_key] = worksheet
             return worksheet
         except Exception as exc:
             raise ValidationError(f"Google 試算表 API 錯誤：{exc}") from exc
+
+    def prewarm(self, config: dict[str, Any], tab_names=()) -> None:
+        """Open a 方案's sheet (and its other tabs) ahead of time, read only,
+        so switching to that 方案 later does not wait for the opening."""
+        if config.get("mode") != "service_account":
+            return
+        self._open_gspread_worksheet(config)
+        for name in tab_names:
+            self._open_gspread_worksheet(
+                {**config, "worksheet": name, "_worksheet_name_override": True}
+            )
+
+    def spreadsheet_title(self, config: dict[str, Any]) -> str:
+        """The 試算表名稱 of this 方案's sheet only, no tab name (read only)."""
+        worksheet = self._open_gspread_worksheet(config)
+        return str(getattr(getattr(worksheet, "spreadsheet", None), "title", "") or "")
 
     def _run_gspread(self, operation, *, attempts: int = 3):
         last_exc: Exception | None = None
@@ -445,6 +505,29 @@ class SheetReader:
         targets = self.resolve_field_targets(config, fields, source_row=source_row)
         return self._batch_get_values(worksheet, list(targets.values()))
 
+    @staticmethod
+    def _rows_key(config: dict[str, Any]) -> tuple:
+        return tuple(str(config.get(key, "")) for key in (
+            "mode", "spreadsheet_url", "gid", "worksheet", "_worksheet_name_override",
+            "service_account_file", "data_layout"))
+
+    def read_a1_values_after_read(
+        self, config: dict[str, Any], references: list[str]
+    ) -> dict[str, str]:
+        """Cells of the sheet read() just fetched in this thread (same
+        worksheet, same formatted values); otherwise one normal request."""
+        last = getattr(self._last_read, "rows", None)
+        if last is None or last[0] != self._rows_key(config):
+            return self.read_a1_values(config, references)
+        rows = last[1]
+        values: dict[str, str] = {}
+        for reference in references:
+            row_index, column_index = _cell_position(reference)
+            values[reference] = (rows[row_index][column_index]
+                                 if row_index < len(rows) and column_index < len(rows[row_index])
+                                 else "")
+        return values
+
     def read_a1_values(
         self, config: dict[str, Any], references: list[str]
     ) -> dict[str, str]:
@@ -462,6 +545,42 @@ class SheetReader:
             return values
         worksheet = self._open_gspread_worksheet(config)
         return self._batch_get_values(worksheet, references)
+
+    def read_tabs_a1_values(
+        self, config: dict[str, Any], tabs: dict[str, Any]
+    ) -> dict[str, dict[str, str]]:
+        """Cells of several tabs of the SAME workbook in ONE request, so they
+        are one moment of the sheet (e.g. 運算區 B31 槓桿 that depends on
+        主要計算區 E8 手數). Read only. If that single request is not possible,
+        the tabs are read one by one as before."""
+        tabs = {name: list(cells) for name, cells in tabs.items() if cells}
+        if not tabs:
+            return {}
+        if config.get("mode") == "service_account":
+            try:
+                first = next(iter(tabs))
+                worksheet = self._open_gspread_worksheet(
+                    {**config, "worksheet": first, "_worksheet_name_override": True}
+                )
+                spreadsheet = getattr(worksheet, "spreadsheet", None)
+                pairs = [(name, cell) for name, cells in tabs.items() for cell in cells]
+                ranges = [f"'{name}'!{cell}" for name, cell in pairs]
+                reply = self._run_gspread(lambda: spreadsheet.values_batch_get(ranges))
+                blocks = (reply or {}).get("valueRanges", [])
+                if len(blocks) == len(pairs):
+                    result: dict[str, dict[str, str]] = {name: {} for name in tabs}
+                    for (name, cell), block in zip(pairs, blocks):
+                        rows = block.get("values") or []
+                        result[name][cell] = str(rows[0][0]) if rows and rows[0] else ""
+                    return result
+            except Exception:
+                pass
+        return {
+            name: self.read_a1_values(
+                {**config, "worksheet": name, "_worksheet_name_override": True}, cells
+            )
+            for name, cells in tabs.items()
+        }
 
     def write_a1_values(
         self, config: dict[str, Any], values: dict[str, str]

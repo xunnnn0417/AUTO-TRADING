@@ -38,4 +38,35 @@ def rest_occurrences(value, now):
             continue
         local = datetime.combine(day, datetime.min.time(), TAIPEI).replace(hour=12)
         times.append(local.replace(hour=5 if is_us_dst(local) else 6))
-    return times
+    return [when for when in (rest_start(t) for t in times) if when is not None]
+
+
+def rest_start(normal):
+    """US holidays: an early close moves the rest start earlier; a New York
+    day with no gold trading has no rest start (nothing open to close)."""
+    from .market_holidays import closed_day_for, early_close_for
+    if closed_day_for(normal) is not None:
+        return None
+    early = early_close_for(normal)
+    close = early.close_at() if early is not None else None
+    return close if close is not None and close < normal else normal
+
+
+def normal_rest_start(when):
+    """The usual (non-holiday) rest start of the same trading day."""
+    if early_close_for_moment(when) is None:
+        return when
+    local = when.astimezone(TAIPEI)
+    day = local.date() if local.hour < 12 else local.date() + timedelta(days=1)
+    noon = datetime.combine(day, datetime.min.time(), TAIPEI).replace(hour=12)
+    return noon.replace(hour=5 if is_us_dst(noon) else 6)
+
+
+def early_close_for_moment(when):
+    """The early-close holiday a (possibly early) rest start belongs to."""
+    from .market_holidays import early_close_for
+    local = when.astimezone(TAIPEI)
+    day = local.date() if local.hour < 12 else local.date() + timedelta(days=1)
+    noon = datetime.combine(day, datetime.min.time(), TAIPEI).replace(hour=12)
+    special = early_close_for(noon.replace(hour=5 if is_us_dst(noon) else 6))
+    return special if special is not None and special.close_at() == when.astimezone(TAIPEI) else None

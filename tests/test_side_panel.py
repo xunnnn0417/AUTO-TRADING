@@ -33,6 +33,27 @@ class SidePanelTests(unittest.TestCase):
         self.qtapp.processEvents()
         return self.w.side_panel
 
+
+    def test_hovering_a_profile_shows_its_full_name(self):
+        from PySide6.QtCore import Qt
+        panel = self.open_panel()
+        panel.sync_from_main()
+        combo = panel.profile_selector
+        self.assertTrue(panel.testAttribute(Qt.WA_AlwaysShowToolTips))   # even when not focused
+        from trading_helper.compact_controls import HoverStageCombo
+        probe = HoverStageCombo()                     # same control, without switching 方案
+        probe.addItems(["Lark_50k_exam_phase_two_long_name", "ab"])
+        self.assertTrue(probe.name_is_cut())          # cut off: hovering shows it in full
+        probe.setCurrentIndex(1)
+        self.assertFalse(probe.name_is_cut())         # fits: nothing pops up
+        live = panel.live_profile
+        live.show_payload({"profile": "Lark_50k_考試", "choices": []}, "Lark_50k_考試")
+        panel.live_flyout.resize(380, 160)
+        panel.live_flyout.layout().activate()
+        self.assertGreater(live.width(), 74)          # uses the header's room
+        for index in range(combo.count()):
+            self.assertEqual(combo.itemData(index, Qt.ToolTipRole), combo.itemText(index))
+
     def test_late_window_move_is_redocked_after_geometry_events_settle(self):
         panel = self.open_panel()
         area = panel._screen.availableGeometry()
@@ -95,8 +116,73 @@ class SidePanelTests(unittest.TestCase):
         panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": {"external": {"sl": -5, "tp": 2, "pnl": -1}, "internal": {"sl": -5, "tp": 8, "pnl": 1}, "sl_price": 1.0, "tp_price": 2.0, "entry_price": 1.5, "price": 1.6, "zero": 0.5, "x": 0.6}})
         self.assertFalse(panel.live_button.isChecked())          # only once
 
+    def test_new_position_later_opens_live_pnl_only(self):
+        panel = self.open_panel()
+        panel._auto_live_done = True                             # start-up window is over
+        panel.live_button.setChecked(False)
+        state = {"external": {"sl": -5, "tp": 2, "pnl": -1}, "internal": {"sl": -5, "tp": 8, "pnl": 1},
+                 "sl_price": 1.0, "tp_price": 2.0, "entry_price": 1.5, "price": 1.6, "zero": 0.5, "x": 0.6}
+        collapsed = panel.collapsed
+        panel._show_live({"profile": "方案B", "choices": [], "state": None})
+        self.assertFalse(panel.live_button.isChecked())
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertTrue(panel.live_button.isChecked())           # new position: 目前持倉 shows
+        self.assertEqual(panel.collapsed, collapsed)             # the panel itself is unchanged
+        panel.live_button.setChecked(False)
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertFalse(panel.live_button.isChecked())          # closed by hand: stays closed
+        # A closed card of another 方案 shown and gone again is not a new position.
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": None})
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertFalse(panel.live_button.isChecked())
+        panel._show_live({"profile": "方案B", "choices": [], "state": None})
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertTrue(panel.live_button.isChecked())           # the next new position
+
+    def test_next_position_after_a_closed_card_opens_live_pnl_again(self):
+        # 真金: closed by SL (the 「已結束」 card is listed like a choice), the
+        # user folds 目前持倉, then enters again on the same 方案.
+        panel = self.open_panel()
+        panel._auto_live_done = True
+        name = self.w.profiles.active_name
+        state = dict(external=dict(sl=-35, tp=50, pnl=12), internal=dict(sl=-22, tp=30, pnl=-4),
+                     x=.6, zero=.4, sl_price=5, tp_price=25, entry_price=10, price=10)
+        self.w._on_live_raw({"profile": name, "choices": [], "state": None})
+        self.w._on_live_raw({"profile": name, "choices": [name], "state": state})
+        self.assertTrue(panel.live_button.isChecked())           # first position
+        with patch.object(self.w, "_after_close_update"), \
+             patch.object(self.w, "_after_close_background"), \
+             patch.object(gui.QTimer, "singleShot"):
+            self.w._live_pnl_closed({"profile": name, "ticket": 1, "outcome": "sl"})
+        self.w._on_live_raw({"profile": name, "choices": [], "state": None})
+        self.assertIn(name, self.w.live_pnl_payload["choices"])  # the card
+        panel.live_button.setChecked(False)                      # folded by hand
+        self.w._on_live_raw({"profile": name, "choices": [name], "state": state})
+        self.assertIsNone(self.w.shown_after_close_card())
+        self.assertTrue(panel.live_button.isChecked())           # opens again by itself
+
+    def test_new_position_waits_while_the_panel_is_hidden_or_switched_off(self):
+        panel = self.open_panel()
+        panel._auto_live_done = True
+        panel.live_button.setChecked(False)
+        state = {"external": {"sl": -5, "tp": 2, "pnl": -1}, "internal": {"sl": -5, "tp": 8, "pnl": 1},
+                 "sl_price": 1.0, "tp_price": 2.0, "entry_price": 1.5, "price": 1.6, "zero": 0.5, "x": 0.6}
+        panel._show_live({"profile": "方案B", "choices": [], "state": None})
+        panel.hide()                                             # hidden while a platform is operated
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertFalse(panel.live_button.isChecked())
+        panel.show()
+        panel._open_live_when_free()
+        self.assertTrue(panel.live_button.isChecked())           # opens once the panel is back
+        panel.live_button.setChecked(False)
+        self.w.side_panel_checkbox.setChecked(False)
+        panel._show_live({"profile": "方案B", "choices": [], "state": None})
+        panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": state})
+        self.assertFalse(panel.live_button.isChecked())          # 側邊快捷 off: never on its own
+
     def test_live_profile_name_is_plain_with_one_and_a_dropdown_with_two(self):
         panel = self.open_panel()
+        panel._open_live_when_free = lambda: None                # only the name is tested here
         combo = panel.live_profile
         panel._show_live({"profile": "方案B", "choices": ["方案B"], "state": None})
         self.assertEqual(combo.currentText(), "方案B")
@@ -168,6 +254,34 @@ class SidePanelTests(unittest.TestCase):
             repair.assert_not_called()
             panel._handle_dragging = False
 
+    def test_exact_native_place_is_never_fought_over(self):
+        """90 % x 125 %: Qt's rounded place and the exact pixel are 1 px apart;
+        moving between the two made the whole side trembled for ever."""
+        from PySide6.QtCore import QEvent, QObject
+        panel = self.open_panel()
+        area = panel._screen.availableGeometry()
+        exact = area.right() - panel.width()         # 1 px left of Qt's place
+
+        class Moves(QObject):
+            count = 0
+
+            def eventFilter(self, _watched, event):
+                self.count += event.type() == QEvent.Move
+                return False
+        moves = Moves()
+        panel.installEventFilter(moves)
+        with patch('trading_helper.side_panel.ensure_native_sidebar',
+                   side_effect=lambda w, *_: w.x() == exact or w.move(exact, w.y())):
+            panel.move(exact - 40, panel.y())
+            QTest.qWait(60)
+            self.assertEqual(panel.x(), exact)
+            moves.count = 0
+            for _ in range(5):
+                panel.sync_from_main()
+                QTest.qWait(30)
+        self.assertEqual(moves.count, 0)
+        self.assertEqual(panel.x(), exact)
+
     def test_shared_drafts_placeholders_and_enter_use_existing_update_flow(self):
         panel = self.open_panel()
         self.w.instruction = sample()
@@ -209,6 +323,57 @@ class SidePanelTests(unittest.TestCase):
         panel.sync_from_main()
         self.assertFalse(panel.stage_selector.isEnabled())
         self.w._trade_settings_busy = False
+
+    def test_sidebar_product_mirrors_main_and_uses_main_setting_flow(self):
+        from trading_helper.sheet_preferences import TradeSheetSettings, PRODUCT_SETTING
+        panel = self.open_panel()
+        settings = TradeSheetSettings('第一階段', ('第一階段',), dict(C2=False, B6=False, E14=True),
+                                      '黃金', ('黃金', 'NAS100'))
+        self.w._show_trade_sheet_settings((self.w._trade_settings_context(), settings, ''))
+        with patch.object(self.w, '_confirm_trade_setting') as change:
+            panel.sync_from_main()
+            change.assert_not_called()
+            self.assertEqual([panel.product.itemText(i) for i in range(panel.product.count())],
+                             ['GOLD', 'NAS100'])     # same labels as the main window
+            self.assertEqual(panel.product.currentText(), 'GOLD')
+            self.assertTrue(panel.product.isEnabled())
+            panel.product.setCurrentIndex(1)
+            change.assert_called_once_with(PRODUCT_SETTING, 'NAS100')   # D2 keeps its own text
+        self.w._trade_settings_busy = True
+        panel.sync_from_main()
+        self.assertFalse(panel.product.isEnabled())
+        self.w._trade_settings_busy = False
+        # No D2 list (old sheet / CSV): shown, never switchable.
+        self.w._show_trade_sheet_settings((self.w._trade_settings_context(), None, ''))
+        self.w.data_labels['symbol'].setText('XAUUSD')
+        panel.sync_from_main()
+        self.assertEqual(panel.product.currentText(), 'XAUUSD')
+        self.assertFalse(panel.product.isEnabled())
+
+    def test_close_and_home_sit_beside_expected_sl_and_fill_has_its_own_row(self):
+        panel = self.open_panel()
+        panel.sync_from_main()
+        panel._fit_contents()
+        self.qtapp.processEvents()
+        def box(widget):
+            top_left = widget.mapTo(panel, widget.rect().topLeft())
+            return top_left.x(), top_left.y(), widget.width(), widget.height()
+        sl = box(panel.inputs['expected_sl_combined'])
+        close, home, fill = box(panel.close_both_button), box(panel.home_button), box(panel.fill_button)
+        daily = box(panel.inputs['daily_pnl'])
+        self.assertEqual(sl[2], daily[2])                        # 預期 SL keeps the half width
+        self.assertEqual((close[3], home[3]), (36, 36))
+        self.assertLess(abs((close[1] + 18) - (sl[1] + sl[3] / 2)), 2)   # same row as 預期 SL
+        self.assertEqual(close[0], daily[0])                     # right half, edge to edge
+        self.assertEqual(home[0] + home[2], daily[0] + daily[2])
+        self.assertEqual((panel.close_both_button.text(), panel.home_button.text()), ('平倉', '主頁'))
+        self.assertGreater(fill[1], sl[1] + sl[3])               # 填入兩邊 below, on its own
+        self.assertEqual(fill[2], daily[0] + daily[2] - sl[0])
+        with patch.object(panel, 'open_main') as open_main:
+            panel.home_button.clicked.disconnect()
+            panel.home_button.clicked.connect(open_main)
+            panel.home_button.click()
+        open_main.assert_called_once()
 
     def test_stage_popup_keyboard_selection_keeps_the_shared_stage_action(self):
         from trading_helper.sheet_preferences import TradeSheetSettings
@@ -350,9 +515,9 @@ class SidePanelTests(unittest.TestCase):
         self.assertFalse(panel.warnings['expected_sl_combined'].isHidden())
         with patch.object(self.w, '_show_expected_sl_warning') as explain:
             QTest.mouseClick(panel.warnings['expected_sl_combined'], Qt.LeftButton)
-        explain.assert_not_called()
-        self.assertTrue(panel.warning_flyout.isVisible())
-        self.assertIn('-8.92', panel.warning_numbers.text())
+        explain.assert_called_once()                 # the main screen's own question
+        self.assertFalse(panel.warning_flyout.isVisible())
+        self.assertFalse(self.w._side_action_active)
         self.w._balance_warning_context = self.w._trade_settings_context()
         panel.sync_from_main()
         self.assertFalse(panel.warnings['internal_balance'].isHidden())
@@ -369,6 +534,27 @@ class SidePanelTests(unittest.TestCase):
         panel.sync_from_main()
         self.assertTrue(panel.warnings['expected_sl_combined'].isHidden())
 
+    def test_sl_warning_can_be_changed_from_the_side_panel(self):
+        from trading_helper import gui
+        panel = self.open_panel()
+        self.w.instruction = replace(sample(), original_sl_points=Decimal('-12'),
+                                     expected_sl_points=Decimal('-8.92'))
+        self.w._show_instruction(self.w.instruction)
+        panel.sync_from_main()
+        seen = {}
+
+        def answer(*_args, **kw):
+            seen.update(kw, beside=gui.side_origin_panel(self.w))
+            return gui.QMessageBox.Yes
+        with patch.object(gui.QMessageBox, 'question', side_effect=answer), \
+                patch.object(self.w, '_write_trade_parameter_values') as write:
+            QTest.mouseClick(panel.warnings['expected_sl_combined'], Qt.LeftButton)
+        self.assertRegex(seen['yes_text'], r'^改為 -1[234]\.\d\d 並更新$')
+        self.assertIs(seen['beside'], panel)
+        write.assert_called_once()
+        value = Decimal(write.call_args.args[0]['expected_sl_points'])
+        self.assertTrue(Decimal('-14.5') <= value <= Decimal('-12'))
+
     def warning_panel(self):
         panel = self.open_panel()
         self.w.instruction = replace(sample(), original_sl_points=Decimal('-12'),
@@ -382,7 +568,7 @@ class SidePanelTests(unittest.TestCase):
         panel = self.warning_panel()
         self.w.hide()
         panel.events_button.setChecked(True)
-        QTest.mouseClick(panel.warnings['expected_sl_combined'], Qt.LeftButton)
+        QTest.mouseClick(panel.warnings['internal_balance'], Qt.LeftButton)
         self.qtapp.processEvents()
         self.assertTrue(panel.warning_flyout.isVisible())
         self.assertFalse(panel.collapsed)
@@ -391,34 +577,32 @@ class SidePanelTests(unittest.TestCase):
         self.assertIsNone(QApplication.activeModalWidget())
         self.assertEqual(panel.warning_text.textFormat(), Qt.PlainText)
         self.assertLessEqual(panel.warning_flyout.frameGeometry().right(), panel.x())
-        QTest.mouseClick(panel.warnings['internal_balance'], Qt.LeftButton)
         self.assertEqual(panel.warning_title.text(), '場內餘額提醒')
-        self.assertTrue(panel.warning_flyout.isVisible())
         QTest.mouseClick(panel.warnings['internal_balance'], Qt.LeftButton)
         self.assertFalse(panel.warning_flyout.isVisible())
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         QTest.keyClick(panel.warning_flyout, Qt.Key_Escape)
         self.assertFalse(panel.warning_flyout.isVisible())
         self.assertFalse(panel.collapsed)
 
     def test_warning_outside_click_passes_through_and_lifecycle_dismisses(self):
         panel = self.warning_panel()
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         QTest.mouseClick(panel.inputs['daily_pnl'], Qt.LeftButton)
         QTest.keyClicks(panel.inputs['daily_pnl'], '123')
         self.assertFalse(panel.warning_flyout.isVisible())
         self.assertEqual(self.w.parameter_inputs['daily_pnl'].text(), '123')
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         self.w._active_tasks = 1
         panel.sync_from_main()
         self.assertFalse(panel.warning_flyout.isVisible())
         self.w._active_tasks = 0
         panel.sync_from_main()
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         panel.set_collapsed(True)
         self.assertFalse(panel.warning_flyout.isVisible())
         panel.set_collapsed(False)
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         self.w.toggle_side_panel(False)
         self.assertFalse(panel.warning_flyout.isVisible())
 
@@ -428,14 +612,15 @@ class SidePanelTests(unittest.TestCase):
         for y in (area.top(), area.bottom()):
             panel._y = y
             panel.dock()
-            panel._show_warning('expected_sl_combined')
+            panel._show_warning('internal_balance')
             self.assertTrue(area.contains(panel.warning_flyout.frameGeometry()))
             panel._hide_warning()
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
         with patch.object(self.w, '_trade_settings_context', return_value=('different',)):
             panel.sync_from_main()
         self.assertFalse(panel.warning_flyout.isVisible())
-        panel._show_warning('expected_sl_combined')
+        panel._show_warning('internal_balance')
+        self.w._balance_warning_context = None
         self.w.reader.read = lambda _: replace(self.w.instruction, expected_sl_points=Decimal('-15'))
         self.w.reader.read_a1_values = lambda config, cells: {cell: '' for cell in cells}
         self.w._read_sheet_task()
@@ -568,12 +753,14 @@ class SidePanelTests(unittest.TestCase):
                        expected_sl_points=Decimal('-8.92'))
         self.w.instruction = item
         self.w._show_instruction(item)
+        titles = []
         with patch.object(self.w, '_maybe_adjust_repeated_expected_sl', return_value=(item, False)), \
-             patch.object(gui.QMessageBox, 'question', return_value=gui.QMessageBox.No) as question, \
+             patch.object(gui.ThemedMessageBox, 'exec',
+                          lambda box: titles.append(box.windowTitle()) or 0), \
              patch.object(self.w, '_start_fill_worker') as start, \
              patch.object(self.w, '_write_trade_parameter_values') as write:
             panel.fill_button.click()
-        self.assertIn('確認止損與保證金', question.call_args.args)
+        self.assertIn('確認止損與保證金', titles)
         start.assert_not_called()
         write.assert_not_called()
         self.assertTrue(panel.collapsed)
@@ -773,3 +960,127 @@ class SideOriginDialogTests(unittest.TestCase):
         plain = gui.ThemedMessageBox(self.w)
         self.addCleanup(plain.close)
         self.assertIs(plain.parentWidget(), self.w)
+
+
+class SideOriginNoticeTests(unittest.TestCase):
+    """Anything asked for from 側邊快捷 answers beside the side panel."""
+    setUp = fixtures.CompactFollowUpControlsTests.setUp
+    tearDown = fixtures.CompactFollowUpControlsTests.tearDown
+    open_panel = SidePanelTests.open_panel
+
+    @classmethod
+    def setUpClass(cls):
+        cls.qtapp = QApplication.instance() or QApplication([])
+
+    def shown_boxes(self):
+        seen = []
+
+        def fake_exec(box):
+            seen.append(box)
+            box.show()
+            self.qtapp.processEvents()
+            return 0
+        patcher = patch.object(gui.ThemedMessageBox, 'exec', fake_exec)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_close_both_result_from_side_is_at_the_screen_bottom_middle(self):
+        # Side panel too narrow: its 快訊 show at the bottom middle of the screen.
+        panel = self.open_panel()
+        seen = self.shown_boxes()
+        self.w._close_both_from_side = True
+        self.w._show_close_both_result("場內 cTrader：沒有持倉")
+        self.assertEqual(len(seen), 0)
+        toast = panel._screen_toast
+        self.assertTrue(toast.isVisible() and toast.isWindow())
+        area = gui.QApplication.primaryScreen().availableGeometry()
+        frame = toast.frameGeometry()
+        self.assertLessEqual(abs(frame.center().x() - area.center().x()), 1)
+        self.assertLessEqual(abs(frame.bottom() - (area.bottom() - gui.SCREEN_TOAST_LIFT)), 1)
+        self.assertFalse(getattr(toast, "_beside_side_panel", False))
+
+    def test_toast_shown_on_the_side_panel_goes_to_the_screen_too(self):
+        panel = self.open_panel()
+        toast = gui.flash_toast(panel, "兩邊平倉完成；場內 cTrader、場外 MT5 都已確認沒有持倉")
+        self.assertIs(toast, panel._screen_toast)
+        self.assertTrue(toast.isWindow())
+        self.assertIsNone(getattr(panel, "_flash_toast", None))   # never inside the panel
+
+    def test_close_both_result_from_main_is_not_moved(self):
+        self.open_panel()
+        seen = self.shown_boxes()
+        self.w._close_both_from_side = False
+        self.w._side_last_origin = False          # pressed in the main window
+        active = patch.object(gui.QApplication, 'activeWindow', return_value=self.w)
+        active.start()
+        self.addCleanup(active.stop)
+        self.w._show_close_both_result("場內 cTrader：沒有持倉")
+        self.assertEqual(len(seen),0)
+        self.assertTrue(self.w._entry_success_toast.isVisible())
+
+    def test_result_that_comes_later_follows_the_side_panel(self):
+        panel = self.open_panel()
+        seen = self.shown_boxes()
+        panel.hide()                              # hidden while platforms are operated
+        self.w._side_last_origin = True           # 「更新」 pressed in the panel
+        gui.QMessageBox.information(self.w, "更新", "已更新")
+        self.assertIs(seen[-1]._side_panel, panel)
+        self.assertTrue(panel.isVisible())        # brought back with its notice
+        self.w._side_last_origin = False          # main window used again
+        gui.QMessageBox.information(self.w, "更新", "已更新")
+        self.assertIsNone(seen[-1]._side_panel)
+
+    def test_popups_beside_the_panel_never_overlap(self):
+        panel = self.open_panel()
+        panel.set_collapsed(False)
+        self.qtapp.processEvents()
+        boxes = []
+        for title in ("兩邊平倉結果", "目前持倉已結束", "操作未完成"):
+            box = gui.QMessageBox(None)
+            box.setWindowTitle(title)
+            box.setText("第一行\n第二行\n第三行")
+            box.addButton("確認", gui.QMessageBox.AcceptRole)
+            gui.place_beside_side_panel(box, panel)
+            box.show()
+            self.qtapp.processEvents()
+            self.addCleanup(box.close)
+            boxes.append(box)
+        rects = [b.frameGeometry() for b in boxes] + [panel.frameGeometry()]
+        for i, a in enumerate(rects):
+            for b in rects[i + 1:]:
+                self.assertFalse(a.intersects(b), (a, b))
+
+    def test_dragged_away_live_panel_does_not_push_notices_away(self):
+        panel = self.open_panel()
+        panel.set_collapsed(False)
+        self.qtapp.processEvents()
+        flyout = panel.live_flyout
+        flyout.resize(300, 200)
+        flyout.move(10, 10)                       # dragged to the far left
+        flyout.show()
+        self.addCleanup(flyout.hide)
+        size = gui.QSize(420, 150)
+        pos = gui.beside_panel_position(size, panel)
+        self.assertEqual(pos.x(), panel.frameGeometry().left() - gui.BESIDE_GAP - 420)
+        self.assertFalse(gui.QRect(pos, size).intersects(flyout.frameGeometry()))
+
+
+class BallSpotCollapseTests(unittest.TestCase):
+    setUp = fixtures.CompactFollowUpControlsTests.setUp
+    tearDown = fixtures.CompactFollowUpControlsTests.tearDown
+    open_panel = SidePanelTests.open_panel
+
+    @classmethod
+    def setUpClass(cls):
+        cls.qtapp = QApplication.instance() or QApplication([])
+
+    def test_click_where_the_ball_was_folds_the_panel(self):
+        panel = self.open_panel()
+        panel.set_collapsed(False)
+        self.qtapp.processEvents()
+        QTest.mouseClick(panel, Qt.LeftButton, pos=QPoint(panel.width() - 6, 6))
+        self.assertTrue(panel.collapsed)
+        panel.set_collapsed(False)
+        QTest.mouseClick(panel, Qt.LeftButton, pos=QPoint(panel.width() // 2, panel.height() - 4))
+        self.assertFalse(panel.collapsed)               # elsewhere: stays open

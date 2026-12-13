@@ -59,9 +59,10 @@ class ScheduleReminderTests(unittest.TestCase):
         wanted = ['CPI m/m', 'Core CPI m/m', 'PPI m/m', 'Non-Farm Employment Change',
                   'Unemployment Rate', 'Federal Funds Rate', 'FOMC Statement',
                   'FOMC Press Conference', 'FOMC Meeting Minutes', 'Core PCE Price Index m/m',
-                  'Prelim GDP q/q', 'Retail Sales m/m', 'Fed Chair Powell Speaks', '美國 GDP']
+                  'Prelim GDP q/q', 'Retail Sales m/m', 'Fed Chair Powell Speaks', '美國 GDP',
+                  'ADP Non-Farm Employment Change']
         skipped = ['Flash Manufacturing PMI', 'CB Consumer Confidence', 'Prelim GDP Price Index q/q',
-                   'ADP Non-Farm Employment Change', 'Unemployment Claims',
+                   'Unemployment Claims',
                    'FOMC Member Waller Speaks', 'ISM Manufacturing PMI', 'JOLTS Job Openings']
         now = datetime.now(timezone.utc)
         for title in wanted:
@@ -70,7 +71,7 @@ class ScheduleReminderTests(unittest.TestCase):
             self.assertFalse(reminder_wanted(CalendarEvent(now, 'USD', title)), title)
         self.assertFalse(reminder_wanted(CalendarEvent(now, 'AUD', 'CPI y/y')))
 
-    def test_missing_stale_error_or_old_schedule_never_notifies(self):
+    def test_missing_very_old_or_past_schedule_never_notifies(self):
         now = datetime.now(timezone.utc)
         with tempfile.TemporaryDirectory() as folder:
             service = EconomicCalendar(Path(folder) / 'calendar.json')
@@ -78,17 +79,35 @@ class ScheduleReminderTests(unittest.TestCase):
             service.events = [CalendarEvent(now + timedelta(minutes=5), 'USD', 'CPI')]
             seen = []
             service.announcements.connect(seen.extend)
-            service._check_reminders(now)
-            service.source_times['ff'] = now - timedelta(hours=1)
-            service._check_reminders(now)
+            service._check_reminders(now)                       # never loaded
+            service.source_times['ff'] = now - timedelta(days=8)
+            service._check_reminders(now)                       # last week's schedule
             service.source_times['ff'] = now
-            service.source_errors['ff'] = 'offline'
-            service._check_reminders(now)
-            service.source_errors.clear()
             service.events = [CalendarEvent(now - timedelta(minutes=2), 'USD', 'CPI')]
-            service._check_reminders(now)
+            service._check_reminders(now)                       # already past
             self.assertEqual(seen, [])
             service.close()
             service.events = [CalendarEvent(now + timedelta(minutes=5), 'USD', 'CPI')]
             service._check_reminders(now)
             self.assertEqual(seen, [])
+
+    def test_failed_refresh_still_reminds_from_the_stored_schedule(self):
+        """2026-12-04: the feed was 3 h old (asleep, offline, HTTP 429) and the
+        jobs report (非農 / 失業率 / 時薪) gave no reminder at all."""
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as folder:
+            service = EconomicCalendar(Path(folder) / 'calendar.json')
+            self.addCleanup(service.close)
+            service.events = [CalendarEvent(now + timedelta(minutes=14), 'USD', 'Unemployment Rate')]
+            service.source_times['ff'] = now - timedelta(hours=3)
+            service.source_errors['ff'] = 'HTTP 429'
+            seen = []
+            service.announcements.connect(seen.extend)
+            service._check_reminders(now)
+            self.assertEqual(len(seen), 1)
+            self.assertIn('日曆未更新', seen[0].title)
+            service.source_errors.clear()
+            service.source_times['ff'] = now
+            service.events = [CalendarEvent(now + timedelta(minutes=50), 'USD', 'CPI')]
+            service._check_reminders(now)
+            self.assertNotIn('日曆未更新', seen[-1].title)

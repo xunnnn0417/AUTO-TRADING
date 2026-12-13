@@ -37,6 +37,9 @@ class MainPriceUnification(unittest.TestCase):
              patch.object(gui.WindowController,"warm_ocr",return_value=None),\
              patch.object(gui.TradingHelperApp,"read_sheet",lambda self:None):
             self.w=gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.w.internal_platform.setCurrentText("cTrader")
+            self.w.external_platform.setCurrentText("MT5")
         self.w.instruction=instruction()
         self.w._show_instruction(self.w.instruction)
         self.w.show()

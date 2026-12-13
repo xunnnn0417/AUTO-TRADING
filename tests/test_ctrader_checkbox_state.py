@@ -173,6 +173,46 @@ class CTraderCheckboxTests(unittest.TestCase):
                 )
             click.assert_not_called()
 
+    def test_box_shown_a_moment_later_is_read_again_before_any_click(self):
+        # Started from the phone: cTrader just came to the front and UIA
+        # shows the SL box only on the third read. Read again, never click.
+        self.controller.CHECKBOX_SETTLE_SECONDS=1.0
+        reads={"n":0}
+        original=self.ui.descendants
+        def late(control_type):
+            reads["n"]+=1
+            return original(control_type) if reads["n"]>=3 else [self.tp,self.extra]
+        self.ui.descendants=late
+        clicks,coords=self.run_case("sl_checkbox")
+        self.assertEqual((clicks,coords,self.sl.state),(1,[(1536,474)],1))
+        self.assertEqual(reads["n"],3)
+
+    def test_still_missing_after_the_moment_stops_without_clicks(self):
+        self.controller.CHECKBOX_SETTLE_SECONDS=0.3
+        self.sl.name="Unrelated toggle"
+        with patch("pywinauto.Desktop",return_value=SimpleNamespace(
+                  window=lambda handle:self.ui)), \
+             patch("pyautogui.click") as click:
+            with self.assertRaises(AutomationError) as caught:
+                self.controller.refresh_checkbox_checked(
+                    self.window,self.point_sl,"sl_checkbox"
+                )
+            click.assert_not_called()
+        self.assertIn("找到 0 個；畫面上讀不到止損勾選框",str(caught.exception))
+
+    def test_far_box_says_how_far_and_never_clicks(self):
+        self.controller.CHECKBOX_SETTLE_SECONDS=0.3
+        self.point_sl["y_px"]=583                      # 100 px below the box
+        with patch("pywinauto.Desktop",return_value=SimpleNamespace(
+                  window=lambda handle:self.ui)), \
+             patch("pyautogui.click") as click:
+            with self.assertRaises(AutomationError) as caught:
+                self.controller.refresh_checkbox_checked(
+                    self.window,self.point_sl,"sl_checkbox"
+                )
+            click.assert_not_called()
+        self.assertIn("畫面上有 1 個止損勾選框，最近的離校準點 109 px",str(caught.exception))
+
 
 if __name__=="__main__":
     unittest.main()

@@ -1,0 +1,522 @@
+"""Built-in product table: gold (unchanged) plus US / world indices.
+
+Only an exact index name in the sheet's product cell (主要計算區 D2) moves
+LAB onto an index. Anything else there - 黃金, blank, 白銀, a typo - keeps
+every gold path exactly as before; this module then changes nothing.
+
+Index specs are looked up in advance, never typed by the user:
+- GooeyTrade cTrader (Lark): NAS100 "US Nasdaq 100", US30 "US Dow Jones 30",
+  1 pip = 1.0 point, price with 1 decimal, $1 per point per lot. SPX500 there
+  is $10 per point per lot (seen 2026-12-10; the sheet said $1). LAB does not
+  trust any table for this: every platform's money per point per lot is
+  checked on the platform itself and the lots converted (with_platform_contracts).
+- Other cTrader brokers name and size the same index differently (IC Markets:
+  USTEC "USA NASDAQ 100 Index", 1 pip = 0.1). Their full name is confirmed
+  the first time it is seen (keywords below) and remembered per 方案; the
+  pip and the money per point are read back from the order panel itself.
+- GER40 (EUR) and JPN225 (JPY) are not quoted in dollars. They are filled
+  only when the sheet gives each side's money per point already converted
+  to dollars (運算區 B43 場內 Lark cTrader, B51 場外 Bybit MT5); a sheet
+  without them (not synced yet) still stops them, as before.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+PRODUCT_CELL = "D2"
+# 運算區「目前商品」固定格（試算表 2026-12-07 加）：
+#   B43 每手每點$、B46 點數倍數（指數點 ÷ 黃金點）、B50 實際場內止損點數
+#   （手數取到 0.1 之後真正的止損距離）。舊表沒有這些格 → 跟以前一樣。
+#   B51 場外每手每點$（Bybit MT5）。B43／B51 已換成美元（GER40、JPN225 用）。
+INDEX_CALC_TAB = "運算區"
+INDEX_CALC_CELLS = ("B42", "B43", "B44", "B45", "B46", "B47", "B48", "B49", "B50",
+                    "A43", "A51", "B51")
+_INTERNAL_MONEY_LABEL = "目前每手每點$"
+_EXTERNAL_MONEY_LABEL = "目前場外每手每點$"
+# A dollar value of 1 EUR / 1 JPY outside these is not a rate: wrong row.
+_RATE_RANGE = {"EUR": (Decimal("0.7"), Decimal("1.7")),
+               "JPY": (Decimal("0.003"), Decimal("0.015"))}
+
+
+@dataclass(frozen=True)
+class IndexProduct:
+    code: str                  # LAB / GooeyTrade cTrader symbol
+    label: str                 # shown in messages
+    ctrader_description: str   # GooeyTrade full name, checked before Send
+    pip: Decimal               # GooeyTrade cTrader: price move of 1 pip
+    price_digits: int          # decimals used for prices and distances
+    contract: Decimal          # money per 1.0 point per lot (quote currency)
+    aliases: tuple[str, ...]   # every accepted code (MT5 brokers differ)
+    sheet_names: tuple[str, ...]
+    # Words that identify this index in any broker's full name (lower case).
+    keywords: tuple[str, ...] = ()
+    currency: str = "USD"      # quote currency
+    # 場外 Bybit MT5 money per point per lot when it differs (JPN225: ¥1).
+    external_contract: Decimal | None = None
+    # Other cTrader brokers' 場內 money per point per lot (IC Markets test
+    # platform JP225: ¥1, whole lots). The sheet's B43 says which one this
+    # 方案 trades; the order panel's $ row still has to match it.
+    other_contracts: tuple[Decimal, ...] = ()
+
+
+INDEX_PRODUCTS: dict[str, IndexProduct] = {
+    "NAS100": IndexProduct(
+        "NAS100", "那斯達克 100", "US Nasdaq 100", Decimal("1"), 1,
+        Decimal("1"), ("NAS100", "USTEC", "US100"),
+        ("NAS100", "那斯達克", "那斯達克100", "納斯達克", "納斯達克100"),
+        ("nasdaq", "us tech 100", "ustec", "nas100", "us100"),
+    ),
+    "US30": IndexProduct(
+        "US30", "道瓊 30", "US Dow Jones 30", Decimal("1"), 1,
+        Decimal("1"), ("US30", "DJ30", "WS30"),
+        ("US30", "道瓊", "道瓊30", "道瓊工業"),
+        ("dow jones", "wall street 30", "us30", "dj30", "ws30"),
+    ),
+    # Full GooeyTrade names of the indices below are not known yet: they are
+    # confirmed by keywords the first time an order panel shows them.
+    "SPX500": IndexProduct(
+        "SPX500", "標普 500", "", Decimal("1"), 1,
+        Decimal("1"), ("SPX500", "US500", "SP500", "USSPX500"),
+        ("SPX500", "US500", "標普", "標普500"),
+        ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500"),
+    ),
+    # Lark (GooeyTrade) GER40 €1, JPN225 ¥100 per point per lot; Bybit MT5
+    # GER40 €1 (0.1 lots, max 1,500), Nikkei225 ¥1 (whole lots, max 20,000).
+    "GER40": IndexProduct(
+        "GER40", "德指 40", "German DAX 40", Decimal("1"), 1,
+        Decimal("1"), ("GER40", "DE40", "DAX40", "GER30", "DE30"),
+        ("GER40", "DE40", "德指", "德國40", "DAX"),
+        ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30"),
+        "EUR",
+    ),
+    "JPN225": IndexProduct(
+        "JPN225", "日經 225", "Japan Nikkei 225", Decimal("1"), 1,
+        Decimal("100"), ("JPN225", "JP225", "NIKKEI225", "NI225"),
+        ("JPN225", "JP225", "日經", "日經225"),
+        ("nikkei", "japan 225", "jpn225", "jp225"),
+        "JPY", Decimal("1"), (Decimal("1"),),
+    ),
+}
+
+# A different (smaller) contract under a similar name is never auto-confirmed.
+_NAME_EXCLUDE = ("mini", "micro")
+_CURRENCY_TEXT = {"EUR": "歐元", "JPY": "日圓"}
+
+_SUFFIXES = (".", "+", "-", "_")
+_DISTANCE_FIELDS = (
+    "internal_sl_points", "internal_tp_points",
+    "external_sl_points", "external_tp_points",
+)
+
+
+def _plain(text) -> str:
+    return "".join(str(text or "").split()).upper()
+
+
+def index_from_sheet(text) -> IndexProduct | None:
+    """The index named EXACTLY in the product cell, else None (gold path)."""
+    name = _plain(text)
+    if not name:
+        return None
+    for product in INDEX_PRODUCTS.values():
+        if name in {_plain(alias) for alias in product.sheet_names}:
+            return product
+    return None
+
+
+def index_product(symbol) -> IndexProduct | None:
+    """The index a platform / LAB symbol stands for (broker suffixes such as
+    NAS100.r or US30+ included), else None. Gold never matches."""
+    name = str(symbol or "").strip().upper()
+    if not name:
+        return None
+    for product in INDEX_PRODUCTS.values():
+        for alias in product.aliases:
+            if name == alias or any(name.startswith(alias + s) for s in _SUFFIXES):
+                return product
+    return None
+
+
+def index_name_matches(product: IndexProduct, text) -> bool:
+    """A broker's full instrument name plainly names THIS index (and no
+    other index in the table). Used once per 方案 to confirm an unknown name."""
+    name = " ".join(str(text or "").casefold().split())
+    if not name or any(word in name for word in _NAME_EXCLUDE):
+        return False
+
+    def names(item: IndexProduct) -> bool:
+        return any(word in name for word in item.keywords)
+
+    return names(product) and not any(
+        names(other) for other in INDEX_PRODUCTS.values()
+        if other.code != product.code
+    )
+
+
+def is_foreign_index(symbol) -> bool:
+    """An index not quoted in dollars (GER40, JPN225)."""
+    product = index_product(symbol)
+    return product is not None and product.currency != "USD"
+
+
+def usd_per_point(item, role) -> Decimal | None:
+    """Dollars per 1.0 point per lot of one side's lots: the platform's own
+    (checked on it, when it differs from the sheet and LAB changed the lots),
+    else the sheet's (運算區 B43 / B51 of an index). None otherwise - callers
+    keep their own (gold 100, the index table)."""
+    if role not in ("internal", "external"):
+        return None
+    for field in (f"{role}_platform_usd", f"{role}_usd_per_point"):
+        value = getattr(item, field, None)
+        if isinstance(value, Decimal) and value > 0:
+            return value
+    return None
+
+
+def sheet_usd_per_point(item, role) -> Decimal | None:
+    """The sheet's own dollars per point per lot of one side (B43 / B51)."""
+    if role not in ("internal", "external"):
+        return None
+    value = getattr(item, f"{role}_usd_per_point", None)
+    return value if isinstance(value, Decimal) and value > 0 else None
+
+
+# ---- A platform whose contract differs from the sheet's (2026-12-10: Lark
+# cTrader SPX500 is $10 per point per lot, the sheet assumed $1 -> 10x the
+# planned loss). LAB checks every platform's money per point per lot itself
+# (cTrader: the order panel's SL money row; MT5: the symbol spec, read only),
+# remembers it per 方案 / platform / side / symbol / account, and fills the
+# lots that give the sheet's own money. Anything it cannot check the first
+# time, or cannot convert cleanly, stops before anything is sent.
+CONTRACT_TOLERANCE = Decimal("0.05")    # same as the money check
+LOT_TOLERANCE = Decimal("0.025")        # converted lots vs. the exact amount
+# A different contract is accepted only as a power of ten of the sheet's
+# (1 vs 10, ¥1 vs ¥100, 1 oz vs 100 oz); anything else stops.
+_CLEAN_RATIOS = tuple(Decimal(10) ** k for k in (-3, -2, -1, 1, 2, 3))
+_LOT_STEPS = (Decimal(1), Decimal("0.1"), Decimal("0.01"))
+
+
+def sheet_contract(item, role) -> Decimal | None:
+    """Money per point per lot the SHEET's lots of this side were made for."""
+    from .random_targets import contract_size
+    return sheet_usd_per_point(item, role) or contract_size(getattr(item, "symbol", ""))
+
+
+def same_contract(a, b) -> bool:
+    try:
+        a, b = Decimal(str(a)), Decimal(str(b))
+    except (InvalidOperation, ValueError):
+        return False
+    return b > 0 and abs(a - b) <= b * CONTRACT_TOLERANCE
+
+
+def clean_contract(measured, sheet) -> Decimal | None:
+    """The platform's contract when it is the sheet's times a power of ten
+    (measured within 3%), else None."""
+    try:
+        measured, sheet = Decimal(str(measured)), Decimal(str(sheet))
+    except (InvalidOperation, ValueError):
+        return None
+    if measured <= 0 or sheet <= 0:
+        return None
+    ratio = measured / sheet
+    for clean in _CLEAN_RATIOS:
+        if abs(ratio / clean - 1) <= Decimal("0.03"):
+            return sheet * clean
+    return None
+
+
+def platform_contract(measured, sheet) -> Decimal | None:
+    """The platform's money per point per lot to use: a clean power of ten
+    of the sheet's when it is one (a reading that is a hair off), else the
+    measured value itself (2026-12-10: adapt to any platform, do not stop) -
+    callers only pass values the platform itself confirmed (cTrader $ row
+    checked against the % row, MT5's own spec)."""
+    real = clean_contract(measured, sheet)
+    if real is not None:
+        return real
+    try:
+        measured = Decimal(str(measured))
+    except (InvalidOperation, ValueError):
+        return None
+    if not measured.is_finite() or measured <= 0:
+        return None
+    return Decimal(f"{measured:.6g}")
+
+
+def foreign_money_reading(symbol, measured, sheet) -> str:
+    """A non-dollar index whose 「$ per point」 reading is really its own
+    currency's number (¥100 / €1 shown as dollars): the currency's name, so
+    it is never adapted to. "" otherwise."""
+    product = index_product(symbol)
+    if product is None or product.currency == "USD" or clean_contract(measured, sheet):
+        return ""
+    local = {product.contract, *product.other_contracts}
+    if product.external_contract:
+        local.add(product.external_contract)
+    if any(clean_contract(measured, amount) is not None for amount in local):
+        return {"JPY": "日圓", "EUR": "歐元"}.get(product.currency, product.currency)
+    return ""
+
+
+LOT_LAST_RESORT = Decimal("0.10")     # 0.01 lots, at most 10% off the amount
+
+
+def lot_for_contract(lot, sheet, real) -> Decimal | None:
+    """Lots on a platform of `real` money per point that give the sheet's
+    money of `lot` x `sheet`: the coarsest of 1 / 0.1 / 0.01 lots within
+    2.5% (fits any platform step down to it); a small amount that no step
+    gets within 2.5%: the nearest 0.01 lots when within 10%. None: no such
+    amount (it would be 0 lots or far off)."""
+    try:
+        exact = Decimal(str(lot)) * Decimal(str(sheet)) / Decimal(str(real))
+    except (InvalidOperation, ValueError, ZeroDivisionError):
+        return None
+    if not exact.is_finite() or exact <= 0:
+        return None
+    for step in _LOT_STEPS:
+        rounded = (exact / step).quantize(Decimal(1), ROUND_HALF_UP) * step
+        if rounded > 0 and abs(rounded - exact) <= exact * LOT_TOLERANCE:
+            return rounded.quantize(step)
+    step = _LOT_STEPS[-1]
+    rounded = (exact / step).quantize(Decimal(1), ROUND_HALF_UP) * step
+    if rounded > 0 and abs(rounded - exact) <= exact * LOT_LAST_RESORT:
+        return rounded.quantize(step)
+    return None
+
+
+def learned_contract(raw, account) -> Decimal | None:
+    """A remembered platform contract ("10@5011291") when it was checked
+    on this same bound account (another account: not trusted)."""
+    value, _, tag = str(raw or "").partition("@")
+    if not value or tag.strip() != str(account or "").strip():
+        return None
+    try:
+        number = Decimal(value)
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def contract_record(value, account) -> str:
+    text = format(Decimal(str(value)).normalize(), "f")
+    return f"{text}@{str(account or '').strip()}"
+
+
+def with_platform_contracts(item, contracts: dict):
+    """The instruction with each side's lots made for its platform's own
+    contract (role -> checked money per point per lot), when that differs
+    from the sheet's. The money at SL / TP stays the sheet's; the sheet's
+    lots are kept in {role}_sheet_lot. Unchanged when nothing differs or
+    the lots cannot be converted cleanly (the fill then stops with why)."""
+    from dataclasses import replace
+    changes = {}
+    for role in ("internal", "external"):
+        real = contracts.get(role)
+        if not isinstance(real, Decimal) or real <= 0:
+            continue
+        if getattr(item, f"{role}_sheet_lot", None) is not None:
+            continue                       # already converted
+        sheet = sheet_contract(item, role)
+        if sheet is None or same_contract(real, sheet):
+            continue
+        side = getattr(item, role)
+        lot = lot_for_contract(side.lot, sheet, real)
+        if lot is None:
+            continue
+        changes[role] = replace(side, lot=lot)
+        changes[f"{role}_platform_usd"] = real
+        changes[f"{role}_sheet_lot"] = side.lot
+    return replace(item, **changes) if changes else item
+
+
+# Two brokers quote the same index differently (2026-12-10: Lark NAS100
+# 26590.8 vs Bybit 26601.75 at the same second; Bybit vs IC about 40). Gold
+# quotes are the same everywhere, so it is never moved. Beyond this share of
+# the price the two numbers are not the same moment / product: not used.
+INDEX_OFFSET_LIMIT = Decimal("0.005")
+INDEX_OFFSET_REUSE_SECONDS = 3600        # a measured offset stays usable 1 h
+
+
+def index_offset(instruction, internal_fill, external_fill, external_spread=None):
+    """Index only: the 場外 broker's price minus the 場內 broker's, on the
+    quote side the 場內 fill was made on (SELL: Bid, BUY: Ask), from the two
+    fills of the same entry. The 場外 fill is on the other side (a 場外 BUY
+    fills at Ask), so its own spread is taken off. None for gold / anything
+    not an index, a missing fill, or a difference too big to be a quote gap."""
+    if index_product(getattr(instruction, "symbol", "")) is None:
+        return None
+    try:
+        internal = Decimal(str(internal_fill))
+        external = Decimal(str(external_fill))
+        spread = Decimal(str(external_spread)) if external_spread is not None else Decimal(0)
+    except Exception:
+        return None
+    if internal <= 0 or external <= 0:
+        return None
+    if spread < 0 or spread > internal * Decimal("0.002"):
+        spread = Decimal(0)
+    external_buy = str(getattr(instruction, "external_direction", "")).upper() == "BUY"
+    same_side = external - spread if external_buy else external + spread
+    offset = same_side - internal
+    if abs(offset) > internal * INDEX_OFFSET_LIMIT:
+        return None
+    return offset
+
+
+def index_quote_offset(symbol, gap, fill) -> Decimal | None:
+    """Index only: a measured 「MT5 − fill」 gap (price_gap.gap_result, same
+    quote side) as the offset to take off MT5 prices; None for gold or a gap
+    too big to be two quotes of the same moment."""
+    if index_product(symbol) is None or gap is None or fill is None:
+        return None
+    try:
+        gap, fill = Decimal(str(gap)), Decimal(str(fill))
+    except Exception:
+        return None
+    if fill <= 0 or abs(gap) > fill * INDEX_OFFSET_LIMIT:
+        return None
+    return gap
+
+
+def index_currency_block(item) -> str:
+    """Why this index may not be FILLED ("" when it may). `item`: the
+    instruction (or a bare symbol). A non-dollar index needs the sheet's
+    dollar value per point of BOTH sides, else lots / money would be off."""
+    product = index_product(getattr(item, "symbol", item))
+    if product is None or product.currency == "USD":
+        return ""
+    if sheet_usd_per_point(item, "internal") and sheet_usd_per_point(item, "external"):
+        return ""
+    currency = _CURRENCY_TEXT.get(product.currency, product.currency)
+    return (
+        f"{product.label} 是{currency}報價，這份試算表還沒有換成美元的每點金額"
+        "（運算區 B43 場內、B51 場外），手數和金額會不準；先不填也不進場。"
+        "請先把正本的商品設定表同步到這份表。"
+    )
+
+
+def _calc_number(calc, cell) -> Decimal | None:
+    raw = str((calc or {}).get(cell, "") or "").replace(",", "").strip()
+    try:
+        number = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _sheet_usd_per_point(product: IndexProduct, calc) -> tuple[Decimal, Decimal] | None:
+    """(場內, 場外) dollars per point per lot from 運算區 B43 / B51, only when
+    both rows are the ones meant (labels A43 / A51) and both imply the same
+    believable exchange rate for this index's currency."""
+    calc = calc or {}
+    if not (str(calc.get("A43", "")).strip().startswith(_INTERNAL_MONEY_LABEL)
+            and str(calc.get("A51", "")).strip().startswith(_EXTERNAL_MONEY_LABEL)):
+        return None
+    inside, outside = _calc_number(calc, "B43"), _calc_number(calc, "B51")
+    if inside is None or outside is None or inside <= 0 or outside <= 0:
+        return None
+    rate_out = outside / (product.external_contract or product.contract)
+    low, high = _RATE_RANGE.get(product.currency, (Decimal(0), Decimal(0)))
+    if not low <= rate_out <= high:
+        return None
+    for contract in (product.contract, *product.other_contracts):
+        rate_in = inside / contract
+        if low <= rate_in <= high and abs(rate_in - rate_out) <= rate_in * Decimal("0.01"):
+            return inside, outside
+    return None
+
+
+def apply_sheet_product(mapped: dict, product_text, calc: dict | None = None) -> dict:
+    """Sheet values for an index product; the SAME dict object otherwise.
+
+    Index: its own symbol, cTrader pip and price decimals; distances are
+    rounded to the index price step like gold's 2-decimal display does for
+    gold. `calc`: 運算區 B42:B50 of the same workbook.
+    - With the 點數倍數 (B46): the 原 (E4) stop is kept - the sheet now gives
+      「黃金原值 × 倍數」 there - and the multiplier scales LAB's gold-point
+      rules (−2.5 / ±0.15 / 減 1).
+    - With 實際場內止損點數 (B50): the internal stop sent is B50 (lots are
+      rounded to 0.1, so the real stop differs a little from E6).
+    - Without them (old sheet): E4 is ignored, the stop is E6, as before.
+    """
+    product = index_from_sheet(product_text)
+    if product is None:
+        return mapped
+    original_e4 = mapped.get("original_sl_points", "")
+    result = dict(mapped)
+    result["symbol"] = product.code
+    result["point_size"] = format(product.pip, "f")
+    result["price_digits"] = str(product.price_digits)
+    result["original_sl_points"] = ""
+    step = Decimal(1).scaleb(-product.price_digits)
+    for field in _DISTANCE_FIELDS:
+        raw = str(result.get(field, "")).replace(",", "").strip()
+        try:
+            number = Decimal(raw)
+        except (InvalidOperation, ValueError):
+            continue
+        if number.is_finite():
+            result[field] = format(number.quantize(step, ROUND_HALF_UP), "f")
+    multiplier = _calc_number(calc, "B46")
+    if multiplier is not None and multiplier > 0:
+        result["point_multiplier"] = format(multiplier, "f")
+        result["original_sl_points"] = original_e4
+    actual = _calc_number(calc, "B50")
+    if actual is not None and actual != 0:
+        expected = _calc_number({"x": mapped.get("internal_sl_points")}, "x")
+        if expected is not None and expected != 0 and (expected < 0) != (actual < 0):
+            from .models import ValidationError
+            raise ValidationError(
+                "運算區 B50（實際場內止損點數）跟 E6 正負不同，請先確認試算表。"
+            )
+        result["internal_sl_points"] = format(actual.quantize(step, ROUND_HALF_UP), "f")
+    money = (_sheet_usd_per_point(product, calc) if product.currency != "USD"
+             else _sheet_dollar_rows(calc))
+    if money is not None:
+        result["internal_usd_per_point"] = format(money[0], "f")
+        result["external_usd_per_point"] = format(money[1], "f")
+    return result
+
+
+def _sheet_dollar_rows(calc) -> tuple[Decimal, Decimal] | None:
+    """A dollar index: the money per point per lot the sheet's lots were
+    made with (B43 場內, B51 場外), so LAB checks the platform against the
+    sheet's own number (not only its built-in table). Old sheet: None."""
+    calc = calc or {}
+    if not (str(calc.get("A43", "")).strip().startswith(_INTERNAL_MONEY_LABEL)
+            and str(calc.get("A51", "")).strip().startswith(_EXTERNAL_MONEY_LABEL)):
+        return None
+    inside, outside = _calc_number(calc, "B43"), _calc_number(calc, "B51")
+    if inside is None or outside is None or inside <= 0 or outside <= 0:
+        return None
+    return inside, outside
+
+
+# Paused by the user (2026-12-10): Bybit / IC Nikkei quotes moved apart up to
+# 176 points within 4 hours (10% of a normal move; gold 2%) and it was never
+# tested. Not offered in the 商品 list and not sent; everything else kept.
+PAUSED_INDICES = frozenset({"JPN225"})
+
+
+def index_paused(symbol) -> bool:
+    product = index_product(symbol) or index_from_sheet(symbol)
+    return product is not None and product.code in PAUSED_INDICES
+
+
+def index_entry_block(item, profile_name) -> str:
+    """Why an index may not be SENT under this 方案 ("" when allowed).
+    `item`: the instruction (or a bare symbol).
+
+    Every 方案 may send an index (opened 2026-12-10 by the user; before that
+    only 「測試」). Still stopped: a non-dollar index whose sheet rows do not
+    give a checked exchange rate. Gold and every other symbol: always "".
+    """
+    symbol = getattr(item, "symbol", item)
+    if index_product(symbol) is None:
+        return ""
+    if index_paused(symbol):
+        return (f"{index_product(symbol).label}先暫停使用（兩家報價差太不穩定、還沒測試好），"
+                "已停止，未送單。")
+    return index_currency_block(item)

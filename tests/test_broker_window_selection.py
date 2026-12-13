@@ -19,6 +19,13 @@ class BrokerWindowSelectionTests(unittest.TestCase):
         self.ctrl.list_windows = MagicMock(return_value=[self.first, self.second])
         self.ctrl.read_ctrader_account = MagicMock(side_effect=lambda w: {11:'111111',22:'222222'}[w.handle])
         self.ctrl._window_pid = MagicMock(side_effect=lambda h: h + 100)
+        # Accounts seen on windows are remembered across calls (and would
+        # leak between tests): every test starts with none seen.
+        from trading_helper import windows as win_mod
+        from trading_helper import demo_broker_port as port_mod
+        for cache in (win_mod._DISPLAY_ACCOUNT_CACHE, port_mod._RECENT_CTRADER):
+            cache.clear()
+            self.addCleanup(cache.clear)
 
     def test_saved_location_display_does_not_clear_or_bypass_stop_for_actions(self):
         self.ctrl.emergency.guard.side_effect = AutomationError('緊急停止目前生效中。')
@@ -79,6 +86,30 @@ class BrokerWindowSelectionTests(unittest.TestCase):
         chosen = self.ctrl.find_broker_main('cTrader', platform='cTrader', expected_account='222222')
         self.assertEqual(chosen, self.second)
         self.assertEqual(self.ctrl.read_ctrader_account.call_count, 2)
+
+    def test_fill_first_check_picks_by_accounts_seen_lately_without_reading(self):
+        known = {11: '111111', 22: '222222'}.get
+        chosen = self.ctrl.find_broker_main('cTrader', platform='cTrader',
+                                            expected_account='222222', known_account=known)
+        self.assertEqual(chosen, self.second)
+        self.ctrl.read_ctrader_account.assert_not_called()
+
+    def test_fill_first_check_reads_fresh_when_unsure(self):
+        from trading_helper import windows as win_mod
+        win_mod._DISPLAY_ACCOUNT_CACHE.clear()
+        self.addCleanup(win_mod._DISPLAY_ACCOUNT_CACHE.clear)
+        for known in ({11: '111111'}.get,                      # one window unknown
+                      {11: '222222', 22: '222222'}.get,        # stale: two say bound
+                      {11: '111111', 22: '333333'}.get):       # stale: none says bound
+            win_mod._DISPLAY_ACCOUNT_CACHE.clear()             # nothing else seen either
+            self.ctrl.read_ctrader_account.reset_mock()
+            chosen = self.ctrl.find_broker_main('cTrader', platform='cTrader',
+                                                expected_account='222222', known_account=known)
+            self.assertEqual(chosen, self.second)
+            self.assertEqual(self.ctrl.read_ctrader_account.call_count, 2)
+        # The fresh reads are kept, so the next account check needs no new read.
+        self.assertEqual(win_mod.recent_display_account(22), '222222')
+        self.assertEqual(win_mod.recent_display_account(11), '111111')
 
     def test_account_selection_does_not_depend_on_z_order(self):
         for windows in ([self.first,self.second], [self.second,self.first]):
@@ -232,7 +263,39 @@ class BrokerWindowSelectionTests(unittest.TestCase):
             for role, expected in [('internal',self.first),('external',self.second)]:
                 self.assertEqual(flow._window_for_point(profile,role,profile['points']['lot_input']),expected)
                 self.assertEqual(port._bound('cTrader',role)[1],expected)
-        self.assertEqual(self.ctrl.read_ctrader_account.call_count,4)
+        # internal: both windows read; external: only the window just seen
+        # with its account is read again (fresh), the other is known.
+        self.assertEqual(self.ctrl.read_ctrader_account.call_count,3)
+
+    def test_window_seen_with_the_account_is_read_alone(self):
+        from trading_helper import windows as win_mod
+        win_mod.note_display_account(11, '111111')
+        win_mod.note_display_account(22, '222222')
+        chosen = self.ctrl.find_broker_main('cTrader', platform='cTrader', expected_account='222222')
+        self.assertEqual(chosen, self.second)
+        self.ctrl.read_ctrader_account.assert_called_once_with(self.second)
+
+    def test_hinted_window_now_showing_another_account_reads_all(self):
+        from trading_helper import windows as win_mod
+        win_mod.note_display_account(11, '111111')
+        win_mod.note_display_account(22, '222222')
+        # Since then window 11 switched to the bound account, 22 to another.
+        self.ctrl.read_ctrader_account.side_effect = lambda w: {11: '222222', 22: '333333'}[w.handle]
+        chosen = self.ctrl.find_broker_main('cTrader', platform='cTrader', expected_account='222222')
+        self.assertEqual(chosen, self.first)
+        self.assertEqual(self.ctrl.read_ctrader_account.call_count, 3)
+        self.assertEqual(win_mod.recent_display_account(22), '333333')
+
+    def test_no_hint_when_a_window_is_unknown_or_two_showed_the_account(self):
+        from trading_helper import windows as win_mod
+        for seen in ({22: '222222'}, {11: '222222', 22: '222222'}):
+            win_mod._DISPLAY_ACCOUNT_CACHE.clear()
+            for handle, value in seen.items():
+                win_mod.note_display_account(handle, value)
+            self.ctrl.read_ctrader_account.reset_mock()
+            self.assertEqual(self.ctrl.find_broker_main(
+                'cTrader', platform='cTrader', expected_account='222222'), self.second)
+            self.assertEqual(self.ctrl.read_ctrader_account.call_count, 2)
 
     def test_native_account_query_rejects_duplicate_and_invalid_labels(self):
         ctrl=WindowController(NS(guard=lambda:None))

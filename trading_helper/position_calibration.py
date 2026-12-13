@@ -191,13 +191,13 @@ def select_broker_main_window(
             # Old GooeyTrade calibration is stored under the current cTrader
             # platform label; use the bound native title to select its main
             # window family instead of rejecting it as a non-cTrader title.
-            valid=bool(re.match(r"^GooeyTrade(?:\s|$)",title,re.I))
+            from .windows import GOOEY_MAIN_TITLE
+            valid=bool(re.match(GOOEY_MAIN_TITLE,title,re.I))
         elif platform=="cTrader":
             # Terminal title is sometimes suffixed by workspace/account text.
             # Never allow "Modify order or position - cTrader" or tooltips.
-            valid=bool(re.match(
-                r"^cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?$",title,re.I
-            ))
+            from .windows import CTRADER_MAIN_TITLE
+            valid=bool(re.match(CTRADER_MAIN_TITLE,title,re.I))
         else:
             # MT5's native terminal caption can omit the active chart suffix
             # (for example when charts are tiled). The account-number prefix

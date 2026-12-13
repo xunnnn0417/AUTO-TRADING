@@ -58,6 +58,10 @@ class TestProfileSymbolTests(unittest.TestCase):
                     gui, "_bound_broker_main", return_value=SimpleNamespace(title=title)):
                 self.assertEqual(gui.TradingHelperApp._test_profile_symbol(app), expected)
         self.assertEqual(gui.TEST_PROFILE_NAME, "測試")
+        # 「測試1」 etc. follow the same test rules; other names never do.
+        for name, expected in (("測試", True), ("測試1", True), (" 測試12 ", True),
+                               ("測試a", False), ("真測試", False), ("", False)):
+            self.assertEqual(gui.is_test_profile(name), expected, name)
 
 
 class LivePublishTests(unittest.TestCase):
@@ -79,6 +83,176 @@ class LivePublishTests(unittest.TestCase):
         self.assertEqual(sent[-1]["live_pnl"], {"x": 0.2})
         self.assertEqual(sent[-1]["type"], "live")
         self.assertEqual(fake.state["live_pnl"], {"x": 0.2})
+
+
+
+class SingleSideViewTests(unittest.TestCase):
+    def _state(self, role):
+        from trading_helper.live_pnl import SideTargets, model
+        return model(mt5_role=role, mt5_pnl=10.0, mt5=SideTargets(tp=100.0, sl=-50.0),
+                     other=SideTargets(tp=300.0, sl=-150.0), price=4101.0,
+                     mt5_sl_price=4095.0, mt5_tp_price=4110.0, entry_price=4100.0)
+
+    def test_only_external_hides_the_second_row(self):
+        from trading_helper.live_pnl import single_view
+        view = single_view(self._state("external"), "external")
+        self.assertIsNone(view["internal"])
+        self.assertEqual(view["top_role"], "external")
+
+    def test_only_internal_moves_it_to_the_top_row(self):
+        from trading_helper.live_pnl import single_view
+        from trading_helper.live_pnl_view import side_label
+        base = self._state("internal")
+        view = single_view(base, "internal")
+        self.assertIsNone(view["internal"])
+        self.assertEqual(view["external"], base["internal"])          # 場內 numbers on top
+        self.assertEqual((view["sl_price"], view["tp_price"]), (4095.0, 4110.0))  # its own SL left
+        self.assertAlmostEqual(view["x"], 1 - base["x"])
+        self.assertEqual(side_label(view, "external"), "場內｜多")
+
+    def test_bar_paints_one_side_without_the_second_row(self):
+        from PySide6.QtWidgets import QApplication
+        from trading_helper.live_pnl import single_view
+        from trading_helper.live_pnl_view import LivePnlBar
+        QApplication.instance() or QApplication([])
+        bar = LivePnlBar()
+        bar.resize(332, 150)
+        bar.set_state(single_view(self._state("internal"), "internal"))
+        bar.grab()                                                   # paints without error
+
+    def test_entry_label_stays_put_while_price_ticks_near_it(self):
+        """Price ticking right next to entry used to push 進場 back and forth
+        (the side panel looked like it was shaking). 進場 must stay still;
+        only 現價 steps aside, and the two never overlap."""
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from trading_helper.live_pnl_view import LivePnlBar
+        QApplication.instance() or QApplication([])
+        bar = LivePnlBar(compact=True)
+        bar.resize(336, LivePnlBar.BASE_HEIGHT)
+        sl, tp, entry = 3620.00, 3735.00, 3668.35   # 進場 at 42 %
+        drawn = []
+        original = LivePnlBar._pieces
+
+        def record(self, p, x, y, h, pieces, *, right=False):
+            if pieces[0][0] in ("進場 ", "現價 "):
+                drawn.append((pieces[0][0], x, self._pieces_width(pieces)))
+            return original(self, p, x, y, h, pieces, right=right)
+
+        entry_xs = set()
+        with patch.object(LivePnlBar, "_pieces", record):
+            # above entry with 進場 left of 45 %: 進場 itself does not slide
+            for price in (3668.35, 3668.9, 3669.6, 3670.7, 3671.3):
+                drawn.clear()
+                bar.set_state(dict(external=dict(pnl=1.0, sl=-400.0, tp=60.0), internal=None,
+                                   zero=(entry - sl) / (tp - sl), x=(price - sl) / (tp - sl),
+                                   sl_price=sl, tp_price=tp, entry_price=entry, price=price,
+                                   top_role="external"))
+                bar.grab()
+                labels = dict((name, (x, w)) for name, x, w in drawn)
+                entry_xs.add(round(labels["進場 "][0], 3))
+                (ex, ew), (nx, nw) = labels["進場 "], labels["現價 "]
+                self.assertTrue(nx >= ex + ew or nx + nw <= ex, price)   # no overlap
+        self.assertEqual(len(entry_xs), 1)
+
+class CompactTextSizeTests(unittest.TestCase):
+    def _sizes(self, compact):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from trading_helper.live_pnl_view import LivePnlBar
+        QApplication.instance() or QApplication([])
+        bar = LivePnlBar(compact=compact)
+        bar.resize(336, LivePnlBar.BASE_HEIGHT)
+        bar.set_state(dict(external=dict(pnl=-26.25, sl=-423.99, tp=63.84),
+                           internal=dict(pnl=132.4, sl=-382.4, tp=2405.2), zero=0.87, x=0.82,
+                           sl_price=3607.78, tp_price=3677.47, entry_price=3668.35, price=3664.6,
+                           estimated="internal", top_role="external"))
+        seen = {}
+        original = LivePnlBar._pieces
+
+        def record(self, p, x, y, h, pieces, *, right=False):
+            for text, _color, font in pieces:
+                seen.setdefault(text, font.pointSize())
+            return original(self, p, x, y, h, pieces, right=right)
+
+        with patch.object(LivePnlBar, "_pieces", record):
+            bar.grab()
+        return seen
+
+    def test_side_panel_and_pip_use_one_size_smaller_under_the_prices(self):
+        big, small = self._sizes(False), self._sizes(True)
+        for text in ("SL ", "-$423.99", "離 SL ", "估 ", "+$132.40"):
+            self.assertEqual(small[text], big[text] - 1, text)
+        self.assertEqual(small["場內｜空"], big["場內｜空"])           # the 場內 tag keeps its size
+        self.assertEqual(small["進場 "], big["進場 "])                 # prices row unchanged
+
+
+class BarPositionTests(unittest.TestCase):
+    """Near TP / far SL: 進場 starts at most at 75 %, sliding with the price."""
+
+    def test_normal_lines_stay_by_price(self):
+        from trading_helper.live_pnl_view import bar_positions
+        for zero, x in ((0.3, 0.95), (0.45, 0.7), (0.6, 0.2), (0.5, 0.1), (0.5, 0.5)):
+            for got, want in zip(bar_positions(zero, x), (zero, x)):
+                self.assertAlmostEqual(got, want)
+
+    def test_entry_right_of_middle_starts_true_and_still_reaches_middle_at_tp(self):
+        from trading_helper.live_pnl_view import bar_positions
+        self.assertAlmostEqual(bar_positions(0.7, 0.7)[0], 0.7)        # starts at its true spot
+        self.assertAlmostEqual(bar_positions(0.8, 0.8)[0], 0.75)       # ...but no further right than 75 %
+        self.assertAlmostEqual(bar_positions(0.7, 1.0), (0.45, 1.0))    # TP: 45 %
+        self.assertAlmostEqual(bar_positions(0.7, 0.35), (0.7, 0.35))   # SL side: true spot
+
+    def test_entry_starts_at_three_quarters_and_slides_left_toward_tp(self):
+        from trading_helper.live_pnl_view import ENTRY_RIGHT as ENTRY_CAP, bar_positions
+        zero = 0.907
+        self.assertAlmostEqual(bar_positions(zero, zero)[0], ENTRY_CAP)
+        entries = [bar_positions(zero, zero + (1 - zero) * f)[0] for f in (0, .25, .5, .75, 1)]
+        self.assertEqual(entries, sorted(entries, reverse=True))      # moves left smoothly
+        self.assertAlmostEqual(bar_positions(zero, 1.0), (0.45, 1.0))  # TP: entry at 45 %
+
+    def test_entry_slides_right_toward_its_true_spot_near_sl(self):
+        from trading_helper.live_pnl_view import ENTRY_RIGHT as ENTRY_CAP, bar_positions
+        zero = 0.907
+        entries = [bar_positions(zero, zero * f)[0] for f in (1, .75, .5, .25, 0)]
+        self.assertEqual(entries, sorted(entries))
+        self.assertAlmostEqual(entries[0], ENTRY_CAP)
+        self.assertAlmostEqual(bar_positions(zero, 0.0), (zero, 0.0))  # SL end stays at 0
+
+    def test_price_and_entry_keep_their_order(self):
+        from trading_helper.live_pnl_view import bar_positions
+        for zero in (0.0, 0.05, 0.2, 0.48, 0.86, 0.95, 1.0):
+            for i in range(21):
+                x = i / 20
+                c, now = bar_positions(zero, x)
+                self.assertTrue(0 <= now <= 1 and 0 <= c <= 1)
+                self.assertEqual(now >= c, x >= zero)
+
+    def test_mirror_near_sl_starts_at_a_quarter_and_slides_to_middle_at_sl(self):
+        from trading_helper.live_pnl_view import bar_positions
+        zero = 0.1                                                    # SL near, TP far
+        self.assertAlmostEqual(bar_positions(zero, zero)[0], 0.25)      # starts at 25 %
+        self.assertAlmostEqual(bar_positions(zero, 0.0), (0.5, 0.0))    # SL: 50 %
+        for got, want in zip(bar_positions(zero, 1.0), (zero, 1.0)):    # TP: its true spot
+            self.assertAlmostEqual(got, want)
+        entries = [bar_positions(zero, zero * f)[0] for f in (1, .75, .5, .25, 0)]
+        self.assertEqual(entries, sorted(entries))                    # moves right toward SL
+        self.assertAlmostEqual(bar_positions(0.3, 0.0)[0], 0.5)        # 30 %: starts true, 50 % at SL
+
+    def test_phone_page_uses_the_same_positions(self):
+        from PySide6.QtQml import QJSEngine
+        from PySide6.QtWidgets import QApplication
+        from trading_helper.live_pnl_view import bar_positions
+        from trading_helper.remote_mobile import ASSETS
+        QApplication.instance() or QApplication([])
+        script = ASSETS["/app.js"][1]
+        source = script[script.index("function lpBar("):script.index("function lpPaint(")]
+        engine = QJSEngine()
+        self.assertFalse(engine.evaluate(source).isError())
+        for zero, x in ((0.5, 0.3), (0.1, 0.05), (0.1, 0.6), (0.48, 0.2), (0.48, 0.9), (0.7, 0.9), (0.7, 0.2), (0.907, 0.95), (0.907, 0.4), (0.95, 1.0), (1.0, 0.99)):
+            got = engine.evaluate(f"lpBar({zero},{x})").toVariant()
+            for a, b in zip(got, bar_positions(zero, x)):
+                self.assertAlmostEqual(a, b)
 
 
 if __name__ == "__main__":
@@ -136,6 +310,20 @@ class ClosedDetectionTests(unittest.TestCase):
         self.mon._read_account(self.mt, self.entry)
         self.assertEqual(self.closed, [])
 
+    def test_confirmed_internal_mt5_exit_carries_internal_confirmation_time(self):
+        self.entry['mt5_role'] = 'internal'
+        self.deals = [SimpleNamespace(entry=1, reason=4)]
+        self.mon._read_account(self.mt, self.entry)
+        self.assertGreater(self.closed[-1]['internal_closed_confirmed_at'], 0)
+        self.assertEqual(self.closed[-1]['outcome'], 'tp')  # existing external outcome mapping
+
+    def test_shared_account_does_not_change_the_saved_positions_side(self):
+        self.entry['mt5_role'] = 'internal'
+        self.mon._targets[7] = {'profile': '測試', 'mt5_role': 'external'}
+        self.deals = [SimpleNamespace(entry=1, reason=4)]
+        self.mon._read_account(self.mt, self.entry)
+        self.assertNotIn('internal_closed_confirmed_at', self.closed[-1])
+
 
 class MultiProfileTests(unittest.TestCase):
     """目前持倉 shows the active 方案, or another one that holds a position;
@@ -186,6 +374,27 @@ class MultiProfileTests(unittest.TestCase):
             mt.account_info().positions = []
             mon._tick(mt, {"active": "B", "profiles": entries}, 200.0)
             self.assertEqual(json.load(open(tmp + "/t.json", encoding="utf-8")), {})
+
+
+    def test_shared_account_new_position_belongs_to_the_open_profile(self):
+        # 測試 and 真金 use the same account; 測試 is open. Even when only
+        # 真金's read sees the new position (測試's read failed), it is 測試's.
+        import tempfile
+        NS = SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            mon, mt, entries = self.make(tmp)
+            shared = NS(account_id="2", server="S")
+            test = {"profile": "測試", "terminal": "T2", "mt5_role": "external",
+                    "account": shared, "instruction": None}
+            real = {"profile": "真金", "terminal": "T2", "mt5_role": "external",
+                    "account": shared, "instruction": None}
+            ctx = {"active": "測試", "profiles": [test, real]}
+            mon._tick(mt, {"active": "測試", "profiles": []}, 0.0)   # nothing yet
+            mon._active_name, mon._active_account = "測試", ("2", "s")
+            mon._read_account(mt, real)            # 真金 happens to read first
+            self.assertEqual(mon._ticket_profile[9], "測試")
+            out = mon._tick(mt, ctx, 100.0)
+            self.assertEqual(out["choices"], ["測試"])
 
 
 class StaleTargetTests(unittest.TestCase):

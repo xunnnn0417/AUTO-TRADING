@@ -75,8 +75,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     },
     "ui": {
-        "internal_platform": "cTrader",
-        "external_platform": "MT5",
+        # No default platform: each side must be chosen (cTrader / MT5 / 其他裝置 / 無).
+        "internal_platform": "",
+        "external_platform": "",
         "tv_draw_internal": False,
         "show_calibration_badges": True,
         "auto_entry_on_fill_both": False,
@@ -275,6 +276,55 @@ def set_ctrader_mode_for_profile(
     )
 
 
+# code: what cTrader's product search found; contract: the platform's own
+# money per point per lot, checked on it ("10@<bound account>").
+CTRADER_LEARNED_KINDS = ("pip", "name", "code", "contract")
+
+
+def ctrader_learned_key(
+    name: str, sheet_url: str, platform: str, role: str, symbol: str
+) -> str:
+    """What a cTrader showed for one symbol belongs to THIS 方案 (name and
+    sheet, like the input way above) and this side's own window."""
+    return json.dumps(
+        [str(name).strip(), str(sheet_url).strip(), str(platform).strip(),
+         str(role).strip(), str(symbol).strip().upper()],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+
+
+def ctrader_learned(
+    config: dict[str, Any], name: str, kind: str,
+    platform: str, role: str, symbol: str,
+) -> str:
+    """A value LAB confirmed earlier on screen ("" when none)."""
+    key = ctrader_learned_key(
+        name, config.get("sheet", {}).get("spreadsheet_url", ""),
+        platform, role, symbol,
+    )
+    entry = config.get("ui", {}).get("ctrader_learned", {}).get(key)
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get(kind) or "")
+
+
+def set_ctrader_learned(
+    config: dict[str, Any], name: str, kind: str,
+    platform: str, role: str, symbol: str, value: str,
+) -> None:
+    if kind not in CTRADER_LEARNED_KINDS:
+        raise ValueError("不支援的 cTrader 記錄種類。")
+    key = ctrader_learned_key(
+        name, config.get("sheet", {}).get("spreadsheet_url", ""),
+        platform, role, symbol,
+    )
+    learned = config.setdefault("ui", {}).setdefault("ctrader_learned", {})
+    entry = learned.get(key)
+    if not isinstance(entry, dict):
+        entry = learned[key] = {}
+    entry[kind] = str(value)
+
+
 class ConfigStore:
     def __init__(self, path: Path = CONFIG_PATH):
         self.path = path
@@ -331,6 +381,18 @@ class ProfileStore:
         self.data["active"] = name
         self.save()
 
+    def update_other_profile(self, name: str, config: dict[str, Any]) -> None:
+        """Save a 方案 that is NOT the open one (e.g. its 初始餘額) without
+        making it the active 方案 - save_profile() also switches 「active」,
+        and the open 方案's settings would then be saved under that name."""
+        if name not in self.data["profiles"]:
+            raise KeyError(name)
+        self.data["profiles"][name] = _merge(
+            DEFAULT_CONFIG,
+            _migrate_config(deepcopy(config)),
+        )
+        self.save()
+
     def create(self, name: str, config: dict[str, Any]) -> None:
         self._validate_new_name(name)
         fresh = deepcopy(config)
@@ -372,6 +434,9 @@ class ProfileStore:
         fresh["ui"]["auto_fast_pair"] = True
         fresh["ui"]["internal_platform"] = ""
         fresh["ui"]["external_platform"] = ""
+        # 隨機 TP/SL 點數: ticked for a new scheme, but its range is never
+        # copied - the scheme confirms its own (until then filling asks).
+        fresh["ui"]["random_tpsl"] = {"enabled": True}
         # Even if created by duplicating another scheme, defaults start
         # from native cTrader input until this scheme explicitly opts in.
         set_ctrader_mode_for_profile(fresh, name, "native")

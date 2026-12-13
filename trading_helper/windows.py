@@ -11,11 +11,37 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Callable
 
-from .uia_inventory import fresh_controls, INPUT_TYPES, ACCOUNT_ID
+from .uia_inventory import (
+    fresh_controls, INPUT_TYPES, ACCOUNT_ID, ACCOUNT_DETAILS_ID,
+)
 from .phase_timing_report import timed_phase
 
 
+def note_window_touch(text: str) -> None:
+    """Diagnostics: each time a background read (not a button the user
+    pressed) un-minimizes a platform window or switches its tab, with why.
+    Kept in the user's app data; tests stub it."""
+    try:
+        import traceback
+        from .config import APP_DIR
+        callers = " < ".join(frame.name for frame in traceback.extract_stack(limit=8)[-7:-1])
+        with open(APP_DIR / "diagnostics" / "platform-window-touch.log", "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%m-%d %H:%M:%S')} {text}｜{callers}" + chr(10))
+    except Exception:
+        pass
+
+
 user32 = ctypes.windll.user32
+# Order-form fields may need a moment to appear in UIA after a checkbox or
+# while cTrader rebuilds its order panel after a new SL / TP (seen > 1.2 s).
+UIA_FIELD_SETTLE_SECONDS = 3.0
+# cTrader main window: 「cTrader 5.10.22 …」, or 「Lark 考試 - cTrader 5.10.22」
+# when opened with a profile shortcut. The version number keeps dialogs
+# such as 「Modify order or position - cTrader」 out.
+CTRADER_MAIN_TITLE = (r"^(?:cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
+                      r"|.+?\s+-\s+cTrader\s+\d+(?:\.\d+)+)$")
+GOOEY_MAIN_TITLE = (r"^(?:GooeyTrade(?:\s|$)"
+                    r"|.+?\s+-\s+GooeyTrade(?:\s+cTrader)?\s+\d+(?:\.\d+)+$)")
 gdi32 = ctypes.windll.gdi32
 SW_RESTORE = 9
 SW_MAXIMIZE = 3
@@ -220,19 +246,55 @@ class WindowInfo:
         return self.bottom - self.top
 
 
+def same_symbol_code(text, code) -> bool:
+    """A product menu row (or its picture read as text) names this code:
+    case, spaces and a trailing broker mark ignored; O/I read as 0/1."""
+    def plain(value):
+        value = re.sub(r"\s+", "", str(value or "")).upper().rstrip(".+-_")
+        return value.translate(str.maketrans("OI", "01"))
+    return bool(code) and plain(text) == plain(code)
+
+
 class EmergencyController:
     def __init__(self, callback: Callable[[], None]):
         self.event = threading.Event()
         self.callback = callback
+        # 開始進場 (the first order click) until the operation ends: Esc,
+        # right-click and the phone's stop no longer stop it half way.
+        self.committed = False
+        self.on_commit: list = []
+        self._commit_lock = threading.Lock()
         self._running = True
         self._thread = threading.Thread(target=self._poll_escape, daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        first = not self.event.is_set()
-        self.event.set()
+        with self._commit_lock:
+            if self.committed:
+                return
+            first = not self.event.is_set()
+            self.event.set()
         if first:
             self.callback()
+
+    def commit(self) -> None:
+        """Right before an order click: a stop pressed before this still
+        stops (nothing sent); from here on the entry is always finished."""
+        with self._commit_lock:
+            if self.event.is_set():
+                raise EmergencyStopped("緊急停止目前生效中。")
+            first, self.committed = not self.committed, True
+        if first:
+            for callback in list(self.on_commit):
+                try:
+                    callback()
+                except Exception:
+                    pass        # display / input filter only: never in the order's way
+
+    def release(self) -> None:
+        """The operation is over (done or failed): stopping works again."""
+        with self._commit_lock:
+            self.committed = False
 
     def reset(self) -> None:
         self.event.clear()
@@ -255,6 +317,47 @@ class EmergencyController:
 
 
 _DISPLAY_ACCOUNT_CACHE: dict[int, tuple[float, str]] = {}
+# How long an account label seen on a cTrader window may PICK that window
+# among several (the account is then read fresh on that window before
+# anything is typed or clicked). A window that switched account since shows
+# the new one on that fresh read, which is also remembered here.
+ACCOUNT_HINT_SECONDS = 600.0
+# 改 SL／TP 視窗: how often a price that did not land is typed again before
+# giving up. Nothing is sent until it reads back right.
+MODIFY_RETYPES = 2
+
+
+def note_display_account(handle, value) -> None:
+    """Remember the account label just read on this window (any read)."""
+    try:
+        if value and re.fullmatch(r"\d{5,}", str(value)):
+            _DISPLAY_ACCOUNT_CACHE[int(handle)] = (time.monotonic(), str(value))
+    except (TypeError, ValueError):
+        pass
+
+
+def _hinted_window(matches, account):
+    """The one window last seen showing `account` while every other window
+    was last seen showing another account (all within ACCOUNT_HINT_SECONDS);
+    None when any window is unknown or more than one showed it."""
+    now = time.monotonic()
+    def last(window):
+        entry = _DISPLAY_ACCOUNT_CACHE.get(int(window.handle))
+        return entry[1] if entry and 0 <= now - entry[0] <= ACCOUNT_HINT_SECONDS else None
+    seen = [(window, last(window)) for window in matches]
+    hits = [window for window, value in seen if value == account]
+    if len(hits) != 1 or any(value is None for _, value in seen):
+        return None
+    return hits[0]
+
+
+def recent_display_account(handle, max_age: float = 60.0):
+    """The account label read on this window lately, None when unknown / old."""
+    try:
+        at, value = _DISPLAY_ACCOUNT_CACHE[int(handle)]
+    except (KeyError, TypeError, ValueError):
+        return None
+    return value if 0 <= time.monotonic() - at <= max_age else None
 
 
 def _display_ctrader_account(window, full_read) -> str:
@@ -290,6 +393,32 @@ def _native_names_by_automation_id(handle: int, automation_id: str) -> list[str]
     condition = uia.iuia.CreatePropertyCondition(uia.UIA_dll.UIA_AutomationIdPropertyId, automation_id)
     found = root.FindAll(uia.tree_scope["descendants"], condition)
     return [str(found.GetElement(i).CurrentName or "").strip() for i in range(found.Length)]
+
+
+def _join_thousand_groups(result) -> list[str]:
+    """MT5 writes prices with a space between thousands (「1 646.42」) and
+    OCR can return that as two pieces, 「1」 and 「646.42」. Join a 1-3 digit
+    piece with the 「ddd.dd」 piece right after it on the same line.
+    Returns only the joined numbers (tried first); nothing is guessed."""
+    pieces = []
+    for item in result or []:
+        try:
+            box, text = item[0], str(item[1]).strip()
+            xs = [float(point[0]) for point in box]
+            ys = [float(point[1]) for point in box]
+            pieces.append((min(xs), max(xs), (min(ys) + max(ys)) / 2, max(ys) - min(ys), text))
+        except (TypeError, ValueError, IndexError):
+            continue
+    pieces.sort()
+    joined = []
+    for (l1, r1, y1, h1, t1), (l2, _r2, y2, h2, t2) in zip(pieces, pieces[1:]):
+        same_line = abs(y1 - y2) <= max(h1, h2) / 2
+        # OCR boxes of the two pieces may overlap a little (seen: 35 px).
+        close = l2 > l1 and l2 - r1 <= max(h1, h2) * 1.5
+        if (same_line and close and re.fullmatch(r"\d{1,3}", t1)
+                and re.fullmatch(r"\d{3}(?:[.,]\d+)?", t2)):
+            joined.append(t1 + t2)
+    return joined
 
 
 class WindowController:
@@ -385,7 +514,7 @@ class WindowController:
 
     def find_calibrated_main(
         self, title_pattern: str, point: dict, platform: str = "cTrader", *,
-        expected_account: str = "",
+        expected_account: str = "", known_account=None,
     ) -> WindowInfo:
         """Identify one native broker MAIN HWND, never a same-title dialog.
 
@@ -402,7 +531,8 @@ class WindowController:
                 f"{platform} 缺少主視窗校準尺寸，禁止操作未知視窗。"
             )
         window = self.find_broker_main(title_pattern, platform=platform,
-                                       expected_account=expected_account)
+                                       expected_account=expected_account,
+                                       known_account=known_account)
         if user32.IsIconic(window.handle):
             self.emergency.guard()
             user32.ShowWindow(window.handle, SW_RESTORE)
@@ -428,20 +558,21 @@ class WindowController:
             or "gooeytrade" in str(title_pattern).casefold()
         )
         if is_gooey_title:
-            return r"^GooeyTrade(?:\s|$)"
+            return GOOEY_MAIN_TITLE
         elif "MT5" in platform.upper():
             # MT5's terminal caption starts with the account number; its
             # order/modify dialogs do not. Keep those modal windows out even
             # when a user's saved title rule is broad.
             return r"^\s*\d+\s*[-–]"
         else:
-            return r"^cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?$"
+            return CTRADER_MAIN_TITLE
 
     def find_broker_main(self, title_pattern: str, *, platform: str,
-                         expected_account: str = "") -> WindowInfo:
+                         expected_account: str = "", known_account=None) -> WindowInfo:
         self.emergency.guard()
         return self._resolve_broker_main(title_pattern, platform=platform,
-                                         expected_account=expected_account, inspection=False)
+                                         expected_account=expected_account, inspection=False,
+                                         known_account=known_account)
 
     def find_broker_main_for_display(self, title_pattern: str, *, platform: str,
                                      expected_account: str = "") -> WindowInfo:
@@ -450,7 +581,8 @@ class WindowController:
                                          expected_account=expected_account, inspection=True)
 
     def _resolve_broker_main(self, title_pattern: str, *, platform: str,
-                             expected_account: str, inspection: bool) -> WindowInfo:
+                             expected_account: str, inspection: bool,
+                             known_account=None) -> WindowInfo:
         guard = (lambda: None) if inspection else self.emergency.guard
         account_reader = (
             (lambda window: _display_ctrader_account(window, self._inspect_ctrader_account))
@@ -474,17 +606,46 @@ class WindowController:
             matches = [win for win in matches
                        if re.match(r"^\s*" + re.escape(account) + r"\s*[-–]", win.title)]
         elif account and (inspection or len(matches) > 1):
-            selected = []
-            for candidate in matches:
+            # known_account (the fill's first check only): accounts seen on
+            # these windows lately pick the bound one without re-reading each
+            # window in the background (3-8 s each); the fill checks the
+            # account again, fresh and in front, before typing. Not every
+            # window known, or not exactly one match: read them all as before.
+            seen = ({win.handle: known_account(win.handle) for win in matches}
+                    if known_account is not None and not inspection else {})
+            picked = [win for win in matches if seen.get(win.handle) == account]
+            # Several cTrader windows: the one seen with this account lately
+            # is read first (one fresh read instead of one per window, each
+            # 1-3 s on a background cTrader holding a position).
+            hinted = None if inspection or (seen and all(seen.values()) and len(picked) == 1) \
+                else _hinted_window(matches, account)
+            hint_ok = False
+            if hinted is not None:
                 guard()
                 try:
-                    observed = account_reader(candidate)
-                except Exception as exc:
+                    observed = account_reader(hinted)
+                except Exception:
+                    observed = None
+                note_display_account(hinted.handle, observed)
+                hint_ok = observed == account
+            if seen and all(seen.values()) and len(picked) == 1:
+                matches = picked
+            elif hint_ok:
+                matches = [hinted]
+            else:
+                selected = []
+                for candidate in matches:
                     guard()
-                    raise AutomationError("有平台帳號無法辨識，請展開平台視窗後再試。") from exc
-                if observed == account:
-                    selected.append(candidate)
-            matches = selected
+                    try:
+                        observed = account_reader(candidate)
+                    except Exception as exc:
+                        guard()
+                        raise AutomationError("有平台帳號無法辨識，請展開平台視窗後再試。") from exc
+                    if not inspection:
+                        note_display_account(candidate.handle, observed)
+                    if observed == account:
+                        selected.append(candidate)
+                matches = selected
         if len(matches) != 1:
             if account:
                 raise AutomationError(
@@ -569,6 +730,36 @@ class WindowController:
             "window_width": calibrated_width,
             "window_height": calibrated_height,
         })
+
+    @staticmethod
+    def is_minimized(handle: int) -> bool:
+        return bool(user32.IsIconic(handle))
+
+    def show_for_reading(self, window: WindowInfo) -> WindowInfo:
+        """Un-minimize a platform window for a read-only look, WITHOUT
+        taking the foreground; no key or click. Undo with minimize_quietly."""
+        note_window_touch(f"還原縮小的平台視窗來唯讀（{window.handle}）")
+        user32.ShowWindow(window.handle, SW_SHOWNOACTIVATE)
+        # Restored windows land on top of the others, which looks like
+        # cTrader jumped to the front: put it under every window at once
+        # (its lists are still readable there). No activation.
+        self.send_to_back(window.handle)
+        deadline = time.monotonic() + 1.0
+        while user32.IsIconic(window.handle):
+            if time.monotonic() >= deadline:
+                raise AutomationError("cTrader 縮小中，還原視窗沒有成功，無法讀取持倉。")
+            time.sleep(0.015)
+        time.sleep(0.4)  # let the restored list draw before it is read
+        return self._refresh(window.handle)
+
+    @staticmethod
+    def send_to_back(handle: int) -> None:
+        # HWND_BOTTOM; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        user32.SetWindowPos(handle, 1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+    @staticmethod
+    def minimize_quietly(handle: int) -> None:
+        user32.ShowWindow(handle, 7)  # SW_SHOWMINNOACTIVE: back as it was
 
     @staticmethod
     def _is_maximized(handle: int) -> bool:
@@ -657,7 +848,13 @@ class WindowController:
                 self.emergency.guard()
                 if attempt:
                     self._refresh(window.handle)  # Stop if the target disappeared.
-                user32.SetForegroundWindow(window.handle)
+                    # Windows refuses the switch while another program has the
+                    # user's last input (e.g. started from the phone): share
+                    # that program's input state for this one call, like
+                    # bring_back. No key or click is simulated.
+                    self._foreground_with_attached_input(window.handle)
+                else:
+                    user32.SetForegroundWindow(window.handle)
                 # No fixed wait after success. A delayed/denied switch gets
                 # one bounded retry, without clicking or simulating any key.
                 deadline=time.monotonic()+0.22
@@ -668,9 +865,37 @@ class WindowController:
                     time.sleep(0.015)
                 else:
                     return self._refresh(window.handle)
+        # Tell a locked / sleeping screen apart from an ordinary refusal.
+        locked = not self._interactive_desktop()
         raise AutomationError(
+            "電腦目前是鎖定或休眠畫面，無法把平台切到前景，已停止。"
+            if locked else
             "平台視窗重試後仍無法取得焦點，已停止。請先將平台切到前景再試。"
         )
+
+    @staticmethod
+    def _foreground_with_attached_input(handle) -> None:
+        front = user32.GetForegroundWindow()
+        me = ctypes.windll.kernel32.GetCurrentThreadId()
+        other = int(user32.GetWindowThreadProcessId(front, None) or 0) if front else 0
+        attached = bool(other and other != me and user32.AttachThreadInput(me, other, True))
+        try:
+            user32.BringWindowToTop(handle)
+            user32.SetForegroundWindow(handle)
+        finally:
+            if attached:
+                user32.AttachThreadInput(me, other, False)
+
+    @staticmethod
+    def _interactive_desktop() -> bool:
+        try:
+            handle = user32.OpenInputDesktop(0, False, 0x100)
+        except Exception:
+            return True
+        if not handle:
+            return False
+        user32.CloseDesktop(handle)
+        return True
 
     def cursor_position(self) -> tuple[int, int]:
         point = wintypes.POINT()
@@ -752,27 +977,37 @@ class WindowController:
             self.emergency.guard()
             self._validate_calibrated_window(focused,point)
             coords[key]=self.screen_point(focused,point)
+        def query():
+            root=Desktop(backend="uia").window(handle=focused.handle)
+            if ctrader:
+                # Also the account line ("$ 48 894.19 · 1:30"): its currency
+                # and balance tell which row under SL is the money row.
+                return fresh_controls(
+                    root, INPUT_TYPES+("Text",),
+                    text_ids=(ACCOUNT_DETAILS_ID,), text_names=(),
+                )
+            return fresh_controls(root, INPUT_TYPES)
         try:
             # Final cTrader pre-click may already have a freshly captured
             # single-window UIA tree. Reuse that SAME inventory for account,
             # instrument, fields and button; never reuse a previous order.
-            controls=(
-                _controls if _controls is not None
-                else fresh_controls(Desktop(backend="uia").window(
-                    handle=focused.handle
-                ), INPUT_TYPES)
-            )
+            controls=_controls if _controls is not None else query()
         except Exception as exc:
             raise AutomationError(
                 f"無法一次讀取交易視窗欄位清單：{exc}"
             ) from exc
         self.emergency.guard()
         def index_controls(control_list):
-            indexed={"Edit":[],"Spinner":[],"RadioButton":[],"CheckBox":[]}
+            indexed={"Edit":[],"Spinner":[],"RadioButton":[],"CheckBox":[],
+                     "Text":[]}
             for ctrl in control_list:
                 try:
                     kind=str(ctrl.element_info.control_type)
                     if kind not in indexed:
+                        continue
+                    if kind=="Text" and str(getattr(
+                        ctrl.element_info,"automation_id","")
+                    )!=ACCOUNT_DETAILS_ID:
                         continue
                     if not ctrl.is_visible() or not ctrl.is_enabled():
                         continue
@@ -794,16 +1029,17 @@ class WindowController:
                 a,b,c,d=rect
                 if a-4<=x<=c+4 and b-4<=y<=d+4:
                     unique.setdefault(rect,ctrl)
-            if len(unique)==0 and _controls is None and not refreshed:
-                # A platform can briefly expose an incomplete UIA tree while
-                # its order panel is updating. Retry once, read-only; a
-                # genuinely missing or ambiguous target still fails closed.
+            # A platform can briefly expose an incomplete UIA tree while its
+            # order panel is updating (e.g. the SL / TP box is still turning
+            # on right after its checkbox). Re-read for up to ~1.2 s, READ-
+            # ONLY; a genuinely missing or ambiguous target still fails closed.
+            deadline=time.monotonic()+UIA_FIELD_SETTLE_SECONDS
+            while len(unique)==0 and _controls is None and time.monotonic()<deadline:
                 refreshed=True
-                time.sleep(0.12)
+                self.emergency.guard()
+                time.sleep(0.15)
                 try:
-                    refreshed_controls=fresh_controls(Desktop(backend="uia").window(
-                        handle=focused.handle
-                    ), INPUT_TYPES)
+                    refreshed_controls=query()
                 except Exception as exc:
                     raise AutomationError(
                         f"{key} UIA 重讀失敗，已停止：{exc}"
@@ -819,8 +1055,11 @@ class WindowController:
                     f"{key} 沒有唯一可讀欄位（找到 {len(unique)} 個），"
                     "為安全起見不會盲目重填。"
                 )
-            return next(iter(unique.values()))
+            rect,ctrl=next(iter(unique.items()))
+            matched_rects[key]=rect
+            return ctrl
 
+        matched_rects={}
         values={}
         for key in ("lot_input","sl_input","tp_input"):
             self.emergency.guard()
@@ -894,7 +1133,60 @@ class WindowController:
                 )
             states[key]=bool(toggle)
         result["checks"]=states
+        result["risk_rows"]=self._ctrader_risk_rows(types,matched_rects)
+        result["account_text"]=self._ctrader_account_text(types)
         return result
+
+    @staticmethod
+    def _ctrader_risk_rows(types, matched_rects):
+        """READ-ONLY: the three boxes cTrader shows under the SL / TP pips
+        box once it is ticked - price, % and money (top to bottom).
+
+        None when they cannot be told apart for sure (an older layout,
+        another row count, a value that cannot be read): the caller then
+        falls back to the old behavior, never guesses.
+        """
+        rows={}
+        for side,key in (("sl","sl_input"),("tp","tp_input")):
+            rect=matched_rects.get(key)
+            if rect is None:
+                return None
+            left,top,right,bottom=rect
+            height=max(bottom-top,1)
+            below={}
+            for ctrl,(a,b,c,d) in types["Edit"]+types["Spinner"]:
+                if (a,b,c,d)==rect:
+                    continue
+                # Same column (the % / money boxes are a bit narrower and
+                # start a few pixels right), stacked right under this box.
+                if left-8<=a<=right and top+height//2<b<=top+6*height:
+                    below.setdefault(b,[]).append(ctrl)
+            if len(below)!=3 or any(len(found)!=1 for found in below.values()):
+                return None
+            texts=[]
+            for row_top in sorted(below):
+                try:
+                    text=str(below[row_top][0].get_value()).strip()
+                except Exception:
+                    return None
+                if not text:
+                    return None
+                texts.append(text)
+            rows[side+"_price"],rows[side+"_percent"],rows[side+"_money"]=texts
+        return rows
+
+    @staticmethod
+    def _ctrader_account_text(types):
+        """The account line's text (currency, balance, leverage), else None."""
+        found=[]
+        for ctrl,_rect in types.get("Text",[]):
+            try:
+                text=str(ctrl.window_text() or "").strip()
+            except Exception:
+                continue
+            if text:
+                found.append(text)
+        return found[0] if len(found)==1 else None
 
     def read_edit_value(
         self,
@@ -1068,6 +1360,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         pyautogui.click(x, y)
         self.emergency.guard()
@@ -1075,6 +1368,437 @@ class WindowController:
         self.emergency.guard()
         pyperclip.copy(str(text))
         pyautogui.hotkey("ctrl", "v")
+
+    def ctrader_order_panel_to_top(
+        self, window: WindowInfo, point: dict[str, float]
+    ) -> bool:
+        """cTrader's right-hand order panel scrolls (mouse wheel, or cTrader
+        bringing a box into view). Every calibrated point in it assumes the
+        top, so a scrolled panel would click the wrong boxes - and the open
+        product's name slides out of the place it is checked.
+
+        One UIA hit-test at this calibrated point (no tree search), up to the
+        scroll area it sits in, and back to the top. True when it had to
+        scroll. No cTrader scroll area under the point (another window on
+        top, an older layout, UIA unavailable): False, the old behavior
+        stays. Raises when the panel will not go back to the top.
+        """
+        self.emergency.guard()
+        try:
+            from pywinauto.controls.uiawrapper import UIAWrapper
+            from pywinauto.uia_element_info import UIAElementInfo
+            focused = self.focus(window)
+            x, y = self.screen_point(focused, point)
+            node = UIAWrapper(UIAElementInfo.from_point(x, y))
+            if node.element_info.process_id != self._window_pid(focused.handle):
+                return False
+            scroll = None
+            for _ in range(40):
+                if node is None or node.element_info.handle == focused.handle:
+                    break
+                try:
+                    pattern = node.iface_scroll
+                    if pattern.CurrentVerticallyScrollable:
+                        scroll = pattern
+                        break
+                except Exception:
+                    pass
+                node = node.parent()
+            if scroll is None or scroll.CurrentVerticalScrollPercent <= 0.01:
+                return False
+        except AutomationError:
+            raise
+        except Exception:
+            return False
+        self.emergency.guard()
+        stuck = AutomationError(
+            "cTrader 右邊下單面板被往下捲了，自動捲不回最上面；已停止，未送單。"
+            "請把下單面板捲回最上面再試。"
+        )
+        try:
+            scroll.SetScrollPercent(-1, 0)  # -1: leave the horizontal as is
+            deadline = time.monotonic() + 1.0
+            while scroll.CurrentVerticalScrollPercent > 0.01:
+                self.emergency.guard()
+                if time.monotonic() >= deadline:
+                    raise stuck
+                time.sleep(0.03)
+        except AutomationError:
+            raise
+        except Exception as exc:
+            raise stuck from exc
+        time.sleep(0.1)  # let cTrader redraw before the next calibrated click
+        return True
+
+    # -- Product switching (按「填入兩邊」 when the platform shows another product)
+    def _mt5_mdi_client(self, main_handle: int) -> int:
+        found = []
+
+        def visit(handle, _param):
+            buffer = ctypes.create_unicode_buffer(32)
+            user32.GetClassNameW(handle, buffer, 32)
+            if buffer.value == "MDIClient":
+                found.append(int(handle))
+                return False
+            return True
+
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+        user32.EnumChildWindows(main_handle, callback, 0)
+        return found[0] if found else 0
+
+    @staticmethod
+    def _send_message(handle: int, message: int, wparam: int = 0, lparam: int = 0) -> int:
+        result = ctypes.c_size_t(0)
+        ok = user32.SendMessageTimeoutW(
+            wintypes.HWND(handle), message, wintypes.WPARAM(wparam), wintypes.LPARAM(lparam),
+            0x0002, 2000, ctypes.byref(result))          # SMTO_ABORTIFHUNG, 2 s
+        return int(result.value) if ok else 0
+
+    @staticmethod
+    def _title(handle: int) -> str:
+        length = user32.GetWindowTextLengthW(handle)
+        buffer = ctypes.create_unicode_buffer(max(1, length + 1))
+        user32.GetWindowTextW(handle, buffer, length + 1)
+        return buffer.value
+
+    def mt5_charts(self, main: WindowInfo) -> list[tuple[int, str]] | None:
+        """(handle, symbol) of every chart in MT5, read only. A chart is a
+        child window titled like 「JP225,H1」 / 「XAUUSD+,M5」. None: this MT5
+        has no chart area LAB can read (left as before)."""
+        mdi = self._mt5_mdi_client(main.handle)
+        if not mdi:
+            return None
+        charts = []
+        child = user32.GetWindow(mdi, 5)                 # GW_CHILD
+        while child:
+            title = self._title(child)
+            if "," in title:
+                charts.append((int(child), title.split(",", 1)[0].strip().upper()))
+            child = user32.GetWindow(child, 2)           # GW_HWNDNEXT
+        return charts
+
+    def mt5_show_chart(self, main: WindowInfo, matches: Callable[[str], bool],
+                       missing: str) -> str:
+        """New order opens on the chart in front: bring this product's chart
+        to the front with a window message (no click, MT5 need not be in
+        front). "" when it already was; the chart's product when switched.
+        No chart for it: stop with `missing` (LAB never opens one)."""
+        mdi = self._mt5_mdi_client(main.handle)
+        if not mdi:
+            return ""
+        active = self._send_message(mdi, 0x0229)          # WM_MDIGETACTIVE
+        charts = self.mt5_charts(main) or []
+        if not charts:
+            return ""          # no chart LAB can read: left as before
+        if active and any(handle == active and matches(symbol) for handle, symbol in charts):
+            return ""
+        hits = [(handle, symbol) for handle, symbol in charts if matches(symbol)]
+        if not hits:
+            raise AutomationError(missing)
+        target, symbol = hits[0]
+        self.emergency.guard()
+        self._send_message(mdi, 0x0222, target)           # WM_MDIACTIVATE
+        deadline = time.monotonic() + 1.5
+        while self._send_message(mdi, 0x0229) != target:
+            self.emergency.guard()
+            if time.monotonic() >= deadline:
+                raise AutomationError(
+                    f"MT5 切到 {symbol} 圖表沒有成功，已停止，沒有開新訂單；"
+                    f"請在 MT5 手動點一下 {symbol} 圖表再試。")
+            time.sleep(0.05)
+        return symbol
+
+    def close_dialog(self, handle: int) -> None:
+        """Close an MT5 order window that shows another product, like its X:
+        nothing is sent. Waits until it is gone."""
+        user32.PostMessageW(handle, 0x0010, 0, 0)          # WM_CLOSE
+        deadline = time.monotonic() + 2.0
+        while user32.IsWindow(handle) and user32.IsWindowVisible(handle):
+            self.emergency.guard()
+            if time.monotonic() >= deadline:
+                raise AutomationError(
+                    "MT5 有一個別的商品的訂單視窗關不掉，已停止，沒有下單；請先手動關掉它再試。")
+            time.sleep(0.05)
+
+    CTRADER_SYMBOL_BUTTON = "SymbolSelectorControlButton_AId"
+    CTRADER_SYMBOL_SEARCH = "SymbolSelectorTextBox_AId"
+    CTRADER_SYMBOL_RESULT = "LightSymbolName_AId"
+
+    @staticmethod
+    def _uia_find(root, automation_id: str) -> list:
+        from pywinauto.controls.uiawrapper import UIAWrapper
+        from pywinauto.uia_defines import IUIA
+        from pywinauto.uia_element_info import elements_from_uia_array
+        client = IUIA()
+        condition = client.iuia.CreatePropertyCondition(
+            client.UIA_dll.UIA_AutomationIdPropertyId, automation_id)
+        pointers = root.element_info.element.FindAll(client.tree_scope['descendants'], condition)
+        return [UIAWrapper(info) for info in elements_from_uia_array(pointers)]
+
+    def _ctrader_symbol_button(self, focused: WindowInfo, near=None):
+        """The order panel's product menu button - never the one on the chart
+        (the chart has one-click buy / sell). `near`: the panel's product
+        name box; its ancestors hold the button, a much smaller search."""
+        from pywinauto import Desktop
+        roots = []
+        node = near
+        for _ in range(8):
+            if node is None:
+                break
+            try:
+                node = node.parent()
+                rect = node.rectangle()
+                if near is not None and rect.top < near.rectangle().top - 70:
+                    roots.append(node)
+                    break
+            except Exception:
+                break
+        roots.append(Desktop(backend="uia").window(handle=focused.handle).wrapper_object())
+        middle = (focused.left + focused.right) / 2
+        for root in roots:
+            buttons = []
+            for button in self._uia_find(root, self.CTRADER_SYMBOL_BUTTON):
+                try:
+                    rect = button.rectangle()
+                    if rect.left > middle and button.is_visible():
+                        buttons.append(button)
+                except Exception:
+                    continue
+            if len(buttons) == 1:
+                return buttons[0]
+        return None
+
+    def ctrader_pick_symbol(self, window: WindowInfo, codes: list[str], near=None) -> str:
+        """Order panel's product menu -> search box -> the result named like
+        one of `codes` (tried in order). Returns the code picked, "" when
+        nothing could be picked. Only the panel changes; the caller checks
+        the product's full name before anything is typed - that decides."""
+        import pyautogui
+        from pywinauto.controls.uiawrapper import UIAWrapper
+        from pywinauto.uia_element_info import UIAElementInfo
+        self.emergency.guard()
+        focused = self.focus(window)
+        button = self._ctrader_symbol_button(focused, near)
+        if button is None:
+            return ""
+        rect = button.rectangle()
+        x, y = (rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2
+
+        def search_box(wait: float = 2.0):
+            deadline = time.monotonic() + wait
+            while True:
+                self.emergency.guard()
+                # The menu opens right under the button: its search box first.
+                for dy in (89, 79, 99):
+                    try:
+                        node = UIAElementInfo.from_point(rect.left + 60, rect.top + dy)
+                        for _ in range(3):
+                            if node is None:
+                                break
+                            if node.automation_id == self.CTRADER_SYMBOL_SEARCH:
+                                return UIAWrapper(node)
+                            node = node.parent
+                    except Exception:
+                        pass
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.1)
+
+        def close_menu():
+            # ESC does not close this menu (seen 2026-12-10); its own button
+            # toggles it shut. Nothing is chosen. Best effort.
+            try:
+                if search_box(0) is not None:
+                    self._wait_point_clear(focused, x, y)
+                    pyautogui.click(x, y)
+                    time.sleep(0.4)
+            except Exception:
+                pass
+
+        try:
+            picked = self._ctrader_pick_from_menu(focused, codes, x, y, search_box)
+        except BaseException:
+            close_menu()            # stopped half way: never leave it open
+            raise
+        if not picked:
+            close_menu()
+        return picked
+
+    def _ctrader_pick_from_menu(self, focused, codes, x, y, search_box) -> str:
+        import pyautogui
+        box = None
+        for code in codes:
+            self.emergency.guard()
+            if box is not None:
+                box = search_box(0)          # still open after the last code?
+            if box is None:
+                self._wait_point_clear(focused, x, y)
+                pyautogui.click(x, y)
+                box = search_box()
+                if box is None:
+                    return ""
+            box.iface_value.SetValue(code)
+            # The menu itself (its own small part of the tree, never the whole
+            # cTrader window - a slow search).
+            menu = box
+            for _ in range(8):
+                parent = menu.parent()
+                if parent is None or parent.rectangle().width() >= 600:
+                    break
+                menu = parent
+            box_rect = box.rectangle()
+            exact, rows = None, False
+            settle = time.monotonic() + 0.45      # the list follows the typing
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                self.emergency.guard()
+                time.sleep(0.15)
+                try:
+                    results = self._uia_find(menu, self.CTRADER_SYMBOL_RESULT)
+                except Exception:
+                    results = []
+                exact = next((item for item in results
+                              if same_symbol_code(item.window_text(), code)), None)
+                if exact is not None:
+                    break
+                # This cTrader draws its rows without UIA (seen 2026-12-10):
+                # the menu grows over the first row when something is listed,
+                # and does not when nothing is (IC: GER40).
+                rows = self._menu_has_rows(menu, box_rect)
+                if rows and time.monotonic() >= settle:
+                    break
+            if exact is not None:
+                exact.click_input()
+            elif rows:
+                # The first row; the product's full name is checked after
+                # (wrong -> stop, nothing typed or sent).
+                self._wait_point_clear(focused, box_rect.left + 26, box_rect.top + 60)
+                pyautogui.click(box_rect.left + 26, box_rect.top + 60)
+            else:
+                continue            # nothing listed for this code: the next one
+            time.sleep(0.6)
+            if search_box(0) is None:  # the menu closed: a product was chosen
+                return code
+        return ""
+
+    @staticmethod
+    def _menu_has_rows(menu, box_rect) -> bool:
+        """The product menu reaches down over its first result row (where
+        LAB would click). Seen on the IC demo 2026-12-10: nothing listed ->
+        the menu ends 32 px under the box, above that row (the order panel's
+        Market / Limit tabs are there); one row -> 74 px."""
+        try:
+            rect = menu.rectangle()
+            x, y = box_rect.left + 26, box_rect.top + 60
+            return rect.left <= x < rect.right and rect.top <= y <= rect.bottom - 8
+        except Exception:
+            return False
+
+    # Something on top of the box LAB is about to click: a Windows / LINE
+    # notification, a cTrader tooltip left by the mouse on an (i), another
+    # program. The click would land on it (a notification even opens its app).
+    COVER_WAIT_SECONDS = 5.0
+    _COVER_LABELS = {"shellexperiencehost.exe": "Windows 通知",
+                     "line.exe": "LINE", "linelauncher.exe": "LINE"}
+
+    def _wait_point_clear(self, focused: WindowInfo, x: int, y: int) -> None:
+        """Before every calibrated click: what is at (x, y) must be the
+        platform. Its own windows (MT5 order window, a dropdown) are meant to
+        be there; only its tooltip is in the way. Anything covering it: move
+        the mouse off (a tooltip closes, a hovered notification stops being
+        held open) and wait; still covered after COVER_WAIT_SECONDS: stop
+        without clicking."""
+        try:
+            if not user32.IsWindow(focused.handle):
+                return
+            own = self._window_pid(focused.handle)
+        except Exception:
+            return
+        deadline = time.monotonic() + self.COVER_WAIT_SECONDS
+        parked = False
+        while True:
+            cover = self._cover_at(x, y, focused.handle, own)
+            if not cover:
+                if parked:
+                    note_window_touch(f"下單格子被擋住，移開滑鼠後已清空（{self._cover_name(parked)}）")
+                return
+            self.emergency.guard()
+            if not parked:
+                self._park_mouse(focused)
+                parked = cover
+            if time.monotonic() >= deadline:
+                name = self._cover_name(cover)
+                note_window_touch(f"下單格子被「{name}」擋住 {self.COVER_WAIT_SECONDS:.0f} 秒，已停止")
+                raise AutomationError(
+                    f"交易平台要點的位置被「{name}」擋住，等了 {self.COVER_WAIT_SECONDS:.0f} 秒還在；"
+                    "已停止，這一下沒有點。請把它關掉或移開再試。"
+                )
+            time.sleep(0.1)
+
+    def _cover_at(self, x: int, y: int, handle: int, own: int) -> int:
+        """Top-level window a click at (x, y) would reach, when it is not the
+        platform's; 0 when the click would land on the platform. Click-through
+        windows (LAB's 快訊 and hints) are skipped by Windows itself."""
+        try:
+            hit = int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+            root = int(user32.GetAncestor(hit, GA_ROOT) or hit) if hit else 0
+            if not root or root == handle:
+                return 0
+            if self._window_pid(root) == own:
+                return root if self._is_tooltip(root, x, y) else 0
+            return root
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _is_tooltip(root: int, x: int, y: int) -> bool:
+        buffer = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(root, buffer, 64)
+        if buffer.value.casefold() == "tooltips_class32":   # MT5 (native Windows)
+            return True
+        try:   # cTrader (WPF): the popup's UIA element says ToolTip
+            from pywinauto.uia_element_info import UIAElementInfo
+            node = UIAElementInfo.from_point(int(x), int(y))
+            for _ in range(4):
+                if node is None:
+                    break
+                if node.control_type == "ToolTip":
+                    return True
+                node = node.parent
+        except Exception:
+            pass
+        return False
+
+    def _cover_name(self, root: int) -> str:
+        length = user32.GetWindowTextLengthW(root)
+        buffer = ctypes.create_unicode_buffer(max(1, length + 1))
+        user32.GetWindowTextW(root, buffer, length + 1)
+        title = buffer.value.strip()
+        exe = ""
+        try:
+            import os
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, self._window_pid(root))
+            if handle:
+                try:
+                    size = wintypes.DWORD(520)
+                    path = ctypes.create_unicode_buffer(520)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+                        exe = os.path.basename(path.value).casefold()
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+        return self._COVER_LABELS.get(exe) or title or exe or "其他視窗"
+
+    def _park_mouse(self, focused: WindowInfo) -> None:
+        """Mouse to the middle of the platform's title bar: nothing there
+        opens a tooltip, and it leaves whatever it was resting on."""
+        try:
+            import pyautogui
+            pyautogui.moveTo((focused.left + focused.right) // 2, focused.top + 8)
+        except Exception:
+            pass
 
     def click(self, window: WindowInfo, point: dict[str, float]) -> None:
         self.emergency.guard()
@@ -1085,6 +1809,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         pyautogui.click(x, y)
 
@@ -1095,6 +1820,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         pyautogui.click(x, y, button='right')
 
@@ -1111,6 +1837,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         pyautogui.doubleClick(x, y, interval=0.16)
         time.sleep(0.2)
@@ -1277,6 +2004,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         image = pyautogui.screenshot(
             region=(max(0, x - 7), max(0, y - 7), 15, 15)
@@ -1287,6 +2015,8 @@ class WindowController:
         pyautogui.click(x, y)
         time.sleep(0.08)
         return True
+
+    CHECKBOX_SETTLE_SECONDS = 1.5   # none found yet: read again (no click) this long
 
     def refresh_checkbox_checked(
         self,
@@ -1319,35 +2049,52 @@ class WindowController:
         target_x, target_y = self.screen_point(focused, point)
         label = "止損" if checkbox_key == "sl_checkbox" else "止盈"
 
-        def locate():
+        def scan():
+            root = Desktop(backend="uia").window(handle=focused.handle)
+            controls = root.descendants(control_type="CheckBox")
+            matches, named, nearest = [], 0, None
+            for ctrl in controls:
+                name = (ctrl.window_text() or "").casefold().replace("-", " ")
+                if checkbox_key == "sl_checkbox":
+                    correct = ("stop loss" in name or "stoploss" in name
+                               or "止損" in name or "止损" in name)
+                else:
+                    correct = ("take profit" in name or "takeprofit" in name
+                               or "止盈" in name)
+                if not correct:
+                    continue
+                named += 1
+                rect = ctrl.rectangle()
+                cx = (rect.left + rect.right) // 2
+                cy = (rect.top + rect.bottom) // 2
+                gap = max(abs(cx-target_x), abs(cy-target_y))
+                nearest = gap if nearest is None else min(nearest, gap)
+                # The existing calibrated point may be on the lower edge;
+                # only accept a checkbox that is spatially very close.
+                if gap > 42:
+                    continue
+                if not ctrl.is_enabled() or not ctrl.is_visible():
+                    continue
+                matches.append((ctrl, cx, cy))
+            return matches, named, nearest
+
+        def locate(settle=0.0):
             self.emergency.guard()
             try:
-                root = Desktop(backend="uia").window(handle=focused.handle)
-                controls = root.descendants(control_type="CheckBox")
-                matches = []
-                for ctrl in controls:
-                    name = (ctrl.window_text() or "").casefold().replace("-", " ")
-                    if checkbox_key == "sl_checkbox":
-                        correct = ("stop loss" in name or "stoploss" in name
-                                   or "止損" in name or "止损" in name)
-                    else:
-                        correct = ("take profit" in name or "takeprofit" in name
-                                   or "止盈" in name)
-                    if not correct:
-                        continue
-                    rect = ctrl.rectangle()
-                    cx = (rect.left + rect.right) // 2
-                    cy = (rect.top + rect.bottom) // 2
-                    # The existing calibrated point may be on the lower edge;
-                    # only accept a checkbox that is spatially very close.
-                    if abs(cx-target_x) > 42 or abs(cy-target_y) > 42:
-                        continue
-                    if not ctrl.is_enabled() or not ctrl.is_visible():
-                        continue
-                    matches.append((ctrl, cx, cy))
+                deadline = time.monotonic() + settle
+                matches, named, nearest = scan()
+                while not matches and time.monotonic() < deadline:
+                    # cTrader just brought to the front (e.g. started from
+                    # the phone) can need a moment before UIA shows the box:
+                    # READ again only - nothing is clicked until one is found.
+                    time.sleep(0.15)
+                    self.emergency.guard()
+                    matches, named, nearest = scan()
                 if len(matches) != 1:
+                    seen = (f"畫面上有 {named} 個{label}勾選框，最近的離校準點 {nearest} px"
+                            if named else f"畫面上讀不到{label}勾選框")
                     raise AutomationError(
-                        f"cTrader {label}無法辨識唯一的勾選框（找到 {len(matches)} 個）。"
+                        f"cTrader {label}無法辨識唯一的勾選框（找到 {len(matches)} 個；{seen}）。"
                         "已停止填寫；請打開 cTrader 下單面板並重新校準。"
                     )
                 ctrl, cx, cy = matches[0]
@@ -1368,7 +2115,7 @@ class WindowController:
         # two clicks. The old flow re-enumerated all UIA checkboxes before
         # and after each click (5+ slow traversals per already-checked box).
         # A fast verified toggle isn't an unverified blind double-click.
-        ctrl, current, x, y = locate()
+        ctrl, current, x, y = locate(self.CHECKBOX_SETTLE_SECONDS)
 
         def wait_for(expected: int) -> None:
             nonlocal ctrl, x, y
@@ -1412,6 +2159,7 @@ class WindowController:
             wait_for(expected)
             current = expected
 
+        self._wait_point_clear(focused, x, y)
         if current:
             click_to(0)
             click_to(1)
@@ -1586,8 +2334,17 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        # A calibrated box (e.g. MT5 Bid / Ask) is read almost whole: a little
+        # inside its border, so wide prices are not cut and the 「/」 between
+        # Bid and Ask stays out. Without a box: the old 150 px.
+        first_width = 150
+        try:
+            if int(point.get("bounds_width", 0)) > 0:
+                first_width = max(150, int(point["bounds_width"]) - 4)
+        except (TypeError, ValueError):
+            pass
         attempts = [
-            (x, y, 150, 70),
+            (x, y, first_width, 70),
             (x, y + 22, 190, 100),
             (x, y + 35, 230, 125),
             (x + 35, y, 230, 95),
@@ -1765,6 +2522,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        self._wait_point_clear(focused, x, y)
         pyautogui.moveTo(x, y, duration=0.08)
         time.sleep(0.55)
         self.emergency.guard()
@@ -1838,7 +2596,8 @@ class WindowController:
                 self.emergency.guard()
                 result, _ = WindowController._ocr_engine(variant)
                 candidates = (
-                    [str(item[1]) for item in result] if result else []
+                    _join_thousand_groups(result)
+                    + [str(item[1]) for item in result] if result else []
                 )
                 parsed = _extract_decimal_candidates(candidates)
                 if parsed:

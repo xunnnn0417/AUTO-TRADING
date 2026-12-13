@@ -88,7 +88,34 @@ class NativeReadbackTests(unittest.TestCase):
         self.assertEqual(snapshot["values"],{
             "lot_input":"0.740","sl_input":"-527","tp_input":"3378",
         })
-        sleep.assert_called_once_with(0.12)
+        sleep.assert_called_once_with(0.15)
+
+    def test_fill_snapshot_waits_a_little_longer_for_a_slow_field(self):
+        points={
+            "lot_input":dict(window_width=800,window_height=600,x_px=110,y_px=110),
+            "sl_input":dict(window_width=800,window_height=600,x_px=210,y_px=210),
+            "tp_input":dict(window_width=800,window_height=600,x_px=310,y_px=310),
+        }
+        partial=[FakeEdit((95,100,140,125),"0.740"),FakeEdit((295,300,340,325),"3378")]
+        complete=partial+[FakeEdit((195,200,240,225),"-527")]
+        trees=[partial,partial,partial,complete]   # SL box shows up on the 4th read
+        desktop=SimpleNamespace(window=lambda handle:SimpleNamespace(
+            descendants=lambda tree=trees.pop(0):tree))
+        with patch("pywinauto.Desktop",return_value=desktop),              patch("trading_helper.windows.time.sleep"):
+            snapshot=self.controller.read_fill_snapshot(self.window,points)
+        self.assertEqual(snapshot["values"]["sl_input"],"-527")
+
+    def test_fill_snapshot_still_stops_when_the_field_never_appears(self):
+        points={
+            "lot_input":dict(window_width=800,window_height=600,x_px=110,y_px=110),
+            "sl_input":dict(window_width=800,window_height=600,x_px=210,y_px=210),
+            "tp_input":dict(window_width=800,window_height=600,x_px=310,y_px=310),
+        }
+        partial=[FakeEdit((95,100,140,125),"0.740"),FakeEdit((295,300,340,325),"3378")]
+        desktop=SimpleNamespace(window=lambda handle:SimpleNamespace(descendants=lambda:partial))
+        with patch("pywinauto.Desktop",return_value=desktop),              patch("trading_helper.windows.UIA_FIELD_SETTLE_SECONDS",0.3):
+            with self.assertRaisesRegex(AutomationError,"找到 0 個"):
+                self.controller.read_fill_snapshot(self.window,points)
 
 
 if __name__=="__main__":

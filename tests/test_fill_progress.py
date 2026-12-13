@@ -30,8 +30,8 @@ class FillProgressTests(unittest.TestCase):
         RemoteController._fill_step(controller, "entered_internal")
         steps = RemoteController._fill_progress(controller)
         self.assertEqual([s["label"] for s in steps],
-                         ["場內填寫", "場外填寫", "場內進場", "場外進場", "同步場外 SL／TP"])
-        self.assertEqual([s["done"] for s in steps], [True, True, True, False, False])
+                         ["場內填寫", "場外填寫", "場內／外進場", "同步場外 SL／TP"])
+        self.assertEqual([s["done"] for s in steps], [True, True, False, False])
         # Fill only (no auto entry): just the two forms.
         controller._fill_steps = {"done": frozenset(), "entry": False, "sync": False}
         self.assertEqual(len(RemoteController._fill_progress(controller)), 2)
@@ -42,3 +42,14 @@ class FillProgressTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CloseProgressTests(unittest.TestCase):
+    def test_one_click_close_shows_one_progress_line_on_the_phone(self):
+        from types import SimpleNamespace
+        from trading_helper.remote_ui import RemoteController
+        app = SimpleNamespace(_active_tasks=1, _active_task_name="兩邊平倉", _close_both_sides_shown=2)
+        fake = SimpleNamespace(app=app, _fill_steps=None, active=None)
+        self.assertEqual(RemoteController._fill_progress(fake), [dict(label="場內／外平倉", done=False)])
+        app._active_tasks = 0
+        self.assertIsNone(RemoteController._fill_progress(fake))

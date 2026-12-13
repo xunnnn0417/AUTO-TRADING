@@ -92,7 +92,8 @@ REMINDER_EVENTS = re.compile(
     r'\bCPI\b|\bPPI\b|Non-Farm Employment Change|Unemployment Rate|Average Hourly Earnings|'
     r'Federal Funds Rate|FOMC|Core PCE|PCE Price|GDP q/q|Retail Sales|Fed Chair|'
     r'美國 GDP|個人所得與支出', re.I)
-NO_REMINDER_EVENTS = re.compile(r'ADP|GDP Price Index|Claims|FOMC Member', re.I)
+# ADP (小非農) moves gold too: it is reminded like 非農 (2026-12-03).
+NO_REMINDER_EVENTS = re.compile(r'GDP Price Index|Claims|FOMC Member', re.I)
 
 
 def reminder_wanted(item) -> bool:
@@ -107,18 +108,27 @@ def _waits_for_actual(item) -> bool:
             and series_for(item.title) is not None and '公布值' not in item.details)
 
 
+# The release times are known days ahead. A failed or late refresh (computer
+# asleep, network down, HTTP 429) must not silence the reminders: the stored
+# schedule is used, and the reminder says it was not refreshed (2026-12-04:
+# 非農 / 失業率 / 時薪 were all silent because the feed was 3 hours old).
+SCHEDULE_MAX_AGE = timedelta(days=7)
+
+
 def scheduled_reminders(calendar, now):
-    """Same fresh schedule and timing policy for desktop and phone alerts."""
+    """Same schedule and timing policy for desktop and phone alerts."""
     for item in calendar.events:
         if not reminder_wanted(item):
             continue
         key = next((key for key, name in SOURCE_NAMES.items() if name == item.source), None)
         fetched = calendar.source_times.get(key)
-        if (not fetched or key in calendar.source_errors
-                or not timedelta(0) <= now-fetched <= SOURCE_TTLS[key]):
+        if not fetched or not timedelta(0) <= now-fetched <= SCHEDULE_MAX_AGE:
             continue
+        stale = key in calendar.source_errors or now-fetched > SOURCE_TTLS[key]
         delta = (item.when-now).total_seconds()
         text = f'{format_event_time(item.when)} · {calendar.title(item.title)}'
+        if stale:
+            text += ' · 日曆未更新'
         # 1 hour before (decide whether to open at all), 15 minutes before
         # (time to close), then when it is released.
         if 900 < delta <= 3600:
@@ -142,11 +152,68 @@ def scheduled_reminders(calendar, now):
         for minutes in normalize_settings(settings)['minutes']:
             trigger = when-timedelta(minutes=minutes)
             if 0 <= (now-trigger).total_seconds() <= 60 and now < when:
-                item = CalendarEvent(when, '本機', '黃金例行休市', '休市提醒',
-                                     '依美國夏／冬令時間計算；假日與平台時段可能不同。不會自動平倉。')
+                item = rest_event(when)
+                kind = '提早休市' if item.title.startswith('黃金提早') else '例行休市'
                 yield (f'rest:{minutes}', item, '休市前提醒',
-                       f'{minutes} 分鐘後例行休市 · {format_event_time(when)} · 黃金例行休市',
+                       f'{minutes} 分鐘後{kind} · {format_event_time(when)} · {item.title}',
                        min(when.timestamp(), trigger.timestamp()+180))
+
+
+REST_DETAILS = '依美國夏／冬令時間計算；假日與平台時段可能不同。不會自動平倉。'
+
+
+def rest_event(when):
+    """One rest-start row; an early holiday close says so."""
+    from .rest_reminders import early_close_for_moment, normal_rest_start
+    special = early_close_for_moment(when)
+    if special is None:
+        return CalendarEvent(when, '本機', '黃金例行休市', '休市提醒', REST_DETAILS)
+    normal = normal_rest_start(when)
+    return CalendarEvent(when, '本機', f'黃金提早休市（{special.name}）', '休市提醒',
+                         f'美國假日，黃金通常 {format_event_time(when)} 提早休市'
+                         f'（平常 {format_event_time(normal)}）。時間以 CME 慣例推算，'
+                         '實際以平台公告為準；可在休市平倉的「自訂」改當天時間。')
+
+
+def holiday_events(now):
+    """US holidays near now that change gold trading (shown even when the
+    休市提醒 is off): early closes and whole days without trading."""
+    from .market_holidays import CLOSED, TAIPEI as TPE, upcoming_special
+    from .rest_reminders import rest_occurrences
+    rows = []
+    starts = rest_occurrences({'enabled': True, 'minutes': [60]}, now)
+    for day in upcoming_special(now):
+        if day.kind == CLOSED:
+            when = datetime.combine(day.ny_date, datetime.min.time(), TPE).replace(hour=12)
+            rows.append(CalendarEvent(when.astimezone(UTC), '本機', f'黃金整天休市（{day.name}）',
+                                      '休市提醒', '美國假日，這天黃金通常整天不開盤；前一天照常休市平倉。'))
+            continue
+        close = day.close_at()
+        if close is not None and any(abs((t - close).total_seconds()) < 60 for t in starts):
+            rows.append(rest_event(close.astimezone(UTC)))
+    return rows
+
+
+EXPIRY_DETAILS = ('美股指數期貨（NAS100、US30、SPX500）季度到期；GER40 同一天。各家指數 CFD 會在'
+                  '這幾天前後換月，兩家報價差可能突然變大或跳動。這幾天做指數前，先看一下兩邊價格差多少。'
+                  '時間以 CME 慣例推算（美東 09:30 結算），實際以平台公告為準。')
+
+
+def index_expiry_events(now):
+    """Quarterly index-futures expiry (3rd Friday of Mar / Jun / Sep / Dec,
+    settled at the 09:30 New York open): broker index CFDs roll around it and
+    two brokers' quotes can jump apart (2026-12-10). Shown from a week before."""
+    from .trading_day import is_us_dst
+    rows = []
+    local = now.astimezone(TAIPEI)
+    for year in (local.year, local.year+1):
+        for month in (3, 6, 9, 12):
+            first = datetime(year, month, 1, 12, tzinfo=TAIPEI)
+            friday = first+timedelta(days=(4-first.weekday()) % 7+14)
+            when = friday.replace(hour=21 if is_us_dst(friday) else 22, minute=30)
+            rows.append(CalendarEvent(when.astimezone(UTC), '本機', '指數期貨季度到期（價差可能跳動）',
+                                      '指數提醒', EXPIRY_DETAILS))
+    return rows
 
 
 def events_for_display(calendar, now):
@@ -156,8 +223,13 @@ def events_for_display(calendar, now):
     future = [when for when in times if when > now]
     recent = [when for when in times if now-timedelta(hours=24) <= when <= now]
     shown = recent+future[:1]
-    return sorted(list(calendar.events)+[CalendarEvent(when, '本機', '黃金例行休市', '休市提醒',
-        '依美國夏／冬令時間計算；假日與平台時段可能不同。不會自動平倉。') for when in shown])
+    holidays = [item for item in holiday_events(now)
+                if now-timedelta(hours=24) <= item.when <= now+timedelta(days=7)]
+    rows = [rest_event(when) for when in shown]
+    rows += [item for item in holidays if item not in rows]
+    rows += [item for item in index_expiry_events(now)
+             if now-timedelta(hours=24) <= item.when <= now+timedelta(days=7)]
+    return sorted(list(calendar.events)+rows)
 
 
 def source_text(raw):
@@ -236,6 +308,11 @@ def parse_announcements(raw: bytes, source: str) -> list[Announcement]:
     return sorted(items, reverse=True)
 
 
+# Bank holidays of these markets thin out gold trading even when it is open.
+BANK_HOLIDAY_CURRENCIES = {'USD', 'EUR', 'GBP', 'CNY', 'JPY'}
+BANK_HOLIDAY_DETAILS = '銀行假日：黃金可能照常開盤，但這天流動性通常很低，價格容易跳動。'
+
+
 def parse_events(rows: object) -> list[CalendarEvent]:
     if not isinstance(rows, list) or len(rows) > 5000:
         raise ValueError('事件日曆格式不符')
@@ -243,7 +320,10 @@ def parse_events(rows: object) -> list[CalendarEvent]:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get('impact') != 'High' and not (row.get('impact') == 'Medium' and row.get('country') == 'USD'):
+        holiday = (row.get('impact') == 'Holiday'
+                   and str(row.get('country', '')).upper() in BANK_HOLIDAY_CURRENCIES)
+        if (row.get('impact') != 'High' and not holiday
+                and not (row.get('impact') == 'Medium' and row.get('country') == 'USD')):
             continue
         title, currency = str(row.get('title', '')).strip(), str(row.get('country', '')).strip()
         if not title or len(title) > 180 or len(currency) != 3 or not currency.isalpha():
@@ -259,6 +339,10 @@ def parse_events(rows: object) -> list[CalendarEvent]:
             value = row.get(key)
             if isinstance(value, (str, int, float)) and str(value).strip():
                 values.append(label+'：'+source_text(value)[:100])
+        if holiday:
+            events.add(CalendarEvent(when.astimezone(UTC), currency.upper(), title, '銀行假日',
+                                     BANK_HOLIDAY_DETAILS))
+            continue
         events.add(CalendarEvent(when.astimezone(UTC), currency.upper(), title,
                                  details=' '.join(values)))
     return sorted(events)

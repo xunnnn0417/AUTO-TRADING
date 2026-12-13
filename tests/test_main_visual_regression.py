@@ -58,6 +58,9 @@ class MainVisualRegressionTests(unittest.TestCase):
              patch.object(gui.WindowController, "warm_ocr", return_value=None), \
              patch.object(gui.TradingHelperApp, "read_sheet", lambda _: None):
             self.window = gui.TradingHelperApp()
+            # No default platform any more; tests act as a user who picked both.
+            self.window.internal_platform.setCurrentText("cTrader")
+            self.window.external_platform.setCurrentText("MT5")
         self.window.show()
         self.qtapp.processEvents()
 
@@ -94,8 +97,12 @@ class MainVisualRegressionTests(unittest.TestCase):
         for widget in (*self.window.data_labels.values(), *self.window.parameter_inputs.values()):
             self.assertTrue(widget.isVisible())
         self.assertEqual(self.window.internal_direction_input.count(), 2)
-        self.assertEqual(self.window.internal_platform.count(), 2)
-        self.assertEqual(self.window.external_platform.count(), 2)
+        # cTrader, MT5, separator, 其他裝置, 無
+        self.assertEqual([self.window.internal_platform.itemText(i) for i in range(self.window.internal_platform.count())],
+                         ["cTrader", "MT5", "", "其他裝置", "無"])
+        # cTrader, MT5, separator, 其他裝置, 無
+        self.assertEqual([self.window.external_platform.itemText(i) for i in range(self.window.external_platform.count())],
+                         ["cTrader", "MT5", "", "其他裝置", "無"])
 
     def test_tighter_expected_sl_shows_nonblocking_margin_warning(self):
         self.window.instruction = SimpleNamespace(
@@ -183,7 +190,7 @@ class MainVisualRegressionTests(unittest.TestCase):
     def test_all_old_ui_controls_stay_accessible(self):
         self.assertEqual(
             [a.text() for a in self.window.profile_manage_menu.actions() if not a.isSeparator()],
-            ["建立新方案", "儲存目前方案", "重新命名目前方案", "刪除目前方案", "手機連線"],
+            ["建立新方案", "重新命名目前方案", "刪除目前方案", "手機連線"],
         )
         self.assertTrue(self.window.profile_combo.isVisible())
         self.assertTrue(self.window.auto_entry_on_fill_both.isVisible())
@@ -246,6 +253,7 @@ class MainVisualRegressionTests(unittest.TestCase):
         self.assertTrue(self.window.recent_status.isVisible())
         self.assertTrue(self.window.auto_entry_on_fill_both.isVisible())
         self.window.switch_workspace("紀錄")
+        self.window.record_tabs.setCurrentIndex(1)
         self.assertTrue(self.window.log_text.isVisible())
         self.assertTrue(self.window.log_text.isReadOnly())
         self.assertFalse(self.window.daily_pnl_history_button.isVisible())

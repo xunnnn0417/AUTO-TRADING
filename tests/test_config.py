@@ -70,6 +70,14 @@ class ProfileStoreTests(unittest.TestCase):
             "D6",
         )
 
+    def test_new_profile_ticks_random_tpsl_but_never_copies_its_range(self):
+        store = ProfileStore(self.config, self.path)
+        source = store.load_profile()
+        source.setdefault("ui", {})["random_tpsl"] = {
+            "enabled": False, "confirmed": True, "tp_up": "20", "draw": {"tp": "1.1"}}
+        store.create("第二方案", source)
+        self.assertEqual(store.load_profile()["ui"]["random_tpsl"], {"enabled": True})
+
     def test_create_rename_and_delete_profiles(self):
         store = ProfileStore(self.config, self.path)
         second = store.load_profile()

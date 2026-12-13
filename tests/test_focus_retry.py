@@ -21,7 +21,7 @@ class FocusRetryTests(unittest.TestCase):
              patch('trading_helper.windows.time', self.clock):
             self.clock.monotonic.side_effect = [0, .23, .24]
             api.IsIconic.return_value = 0
-            api.GetForegroundWindow.side_effect = [5, 5, self.window.handle]
+            api.GetForegroundWindow.side_effect = [5, 5, 5, self.window.handle]
             self.assertEqual(self.controller.focus(self.window), self.window)
             self.assertEqual(api.SetForegroundWindow.call_count, 2)
             self.assertEqual(self.controller._refresh.call_count, 2)
@@ -37,7 +37,33 @@ class FocusRetryTests(unittest.TestCase):
                 self.controller.focus(self.window)
             self.assertEqual(api.SetForegroundWindow.call_count, 2)
             api.SendInput.assert_not_called()
-            api.AttachThreadInput.assert_not_called()
+
+    def test_retry_shares_foreground_input_then_releases_it(self):
+        # Started from the phone, another program owns the user's last input:
+        # the retry attaches to it for that one call and always detaches.
+        with patch('trading_helper.windows.user32') as api,              patch('trading_helper.windows.time', self.clock):
+            self.clock.monotonic.side_effect = [0, .23, .24]
+            api.IsIconic.return_value = 0
+            api.GetWindowThreadProcessId.return_value = 4321
+            api.AttachThreadInput.return_value = 1
+            api.GetForegroundWindow.side_effect = [5, 5, 5, self.window.handle]
+            self.assertEqual(self.controller.focus(self.window), self.window)
+            calls = api.AttachThreadInput.call_args_list
+            self.assertEqual([c.args[1:] for c in calls], [(4321, True), (4321, False)])
+            api.BringWindowToTop.assert_called_once_with(self.window.handle)
+            self.assertEqual(api.SetForegroundWindow.call_count, 2)
+            api.SendInput.assert_not_called()
+            api.keybd_event.assert_not_called()
+
+    def test_locked_screen_is_named_in_the_error(self):
+        with patch('trading_helper.windows.user32') as api,              patch('trading_helper.windows.time', self.clock):
+            self.clock.monotonic.side_effect = [0, .23, .24, .47]
+            api.IsIconic.return_value = 0
+            api.GetForegroundWindow.return_value = 5
+            api.OpenInputDesktop.return_value = 0   # locked / secure desktop
+            with self.assertRaisesRegex(AutomationError, '鎖定或休眠'):
+                self.controller.focus(self.window)
+            api.SendInput.assert_not_called()
 
     def test_closed_target_stops_before_second_foreground_request(self):
         self.controller._refresh.side_effect = AutomationError('目標視窗已關閉')
