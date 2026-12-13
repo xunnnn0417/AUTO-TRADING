@@ -58,6 +58,11 @@ class HistoryPageSortTests(unittest.TestCase):
         store.upsert(dict(close_id="b", profile="真金", outcome="sl", side="internal"))
         store._rows["b"].update(entry_at=now - 200, recorded_at=now - 200, internal_closed_confirmed_at=now - 150)
         view = history_widget(store)
+        # Delete the page here, not later from the garbage collector: freed
+        # by gc (its cards' click lambdas point back at it) it corrupted the
+        # heap and crashed the whole unittest run (GitHub, 2026-12-13).
+        from shiboken6 import Shiboken
+        self.addCleanup(Shiboken.delete, view)
         shown = []
         card = view._card
         view._card = lambda row, key, expanded: (shown.append(row["profile"]), card(row, key, expanded))[1]

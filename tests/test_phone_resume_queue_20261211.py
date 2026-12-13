@@ -7,7 +7,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtNetwork import QNetworkRequest
+from PySide6.QtNetwork import QAbstractSocket, QNetworkRequest
 from PySide6.QtCore import QUrl
 from PySide6.QtWebSockets import QWebSocket
 
@@ -41,6 +41,10 @@ class ResumePingTests(mobile.MobileTransportTests):
         self.assertTrue(mobile.wait_for(lambda: bool(messages)))
         mobile.QTest.qWait(150)
         self.assertEqual([m["type"] for m in messages], ["pong"])
+        # Close it while the server is still up: left open into tearDown it
+        # aborted the next HTTP test of the unittest run (GitHub, 2026-12-13).
+        socket.close()
+        self.assertTrue(mobile.wait_for(lambda: socket.state() == QAbstractSocket.UnconnectedState))
 
     def test_page_probes_with_state_and_keeps_the_socket_on_pong(self):
         self.assertIn('{type:"ping",echo:Date.now(),state:true}', PAGE)

@@ -49,6 +49,11 @@ class MobileNotificationTests(unittest.TestCase):
         cls.qt = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        # Widgets earlier tests left to deleteLater are freed here, not inside
+        # the first 3-second wait below (in the full unittest run they took
+        # ~2.8 s there and the wait ran out; GitHub 2026-12-13).
+        from PySide6.QtCore import QCoreApplication, QEvent
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.temp = tempfile.TemporaryDirectory()
         self.store = RemoteStore(Path(self.temp.name)/'mobile.db')
         self.service = MobileNotifications(self.store)
