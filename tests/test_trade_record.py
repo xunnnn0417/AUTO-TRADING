@@ -67,6 +67,19 @@ class TradeRecordPageTests(unittest.TestCase):
         self.assertTrue(any("秒前" in t or "分" in t for t in texts))   # 「N 分 N 秒前」 kept
 
 
+class EntryIdTests(unittest.TestCase):
+    def test_two_entries_in_the_same_clock_tick_get_their_own_rows(self):
+        from unittest.mock import patch
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        store = CloseHistory(Path(folder.name) / "history.json")
+        with patch("trading_helper.close_history.time.time_ns", return_value=1_800_000_000_000_000_000):
+            store.record_entry("A", internal_dir="BUY", external_dir="SELL", balance_before="1")
+            store.record_entry("B", internal_dir="SELL", external_dir="BUY", balance_before="2")
+        self.assertEqual(sorted(r["profile"] for r in store.rows()), ["A", "B"])
+        self.assertNotEqual(store.open_entry("A"), store.open_entry("B"))
+
+
 class CrossDayTests(unittest.TestCase):
     def test_closed_today_after_opening_yesterday_is_today(self):
         from types import SimpleNamespace
