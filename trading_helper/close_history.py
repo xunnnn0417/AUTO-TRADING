@@ -81,7 +81,12 @@ class CloseHistory:
         for row in list(self._rows.values()):
             if row.get('profile')==profile and row.get('state')=='open' and not row.get('outcome'):
                 self.upsert(dict(close_id=row['id'],state='unknown',closure_note='平倉結果未記錄'))
-        self.upsert(dict(close_id='entry-'+str(time.time_ns()),profile=profile,state='open',entry_at=at,
+        # The clock may give the same time to two entries recorded back to
+        # back (Windows ticks are ~1 ms or more): never reuse another row's id.
+        stamp=time.time_ns()
+        while 'entry-'+str(stamp) in self._rows:
+            stamp+=1
+        self.upsert(dict(close_id='entry-'+str(stamp),profile=profile,state='open',entry_at=at,
                          internal_dir=internal_dir,external_dir=external_dir,
                          balance_before=balance_before,entry_spread=spread))
 
