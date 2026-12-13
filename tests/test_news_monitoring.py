@@ -219,7 +219,7 @@ class NewsAlertUiTests(unittest.TestCase):
                 self.assertLessEqual(abs(dialog.geometry().center().x()-area.center().x()),1)
                 self.assertLessEqual(abs(dialog.geometry().center().y()-area.center().y()),1)
             else:
-                self.assertEqual(dialog.x(),max(area.left(),panel.x()-dialog.width()-10))
+                self.assertEqual(dialog.x(),max(area.left()+8,panel.x()-dialog.width()-8))
             dialog.close()
 
     def test_news_popup_is_independent_and_only_view_opens_main(self):

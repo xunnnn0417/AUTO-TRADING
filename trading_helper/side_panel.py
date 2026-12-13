@@ -1,8 +1,6 @@
 """Floating quick controls: a view of the main window, never a second trader."""
 from __future__ import annotations
 
-import time
-
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -134,9 +132,9 @@ class SideQuickPanel(QWidget):
             QPushButton#sideFill { background: #7053d9; border: 1px solid #9278ed; min-height: 26px; padding: 3px; }
             QPushButton#sideFill:hover { background: #8063e9; }
             QPushButton#sideFill:disabled { background: #393442; border-color: #494050; }
-            QToolButton#sideCloseBoth { background: transparent; border: 1px solid #6a55d8; border-radius: 7px; }
-            QToolButton#sideCloseBoth:hover { background: #1f1a33; border-color: #8a75ee; }
-            QToolButton#sideHome { border: 1px solid rgba(245,243,250,55); border-radius: 7px; }
+            QPushButton#sideCloseBoth { background: transparent; border: 1px solid #6a55d8; border-radius: 7px; }
+            QPushButton#sideCloseBoth:hover { background: #1f1a33; border-color: #8a75ee; }
+            QPushButton#sideHome { border: 1px solid rgba(245,243,250,55); border-radius: 7px; }
             QToolButton#sideHandle, QToolButton#sideHandle:hover { background: transparent; border: 0; padding: 0; }
             QScrollArea { background: transparent; border: 0; }
             QScrollBar:vertical { background: transparent; width: 5px; }
@@ -176,9 +174,12 @@ class SideQuickPanel(QWidget):
         self.stage_selector.currentTextChanged.connect(self._stage_selected)
         # 方案 first, then 階段 (a stage belongs to the chosen 方案).
         self.profile_selector = HoverStageCombo()
+        self.profile_selector.instant_name_tooltip = True
+        self.profile_selector.hide_current_in_list = True
         self.profile_selector.setObjectName('sideProfileSelector')
         self.profile_selector.setAccessibleName('側邊方案')
-        self.profile_selector.setToolTip('切換方案')
+        # Hovering a cut-off 方案 name shows it in full (HoverStageCombo).
+        self.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         self.profile_selector.currentTextChanged.connect(self._profile_selected)
         row.addWidget(title)
         row.addWidget(self.profile_selector, 0, Qt.AlignBottom)
@@ -188,7 +189,6 @@ class SideQuickPanel(QWidget):
         self.live_button.setObjectName('sideLivePnlButton')
         self.live_button.setCheckable(True)
         self.live_button.toggled.connect(self._toggle_live)
-        self._created_at = time.monotonic()
         row.addWidget(self.live_button)
         self.update_button = self._icon_button('refresh', '更新數值')
         self.update_button.clicked.connect(self.update_values)
@@ -231,24 +231,33 @@ class SideQuickPanel(QWidget):
         self.direction.addItem('賣出', 'SELL')
         self.direction.setAccessibleName('側邊場內方向')
         self.direction.currentIndexChanged.connect(app.internal_direction_input.setCurrentIndex)
+        # 商品 mirrors the main window's 商品: the same D2 write, 預期 SL redraw
+        # and read-back (TradingHelperApp._product_selection_changed).
+        self.product = type(app.internal_direction_input)()
+        self.product.setObjectName('sideProductSelector')
+        self.product.setAccessibleName('側邊商品')
+        self.product.setPlaceholderText('尚未讀取')
+        self.product.currentIndexChanged.connect(self._product_selected)
         self.inputs = {}
         self.warnings = {}
-        controls = [('場內方向', self.direction)]
-        for key, caption in (('expected_sl_combined', '預期 SL'),
-                             ('internal_balance', '場內餘額'), ('daily_pnl', '每日獲利／虧損')):
+        controls = [('商品', self.product), ('場內方向', self.direction)]
+        # 商品 | 場內方向 / 場內餘額 | 每日獲利／虧損 / 預期 SL | 平倉 主頁 / 填入兩邊.
+        for key, caption in (('internal_balance', '場內餘額'), ('daily_pnl', '每日獲利／虧損'),
+                             ('expected_sl_combined', '預期 SL')):
             entry = QLineEdit()
             palette = entry.palette()
             palette.setColor(QPalette.PlaceholderText, QColor('#8b8498'))
             entry.setPalette(palette)
             entry.setAccessibleName('側邊' + caption)
             entry.textEdited.connect(app.parameter_inputs[key].setText)
-            entry.returnPressed.connect(app.parameter_inputs[key].returnPressed.emit)
+            entry.returnPressed.connect(
+                lambda k=key: (self.mark_origin(), app.parameter_inputs[k].returnPressed.emit()))
             self.inputs[key] = entry
             if key in ('expected_sl_combined', 'internal_balance', 'daily_pnl'):
                 entry.setTextMargins(0, 0, 16, 0)
                 badge = type(app.expected_sl_warning_badge)(entry)
                 badge.setCursor(Qt.PointingHandCursor)
-                badge.setToolTip('請先確認保證金比例相關規則。' if key == 'expected_sl_combined'
+                badge.setToolTip('請先確認保證金比例相關規則。點一下可以改。' if key == 'expected_sl_combined'
                                  else '每日獲利/虧損數值可能有誤，請確認後修改並更新。' if key == 'daily_pnl'
                                  else '請確認並修改場內餘額，更新成功後再操作。')
                 badge.hide()
@@ -260,7 +269,7 @@ class SideQuickPanel(QWidget):
                 from .gui import _InlineFieldControls
                 self.read_balance_button = QToolButton(entry)
                 self.read_balance_button.setObjectName('sideReadBalance')
-                self.read_balance_button.setIcon(themed_icon('download', '#9a90b0', 14))
+                self.read_balance_button.setIcon(app.read_balance_button.icon())
                 self.read_balance_button.setCursor(Qt.PointingHandCursor)
                 self.read_balance_button.setFixedSize(28, 28)
                 self.read_balance_button.setToolTip('讀取場內餘額')
@@ -268,9 +277,32 @@ class SideQuickPanel(QWidget):
                     'QToolButton#sideReadBalance { background: transparent; border: 0; border-radius: 5px;'
                     ' padding: 0; }'
                     'QToolButton#sideReadBalance:hover { background: #26232f; }')
-                self.read_balance_button.clicked.connect(lambda: app.balance_button_clicked('side'))
+                self.read_balance_button.clicked.connect(
+                    lambda: (self.mark_origin(), app.balance_button_clicked('side')))
                 entry.setTextMargins(0, 0, 44, 0)
                 self._balance_inline = _InlineFieldControls(entry, (), self.read_balance_button)
+                self.balance_intro_badge = type(app.expected_sl_warning_badge)(entry, color='#5b9bf0')
+                self.balance_intro_badge.setObjectName('sideBalanceIntroBadge')
+                self.balance_intro_badge.setAccessibleName('認識餘額與今日盈虧功能')
+                self.balance_intro_badge.setCursor(Qt.PointingHandCursor)
+                self.balance_intro_badge.setToolTip('認識餘額與今日盈虧功能')
+                self.balance_intro_badge.installEventFilter(self)
+            if key == 'daily_pnl':
+                # Same flag as the main window: 目前餘額 − 今天的初始餘額.
+                from .gui import _DayStartButton, _InlineFieldControls
+                self.day_start_button = _DayStartButton(entry, app._day_start_tooltip)
+                self.day_start_button.setObjectName('sideDayStartPnl')
+                self.day_start_button.setIcon(themed_icon('flag-start', '#9a90b0', 14))
+                self.day_start_button.setCursor(Qt.PointingHandCursor)
+                self.day_start_button.setFixedSize(28, 28)
+                self.day_start_button.setStyleSheet(
+                    'QToolButton#sideDayStartPnl { background: transparent; border: 0; border-radius: 5px;'
+                    ' padding: 0; }'
+                    'QToolButton#sideDayStartPnl:hover { background: #26232f; }')
+                self.day_start_button.clicked.connect(
+                    lambda: (self.mark_origin(), app.fill_pnl_from_day_start('side')))
+                entry.setTextMargins(0, 0, 44, 0)
+                self._day_start_inline = _InlineFieldControls(entry, (), self.day_start_button)
             controls.append((caption, entry))
         for index, (caption, widget) in enumerate(controls):
             label = QLabel(caption)
@@ -284,7 +316,7 @@ class SideQuickPanel(QWidget):
                 head_layout.addWidget(label)
                 head_layout.addStretch(1)
                 self.balance_prefix_buttons = {}
-                for symbol in ('~', '-'):
+                for symbol in ('~',):   # no 「−」 key: ~ sits at the right end
                     key_button = QToolButton(head)
                     key_button.setObjectName('sideBalancePrefix' + ('Tilde' if symbol == '~' else 'Minus'))
                     key_button.setText('~' if symbol == '~' else '\u2212')
@@ -304,32 +336,59 @@ class SideQuickPanel(QWidget):
                 continue
             grid.addWidget(label, (index // 2) * 2, index % 2)
             grid.addWidget(widget, (index // 2) * 2 + 1, index % 2)
+        # 預期 SL 右邊：平倉、主頁（圖示＋字一起置中，補滿右半格）。
+        side_actions = QWidget()
+        side_actions_row = QHBoxLayout(side_actions)
+        side_actions_row.setContentsMargins(0, 0, 0, 0)
+        side_actions_row.setSpacing(7)
+        self.close_both_button = QPushButton('平倉')
+        self.close_both_button.setObjectName('sideCloseBoth')
+        self.close_both_button.setAccessibleName('兩邊平倉')
+        self.close_both_button.setToolTip('兩邊平倉：選擇平倉方案，關閉綁定帳戶全部持倉（會先確認）')
+        self.close_both_button.setIcon(themed_icon('square-x', '#c9b8ff', 16))
+        self.close_both_button.clicked.connect(app.close_both_from_side_panel)
+        self.home_button = QPushButton('主頁')
+        self.home_button.setObjectName('sideHome')
+        self.home_button.setAccessibleName('開啟主畫面')
+        self.home_button.setToolTip('開啟主畫面')
+        self.home_button.setIcon(themed_icon('home'))
+        self.home_button.clicked.connect(self.open_main)
+        for button in (self.close_both_button, self.home_button):
+            button.setFixedHeight(36)
+            button.setMinimumWidth(36)
+            side_actions_row.addWidget(button, 1)
+        grid.addWidget(side_actions, ((len(controls) - 1) // 2) * 2 + 1, 1)
         root.addLayout(grid)
-        actions = QHBoxLayout()
-        actions.setSpacing(7)
+        self.balance_audit_label = QLabel()
+        self.balance_audit_label.setObjectName('sideBalanceAuditStatus')
+        self.balance_audit_label.setFixedHeight(16)
+        # 有沒有持倉／距上次平倉多久 at the right of the same line.
+        audit_row = QHBoxLayout()
+        audit_row.setContentsMargins(0, 0, 0, 0)
+        audit_row.setSpacing(4)
+        audit_row.addWidget(self.balance_audit_label, 1)
+        self.position_status_label = QLabel()
+        self.position_status_label.setObjectName('sidePositionStatus')
+        self.position_status_label.setTextFormat(Qt.RichText)
+        self.position_status_label.setFixedHeight(16)
+        self.position_status_label.setStyleSheet('font-size:10px;')
+        audit_row.addWidget(self.position_status_label, 0, Qt.AlignRight)
+        # A long message in front is cut (its tooltip has it all); the panel
+        # never gets wider.
+        self.balance_audit_label.setMinimumWidth(0)
+        self.balance_audit_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        root.addLayout(audit_row)
         self.fill_button = QPushButton('填入兩邊')
         self.fill_button.setObjectName('sideFill')
         self.fill_button.setFixedHeight(36)
         self.fill_button.setIcon(themed_icon('arrow-left-right', '#ffffff', 16))
         self.fill_button.clicked.connect(app.fill_both_from_side_panel)
-        actions.addWidget(self.fill_button, 1)
-        self.close_both_button = QToolButton()
-        self.close_both_button.setObjectName('sideCloseBoth')
-        self.close_both_button.setAccessibleName('兩邊平倉')
-        self.close_both_button.setToolTip('兩邊平倉：平掉場內、場外全部持倉（會確認兩次）')
-        self.close_both_button.setIcon(themed_icon('square-x', '#c9b8ff', 16))
-        self.close_both_button.setFixedSize(36, 36)
-        self.close_both_button.clicked.connect(app.close_both_from_side_panel)
-        actions.addWidget(self.close_both_button)
-        home = self._icon_button('home', '開啟主畫面')
-        home.setObjectName('sideHome')
-        home.setFixedSize(36, 36)
-        home.clicked.connect(self.open_main)
-        actions.addWidget(home)
-        root.addLayout(actions)
+        root.addWidget(self.fill_button)
         progress = QLabel('帳號進度')
         self.progress_label = progress
         progress.setAlignment(Qt.AlignCenter)
+        # Same title look as the main window / 目前持倉 (13px, semi-bold, white).
+        progress.setStyleSheet('font-size: 13px; font-weight: 600; color: #f5f5fa;')
         progress_layout = QVBoxLayout()
         progress_layout.setContentsMargins(0, 20, 0, 0)
         progress_layout.setSpacing(0)
@@ -368,8 +427,10 @@ class SideQuickPanel(QWidget):
         self.event_flyout.hide()
         self.live_flyout = EventFlyout(self, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.live_flyout.setObjectName('liveFlyout')
+        self.live_flyout.setFixedWidth(self.FLYOUT_WIDTH)
         self.live_flyout.setWindowTitle('目前持倉')
         self.live_flyout.setAttribute(Qt.WA_TranslucentBackground)
+        self.live_flyout.setAttribute(Qt.WA_AlwaysShowToolTips, True)
         live_layout = QVBoxLayout(self.live_flyout)
         live_layout.setContentsMargins(14, 8, 10, 10)
         live_head = QHBoxLayout()
@@ -381,24 +442,32 @@ class SideQuickPanel(QWidget):
         self.live_profile = LiveProfileCombo(self.live_flyout)
         self.live_profile.setObjectName('liveProfileSelector')
         self.live_profile.setAccessibleName('目前持倉方案')
+        self.live_profile.drag_passthrough = True
+        # 側邊快捷與手機：清單不列出目前的方案（主畫面照舊全部列出）。
+        self.live_profile.hide_current_in_list = True
         self.live_profile.textActivated.connect(self.app.set_live_preference)
-        live_head.addWidget(self.live_profile, 0, Qt.AlignBottom)
-        live_head.addStretch(1)
+        live_head.addWidget(self.live_profile, 1, Qt.AlignLeft | Qt.AlignBottom)
         # 「›」 at the header's top-right closes the panel.
         self.live_collapse = QToolButton(self.live_flyout)
         self.live_collapse.setObjectName('liveFlyoutCollapse')
         self.live_collapse.setText('›')
         self.live_collapse.setToolTip('收起目前持倉')
-        self.live_collapse.setFixedSize(22, 22)
-        self.live_collapse.setStyleSheet(
-            'QToolButton{background:transparent;border:none;border-radius:5px;'
-            'color:#c9b8ff;padding:0;font-size:16px;}QToolButton:hover{background:#2c2540;}')
         self.live_collapse.clicked.connect(lambda: self.live_button.setChecked(False))
         live_head.addWidget(self.live_collapse)
         live_layout.addLayout(live_head)
         from .live_pnl_view import LivePnlBar
         self.live_bar = LivePnlBar(self.live_flyout, compact=True)
         live_layout.addWidget(self.live_bar)
+        # 側邊持倉大小 (顯示設定); other 方案's own 目前持倉 windows.
+        from .extra_live import LiveHeader
+        self.live_parts = LiveHeader(live_layout, live_title, self.live_profile,
+                                     self.live_collapse, self.live_bar)
+        self.extra_live = {}          # 方案 -> ExtraLiveWindow
+        self._extra_wanted = set()    # to open once the helper is not operating a platform
+        self._extra_prev_shown = None
+        self.live_profile.offer_small_windows()
+        self.live_profile.smallWindowToggled.connect(self.toggle_extra_live)
+        self.apply_live_size()
         self.live_flyout.hide()
         self.live_flyout.installEventFilter(self)
         app.signals.live_pnl.connect(self._show_live)
@@ -476,13 +545,47 @@ class SideQuickPanel(QWidget):
         self.event_timer.stop()
         self.summary_timer.stop()
 
+    def show_position_status(self):
+        """The longest wording that fits beside 「已核對 …」."""
+        from .position_status import side_choices
+        value = getattr(self.app, 'position_status_value', None)
+        self.live_bar.set_held(value['held'] if value else False)
+        label, html = self.position_status_label, ''
+        if value:
+            from .ui_theme import rich_text_width, steady_digits
+            for widget in (label, self.balance_audit_label):
+                widget.ensurePolished()
+            # Measured with every number as wide as it can get, so a ticking
+            # second never changes the wording or moves the line.
+            room = (self.WIDTH - 28 - 4
+                    - self.balance_audit_label.fontMetrics().horizontalAdvance(
+                        steady_digits(self.balance_audit_label.text())))
+            options = [h for _text, h in side_choices(value)]
+            widths = [rich_text_width(steady_digits(h), label.font()) for h in options]
+            index = next((i for i, width in enumerate(widths) if width <= room), len(options) - 1)
+            html = options[index]
+            label.setFixedWidth(widths[index])
+            if value['held'] and value.get('entry_ago'):
+                tip = f"距上次進場 {value['entry_ago']}（{value['entered']}）"
+            else:
+                tip = f"距上次平倉 {value['ago']}（{value['clock']}）" if value['ago'] else '沒有平倉紀錄'
+            label.setToolTip(f"{value['word']}\n{tip}")
+        if label.text() != html:
+            label.setText(html)
+
     def sync_from_main(self):
         if self.isVisible() and not self._handle_dragging:
             self.dock()
         app = self.app
-        busy = bool(app._active_tasks or app._parameter_write_active
-                    or app._trade_settings_busy or app._update_in_progress
-                    or app._fill_waiting_for_sheet)
+        from .operation_state import busy as operation_busy
+        from .balance_audit import payload, display
+        busy = operation_busy(app)
+        text, color = display(payload(app))
+        from .waiting_text import set_waiting_label
+        set_waiting_label(self.balance_audit_label, text)
+        self.balance_audit_label.setToolTip(text)
+        self.balance_audit_label.setStyleSheet(f'color:{color};font-size:10px;')
+        self.show_position_status()
         for key, entry in self.inputs.items():
             source = app.parameter_inputs[key]
             if entry.text() != source.text():
@@ -490,7 +593,9 @@ class SideQuickPanel(QWidget):
             if key == 'internal_balance' and hasattr(self, 'balance_prefix_buttons'):
                 tilde, minus, _body = app._split_balance_prefix(source.text())
                 for symbol, state in (('~', tilde), ('-', minus)):
-                    button = self.balance_prefix_buttons[symbol]
+                    button = self.balance_prefix_buttons.get(symbol)
+                    if button is None:
+                        continue
                     if button.isChecked() != state:
                         button.setChecked(state)
                     button.setEnabled(not busy and source.isEnabled())
@@ -498,7 +603,9 @@ class SideQuickPanel(QWidget):
             entry.setEnabled(not busy and source.isEnabled())
         with QSignalBlocker(self.direction):
             self.direction.setCurrentIndex(app.internal_direction_input.currentIndex())
-        self.direction.setEnabled(not busy and app.internal_direction_input.isEnabled())
+        from .operation_state import only_reading
+        # 讀取中也能先選方向（同主畫面）：讀完再寫。
+        self.direction.setEnabled((not busy or only_reading(app)) and app.internal_direction_input.isEnabled())
         for role, label in self.lots.items():
             raw = app.data_labels[role + '_lot'].text()
             try:
@@ -512,8 +619,27 @@ class SideQuickPanel(QWidget):
             if names != [self.profile_selector.itemText(i) for i in range(self.profile_selector.count())]:
                 self.profile_selector.clear()
                 self.profile_selector.addItems(names)
+                # A long 方案 name is cut off here: hovering shows it in full.
+                for index, name in enumerate(names):
+                    self.profile_selector.setItemData(index, name, Qt.ToolTipRole)
             self.profile_selector.setCurrentIndex(profiles.currentIndex())
         self.profile_selector.setEnabled(not busy and profiles.isEnabled())
+        source = app.product_selector
+        options = [(source.itemText(i), source.itemData(i)) for i in range(source.count())]
+        if not options:
+            # Old sheet / CSV without the D2 list: 商品 is shown, not switchable.
+            symbol = app.data_labels['symbol'].text().strip()
+            options = [(symbol, None)] if symbol and symbol != '-' else []
+        with QSignalBlocker(self.product):
+            if options != [(self.product.itemText(i), self.product.itemData(i))
+                           for i in range(self.product.count())]:
+                self.product.clear()
+                for text, data in options:
+                    self.product.addItem(text, data)
+            self.product.setCurrentIndex(source.currentIndex() if source.count() else (0 if options else -1))
+        self.product.setEnabled(not busy and source.count() > 0 and source.isEnabled())
+        self.product.setToolTip(source.toolTip() if source.count()
+                                else '試算表沒有商品選單：商品只能看，不能在這裡切換。')
         source = app.stage_selector
         with QSignalBlocker(self.stage_selector):
             options = [source.itemText(i) for i in range(source.count())]
@@ -527,7 +653,7 @@ class SideQuickPanel(QWidget):
                 or self.ruler.placeholder != app.account_ruler.placeholder):
             self.ruler.set_state(app.account_ruler.state, app.account_ruler.placeholder)
         self.fill_button.setEnabled(not busy and app.action_buttons['填入兩邊'].isEnabled())
-        self.close_both_button.setEnabled(not busy)
+        self.close_both_button.setEnabled(not operation_busy(app, sync=False))   # a sync never locks 平倉
         self.update_button.setEnabled(not busy)
         # Same rule as the main window: a 每日獲利/虧損 reason (e.g. 「已達到
         # 獲利目標」) puts the "!" on that field instead of 場內餘額.
@@ -544,6 +670,14 @@ class SideQuickPanel(QWidget):
                 badge.setToolTip(app.balance_warning_badge.toolTip())
             badge.move(max(0, self.inputs[key].width() - 14), 1)
             badge.raise_()
+        self.day_start_button.hide()
+        self.read_balance_button.setIcon(app.read_balance_button.icon())
+        self.read_balance_button.setToolTip(app.read_balance_button.toolTip())
+        intro = self.balance_intro_badge
+        intro.move(max(0, self.inputs['internal_balance'].width() - 14), 1)
+        intro.setVisible(not app._shared_setting('balance_intro_seen', False)
+                         and not self.warnings['internal_balance'].isVisible())
+        intro.raise_()
         if self._warning_key is not None:
             if (busy or self._warning_context != app._trade_settings_context()
                     or not self.warnings[self._warning_key].isVisible()):
@@ -552,9 +686,20 @@ class SideQuickPanel(QWidget):
                 self._update_warning_content(self._warning_key)
                 self._position_warning_flyout()
 
+    def mark_origin(self):
+        """Asked for here: answers (also later ones) appear beside the panel
+        until the main window is used again."""
+        self.app._side_last_origin = True
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.mark_origin()
+
     def update_values(self):
         if not self.update_button.isEnabled():
             return
+        self.mark_origin()
         if any(entry.text().strip() for entry in self.app.parameter_inputs.values()):
             self.app.parameter_update_button.click()
         else:
@@ -572,6 +717,17 @@ class SideQuickPanel(QWidget):
         self.app.activateWindow()
 
     def _show_warning(self, key):
+        if key == 'expected_sl_combined':
+            # The main screen's own question (改為 … 並更新／維持原值), beside the panel.
+            self._hide_warning()
+            self.mark_origin()
+            self.app._side_action_active = True
+            try:
+                self.app._show_expected_sl_warning()
+            finally:
+                self.app._side_action_active = False
+            self.sync_from_main()
+            return
         if self._warning_key == key and self.warning_flyout.isVisible():
             self._hide_warning()
             return
@@ -587,15 +743,7 @@ class SideQuickPanel(QWidget):
         self.warning_flyout.setFocus(Qt.OtherFocusReason)
 
     def _update_warning_content(self, key):
-        if key == 'expected_sl_combined':
-            values = self.app._expected_sl_warning_values()
-            if values is None:
-                return False
-            original, adjusted = values
-            title = '預期 SL 提醒'
-            numbers = f'原始 SL：{original} 點\n預期 SL：{adjusted} 點'
-            message = '手數可能增加，請先確認保證金比例相關規則。'
-        elif key == 'daily_pnl':
+        if key == 'daily_pnl':
             reason = self.app._balance_range_warning_detail()
             if not self.app._balance_warning_active() or not self.app._pnl_warning(reason):
                 return False
@@ -617,18 +765,23 @@ class SideQuickPanel(QWidget):
         self.warning_numbers.setVisible(bool(numbers))
         return True
 
+    def _beside_left(self):
+        """Left edge of the panel and its open 目前持倉 windows."""
+        windows = (self.live_flyout, *self.extra_live.values())
+        return min([self.x()] + [w.x() for w in windows if w.isVisible()])
+
     def _position_warning_flyout(self):
         if self._warning_key is None or self._valid_screen() is None:
             return
         area = self._screen.availableGeometry()
         popup = self.warning_flyout
-        left = min(self.x(), self.live_flyout.x() if self.live_flyout.isVisible() else self.x())
+        left = self._beside_left()
         popup.setFixedWidth(min(268, max(160, left-area.left()-8), area.width()))
         popup.adjustSize()
         anchor = self.warnings[self._warning_key].mapToGlobal(
             self.warnings[self._warning_key].rect().center())
         y = max(area.top(), min(anchor.y()-popup.height()//2, area.bottom()-popup.height()+1))
-        left = min(self.x(), self.live_flyout.x() if self.live_flyout.isVisible() else self.x())
+        left = self._beside_left()
         popup.move(max(area.left(), left-popup.width()-8), y)
         popup.tip_y = max(16, min(popup.height()-16, anchor.y()-y))
         popup.update()
@@ -641,6 +794,7 @@ class SideQuickPanel(QWidget):
         from .ui_theme import triangle_icon
         self.events_button.setIcon(triangle_icon("right" if expanded else "left"))
         self.event_flyout.setVisible(expanded and not self.collapsed)
+        self.layout_beside()               # notices move down / back up
         if expanded:
             self._hide_warning()
             self.event_status.setChecked(False)
@@ -652,94 +806,382 @@ class SideQuickPanel(QWidget):
 
     def _toggle_live(self, opened):
         if not opened:
-            self.live_bar.dismiss_closed()
-        self._show_live(getattr(self.app, 'live_pnl_payload', None))
+            # Folding 目前持倉 never removes the 「訂單已結束」 card.
+            self._live_free_pos = None
+        self._show_live(getattr(self.app, 'live_pnl_payload', None), track=False)
         self.live_flyout.setVisible(opened)
-        # 重大事件 gets shorter / back to full height so both fit one column.
-        self._position_event_flyout()
+        # One column: 目前持倉, notices, 重大事件 (shorter / taller to fit).
+        self.layout_beside()
         if opened:
-            self._position_live_flyout()
             self.live_flyout.raise_()
 
-    def _show_live(self, value):
+    def _show_live(self, value, track=True):
         """value: {"profile", "choices", "state"}; no position anywhere -> the
         active 方案's name, plain."""
+        previous_height = self.live_bar.minimumHeight()
         self.live_bar.set_state((value or {}).get('state'))
         self.live_bar.set_closed(self.app.shown_after_close_card(value or {})
                                  if hasattr(self.app, 'shown_after_close_card') else None)
         self.live_profile.show_payload(value, self.app.profiles.active_name)
-        # Right after start-up (e.g. the helper was closed and reopened while a
-        # position is open), open 目前持倉 once on its own. Display only.
-        if (not getattr(self, "_auto_live_done", False) and (value or {}).get("state")
-                and time.monotonic() - getattr(self, "_created_at", 0.0) < self.AUTO_LIVE_SECONDS):
-            self._auto_live_done = True
-            if not self.live_button.isChecked():
-                self.live_button.setChecked(True)
+        if self.live_bar.minimumHeight() != previous_height and self.live_flyout.isVisible():
+            self._position_live_flyout()
+        self._update_extra_live(value)
+        if not track:                       # opening / folding by hand: no change
+            return
+        # Only a 方案 that NEWLY holds a position counts as a new position
+        # (a closed card going away is not one). A 「已結束」 card is listed
+        # among the choices too, but holds nothing: the next entry on that
+        # 方案 must still open 目前持倉.
+        cards = (self.app._after_close_cards()
+                 if hasattr(self.app, '_after_close_cards') else {})
+        held = {name for name in (value or {}).get("choices") or () if name not in cards}
+        has = bool((value or {}).get("state"))
+        if has:
+            held.add((value or {}).get("profile"))
+        seen = getattr(self, "_live_seen_profiles", None)
+        self._live_seen_profiles = held
+        # Reopened with positions open (2026-12-12): every 目前持倉 opens, the
+        # panel itself stays parked. The first prices may come minutes later
+        # (nothing is read while the helper operates a platform), and the
+        # position may be another 方案's while this one's 「已結束」 card shows.
+        models = getattr(self.app, '_live_models', None) or {}
+        first = (not getattr(self, "_auto_live_done", False)
+                 and (has or any(models.get(name) for name in held)))
+        if first or (seen is not None and held - seen):
+            self._auto_live_done = True      # a new position: closing it keeps it closed
+            self._live_open_pending = True
+            self._want_extra_live(held)
+        self._open_live_when_free()
 
-    AUTO_LIVE_SECONDS = 120
+    def _open_live_when_free(self):
+        """Open 目前持倉 on its own only when the side panel is on and shown
+        and the helper is not operating a platform (it would cover the
+        windows being clicked); otherwise wait until then."""
+        if not getattr(self, "_live_open_pending", False):
+            return
+        toggle = getattr(self.app, "side_panel_checkbox", None)
+        if toggle is not None and not toggle.isChecked():
+            self._live_open_pending = False   # 側邊快捷 is off: never on its own
+            return
+        if not self.isVisible() or getattr(self.app, "_active_tasks", 0):
+            return                            # after the operation, when the panel is back
+        self._live_open_pending = False
+        if not self.live_button.isChecked():
+            self.live_button.setChecked(True)
+        wanted, self._extra_wanted = self._extra_wanted, set()
+        payload = getattr(self.app, 'live_pnl_payload', None) or {}
+        for name in wanted:
+            if name in (payload.get('choices') or ()) and name != payload.get('profile'):
+                self.open_extra_live(name)
+
+    # -- more than one 目前持倉 ------------------------------------------------
+    def apply_live_size(self):
+        """側邊持倉大小 was chosen (顯示設定)."""
+        from .extra_live import live_scale
+        scale = live_scale(self.app)
+        self.live_parts.set_scale(scale)
+        self.live_flyout.setFixedWidth(self.live_parts.width())
+        for window in self.extra_live.values():
+            window.parts.set_scale(scale)
+            window.fit()
+            window.place()
+        if self.live_flyout.isVisible():
+            self._position_live_flyout()
+        elif self.extra_live:
+            self.layout_beside()
+
+    def _want_extra_live(self, held):
+        """Two 方案 hold positions: the other one gets its own window too
+        (顯示設定「側邊同時顯示兩個持倉」). Which one is 目前持倉 itself is
+        looked at when they open: it can change while this waits."""
+        if self.app._shared_setting('side_live_two', True):
+            self._extra_wanted = {name for name in held if name}
+
+    def toggle_extra_live(self, name):
+        (self.close_extra_live if name in self.extra_live else self.open_extra_live)(name)
+
+    def open_extra_live(self, name):
+        if name in self.extra_live:
+            return
+        from .extra_live import ExtraLiveWindow
+        self.extra_live[name] = window = ExtraLiveWindow(self, name)
+        self._extra_changed()
+        self._show_extra_value(window)
+        if self.isVisible():
+            window.show()
+            self.layout_beside()
+
+    def _drop_extra(self, name):
+        window = self.extra_live.pop(name, None)
+        if window is not None:
+            window.hide()
+            window.deleteLater()
+        return window
+
+    def close_extra_live(self, name):
+        if self._drop_extra(name) is not None:
+            self._extra_changed()
+            self.layout_beside()
+
+    def show_two_changed(self, on):
+        """顯示設定「側邊同時顯示兩個持倉」 ticked / unticked."""
+        if not on:
+            self._extra_wanted = set()
+            for name in list(self.extra_live):
+                self.close_extra_live(name)
+            return
+        payload = getattr(self.app, 'live_pnl_payload', None) or {}
+        cards = self.app._after_close_cards()
+        if self.live_button.isChecked():
+            for name in payload.get('choices') or ():
+                if name != payload.get('profile') and name not in cards:
+                    self.open_extra_live(name)
+
+    def _extra_changed(self):
+        self.live_profile.small_windows = frozenset(self.extra_live)
+        self.app.set_live_extra(list(self.extra_live))
+
+    def _show_extra_value(self, window):
+        name = window.profile
+        state = (self.app.__dict__.get('_live_models') or {}).get(name)
+        card = self.app._after_close_cards().get(name)
+        height = window.parts.height()
+        window.show_value(None if card else state, card)
+        if window.isVisible() and window.parts.height() != height:
+            window.place()
+            self.layout_beside()
+
+    def _update_extra_live(self, value):
+        shown, previous = (value or {}).get('profile'), self._extra_prev_shown
+        choices = list((value or {}).get('choices') or ())
+        self._extra_prev_shown = shown
+        if not self.extra_live or getattr(self, '_extra_updating', False):
+            return
+        self._extra_updating = True      # _extra_changed shows everything again
+        try:
+            changed = False
+            if shown in self.extra_live:
+                # 目前持倉 now shows this one: the two windows trade places.
+                if previous != shown and previous in choices and previous not in self.extra_live:
+                    window = self.extra_live.pop(shown)
+                    window.set_profile(previous)
+                    self.extra_live[previous] = window
+                else:
+                    self._drop_extra(shown)
+                changed = True
+            for name in [n for n in self.extra_live if n not in choices]:
+                self._drop_extra(name)
+                changed = True
+            if changed:
+                self._extra_changed()
+            for window in list(self.extra_live.values()):
+                self._show_extra_value(window)
+            if changed:
+                self.layout_beside()
+        finally:
+            self._extra_updating = False
+
     LIVE_FLYOUT_HEIGHT = 176
 
+    def _live_flyout_height(self):
+        return self.live_parts.height()
+
+    def _live_flyout_width(self):
+        return self.live_parts.width()
+
     def _live_drag(self, event) -> bool:
+        """Drag 目前持倉 anywhere. Dropped over the ball / side panel it goes
+        back next to it; past a screen edge it moves back in just enough
+        (taskbar = bottom limit). Not remembered: reopening starts docked."""
         kind = event.type()
+        if kind == QEvent.MouseButtonDblClick and event.button() == Qt.LeftButton:
+            # Double-click: back to the default spot next to the ball / panel.
+            self._live_drag_offset = None
+            self._live_free_pos = None
+            self._position_live_flyout()
+            return True
         if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-            self._live_drag_offset = event.globalPosition().toPoint().y() - self.y()
+            point = event.globalPosition().toPoint()
+            self._live_drag_offset = point - self.live_flyout.pos()
+            self._live_press_point, self._live_moved = point, False
             return True
         offset = getattr(self, '_live_drag_offset', None)
         if offset is None:
             return False
         if kind == QEvent.MouseMove:
-            self._y = event.globalPosition().toPoint().y() - offset
-            self.dock()
+            point = event.globalPosition().toPoint()
+            if not self._live_moved and (point - self._live_press_point).manhattanLength() <                     QGuiApplication.styleHints().startDragDistance():
+                return True
+            self._live_moved = True
+            self.live_flyout.move(point - offset)
             return True
         if kind == QEvent.MouseButtonRelease:
             self._live_drag_offset = None
-            self._y = self.y()
-            self.app.store.data['ui']['side_panel_y'] = self._y
-            self.app.save_ui_state()
+            if self._live_moved:
+                self._live_free_pos = self.live_flyout.pos()
+                self._position_live_flyout()
+            else:
+                # A plain click on the 方案 name (2+ 方案 hold positions): open its list.
+                combo = self.live_profile
+                inside = combo.rect().contains(combo.mapFromGlobal(self._live_press_point))
+                if inside and not combo.locked:
+                    combo.showPopup()
             return True
         return False
+
+    def _place_free_live_flyout(self) -> bool:
+        """Apply the dragged spot; False = go back to the docked spot."""
+        pos = getattr(self, '_live_free_pos', None)
+        if pos is None:
+            return False
+        rect = QRect(pos, self.live_flyout.size())
+        if rect.intersects(self.frameGeometry()):
+            self._live_free_pos = None  # covers the ball / panel: snap back
+            return False
+        screen = (QGuiApplication.screenAt(rect.center())
+                  or QGuiApplication.screenAt(pos) or self._valid_screen())
+        if screen is None:
+            return False
+        area = screen.availableGeometry()  # excludes the taskbar
+        x = max(area.left(), min(rect.left(), area.right() - rect.width() + 1))
+        y = max(area.top(), min(rect.top(), area.bottom() - rect.height() + 1))
+        moved = QRect(QPoint(x, y), rect.size())
+        if moved.intersects(self.frameGeometry()):
+            self._live_free_pos = None
+            return False
+        self._live_free_pos = moved.topLeft()
+        self.live_flyout.move(moved.topLeft())
+        return True
     FLYOUT_WIDTH = 360
 
     def popup_left_edge(self) -> int:
         """Left edge of the panel plus its open 目前持倉 / 重大事件 panels:
         notifications go to the left of all of them, never on top."""
         edges = [self.frameGeometry().left()]
-        for flyout in (self.live_flyout, self.event_flyout):
+        for flyout in (self.live_flyout, self.event_flyout, *self.extra_live.values()):
             if flyout.isVisible():
                 edges.append(flyout.frameGeometry().left())
         return min(edges)
 
+    def toast_top(self) -> int:
+        """快訊 start at the top of the 帳號進度 numbers, like the main window."""
+        return self.ruler.mapTo(self, QPoint(0, 0)).y() + 44
+
+    EVENT_MIN_HEIGHT = 180
+
+    def _live_docked(self) -> bool:
+        return (self.live_flyout.isVisible() and getattr(self, '_live_free_pos', None) is None
+                and getattr(self, '_live_drag_offset', None) is None)
+
+    def beside_notices(self, extra=None) -> list:
+        """Notices / 重大消息 placed beside the panel, oldest first."""
+        found = [w for w in QApplication.topLevelWidgets()
+                 if getattr(w, '_beside_side_panel', False) is True
+                 and (w.isVisible() or w is extra)]
+        return sorted(found, key=lambda w: getattr(w, '_beside_order', 0))
+
+    def layout_beside(self, extra=None) -> None:
+        """One column left of the panel, top to bottom: 目前持倉 (when it
+        sits there), the notices one under another, then 重大事件 squeezed
+        into what is left down to the panel's bottom. A notice that does not
+        fit goes to a column further left. Called whenever one of them
+        appears, closes or 目前持倉 is dragged away / back: the rest move up."""
+        if getattr(self, '_laying_out', False) or self._valid_screen() is None:
+            return
+        self._laying_out = True
+        try:
+            area = self._screen.availableGeometry()
+            frame = self.frameGeometry()
+            gap = 8
+            right = frame.left() - gap
+            top = max(area.top() + gap, frame.top())
+            bottom = min(area.bottom() - gap, max(frame.bottom(), top + 400))
+            panel_bottom = bottom
+            y = top
+            if self._live_docked():
+                height = self._live_flyout_height()
+                width = self._live_flyout_width()
+                self.live_flyout.setFixedSize(width, height)
+                self.live_flyout.move(max(area.left(), right - width), y)
+                y += height + gap
+            # The other 方案's 目前持倉 under it; no room down to the screen's
+            # bottom: in a column further left.
+            extra_right, extra_y, extra_left = right, y, right
+            for window in self.extra_live.values():
+                if not window.docked():
+                    continue
+                window.fit()
+                if extra_y > top and extra_y + window.height() > area.bottom() + 1:
+                    extra_right = min(extra_left, right - self._live_flyout_width()) - gap
+                    extra_y = top
+                window.move(max(area.left(), extra_right - window.width()), extra_y)
+                extra_left = min(extra_left, window.x())
+                extra_y += window.height() + gap
+                if extra_right == right:
+                    y = extra_y
+            events = self.event_flyout.isVisible()
+            reserve = (self.EVENT_MIN_HEIGHT + gap) if events else 0
+            # Not enough room down to the panel's bottom: the column may go
+            # down to the screen's bottom (before starting a second column).
+            boxes = self.beside_notices(extra)
+            needed = sum(b.sizeHint().height() + gap for b in boxes) + reserve
+            if boxes and y + needed > bottom + 1:
+                bottom = area.bottom() - gap
+            column_right, column_y, column_left = right, y, extra_left
+            overflow = []
+            for box in self.beside_notices(extra):
+                box.adjustSize()
+                size = box.frameGeometry().size()
+                if column_y + size.height() <= bottom + 1 - reserve or column_y == y and not overflow and not events:
+                    box.move(max(area.left() + gap, column_right - size.width()), column_y)
+                    column_y += size.height() + gap
+                    column_left = min(column_left, box.x())
+                else:
+                    overflow.append(box)
+            if events:
+                width = min(self.FLYOUT_WIDTH, max(160, frame.left() - area.left() - gap))
+                # Down to the panel's bottom; only as far below it as needed.
+                height = max(self.EVENT_MIN_HEIGHT, panel_bottom + 1 - column_y)
+                height = min(height, 420, area.height() - 16)
+                self.event_flyout.setFixedSize(width, height)
+                self.event_flyout.move(max(area.left(), right - width),
+                                       max(area.top(), column_y, panel_bottom + 1 - height))
+                column_left = min(column_left, self.event_flyout.x())
+            elif self.live_flyout.isVisible() and self._live_docked():
+                column_left = min(column_left, self.live_flyout.x())
+            # Notices that did not fit: next column, from the top.
+            column_right, column_y = column_left - gap - 1, top
+            for box in overflow:
+                size = box.frameGeometry().size()
+                if column_y + size.height() > bottom + 1 and column_y != top:
+                    column_right, column_y = column_right - size.width() - gap, top
+                box.move(max(area.left() + gap, column_right - size.width()), column_y)
+                column_y += size.height() + gap
+        finally:
+            self._laying_out = False
+
     def _position_live_flyout(self):
         if not self.live_flyout.isVisible() or self._valid_screen() is None:
+            if getattr(self, 'extra_live', None):
+                self.layout_beside()        # only other 方案's windows are open
+            return
+        if getattr(self, '_live_drag_offset', None) is not None:
+            return  # being dragged: the pointer decides (no jump back = no flicker)
+        if getattr(self, '_live_free_pos', None) is None:
+            self.layout_beside()            # docked: the shared column
             return
         area = self._screen.availableGeometry()
-        width, height = self.FLYOUT_WIDTH, self.LIVE_FLYOUT_HEIGHT
-        right = self.x() - 8
-        top = max(area.top(), min(self.y(), area.bottom() - height + 1))
-        # 重大事件 open too: side by side only when they would overlap;
-        # otherwise both sit right next to the side panel (one above the other).
-        if self.event_flyout.isVisible():
-            other = self.event_flyout.geometry()
-            if top < other.bottom() + 8 and top + height > other.top() - 8:
-                right = other.x() - 8
+        width, height = self._live_flyout_width(), self._live_flyout_height()
         self.live_flyout.setFixedSize(width, height)
-        self.live_flyout.move(max(area.left(), right - width), top)
+        if self._place_free_live_flyout():
+            self.layout_beside()            # dragged away: the notices move up
+            return
+        self.layout_beside()                # snapped back next to the panel
 
     def _position_event_flyout(self):
         if not self.event_flyout.isVisible() or self._valid_screen() is None:
             return
-        area = self._screen.availableGeometry()
-        width = min(self.FLYOUT_WIDTH, max(160, self.x() - area.left() - 8))
-        height = min(420, area.height() - 16)
-        if self.live_flyout.isVisible():
-            # 目前持倉 sits at the top: 重大事件 takes the space below it
-            # (bottom still level with the side panel), so they stack
-            # instead of standing side by side.
-            room = self.height() - self.LIVE_FLYOUT_HEIGHT - 8
-            height = max(240, min(height, room))
-        self.event_flyout.setFixedSize(width, height)
-        self.event_flyout.move(max(area.left(), self.x() - width - 8),
-            max(area.top(), min(self.y()+self.height()-height, area.bottom()-height+1)))
+        self.layout_beside()
 
     def _profile_selected(self, value):
         if not self.profile_selector.isEnabled() or value == self.app.profile_combo.currentText():
@@ -748,6 +1190,20 @@ class SideQuickPanel(QWidget):
         self.app._side_action_active = True
         try:
             self.app.profile_combo.setCurrentText(value)
+        finally:
+            self.app._side_action_active = False
+        self.sync_from_main()
+
+    def _product_selected(self, index):
+        value = self.product.itemData(index) if index >= 0 else None
+        source = self.app.product_selector
+        target = source.findData(value) if value else -1
+        if not self.product.isEnabled() or target < 0 or target == source.currentIndex():
+            return
+        # Any message the switch shows appears beside the side panel.
+        self.app._side_action_active = True
+        try:
+            source.setCurrentIndex(target)
         finally:
             self.app._side_action_active = False
         self.sync_from_main()
@@ -837,8 +1293,13 @@ class SideQuickPanel(QWidget):
         if self._valid_screen() is None or self._handle_dragging:
             return
         area = self._screen.availableGeometry()
-        self.move(area.right() - self.width() + 1,
-                  max(area.top(), min(self._y, area.bottom() - self.height() + 1)))
+        x = area.right() - self.width() + 1
+        y = max(area.top(), min(self._y, area.bottom() - self.height() + 1))
+        # ensure_native_sidebar parks it on the exact pixel, which at 90 % /
+        # 125 % is 1-2 px off Qt's rounded place. Moving it back to that place
+        # every time made it (and everything beside it) tremble for ever.
+        if abs(self.x() - x) > 2 or self.y() != y:
+            self.move(x, y)
         if self.isVisible():
             ensure_native_sidebar(self, self._screen,
                 max(area.top(), min(self._y, area.bottom()-self.height()+1)),
@@ -868,6 +1329,14 @@ class SideQuickPanel(QWidget):
         if hasattr(self, 'live_button') and self.live_button.isChecked():
             self.live_flyout.show()
             self._position_live_flyout()
+        if getattr(self, 'extra_live', None):
+            for window in self.extra_live.values():
+                window.show()
+                window.place()
+            self.layout_beside()
+        if hasattr(self, 'live_button'):
+            # A position that appeared while the panel was hidden opens now.
+            QTimer.singleShot(0, self, self._open_live_when_free)
 
     def _begin_handle_drag(self):
         if self._handle_pointer is None or not self.collapsed:
@@ -930,7 +1399,23 @@ class SideQuickPanel(QWidget):
             self._collapse_moved = False
             self.collapse_button.releaseMouse()
 
+    def mousePressEvent(self, event):
+        # Opened from the ball: a click where the ball was folds it back
+        # (that spot is the panel's empty top-right corner now).
+        if (not self.collapsed and event.button() == Qt.LeftButton
+                and QRect(self.width() - self.PARKED_HEIGHT, 0, self.PARKED_HEIGHT,
+                          self.PARKED_HEIGHT).contains(event.position().toPoint())):
+            self.set_collapsed(True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
     def eventFilter(self, watched, event):
+        if (watched is getattr(self, 'balance_intro_badge', None)
+                and event.type() == QEvent.MouseButtonRelease
+                and event.button() == Qt.LeftButton):
+            self.app._show_balance_intro('side')
+            return True
         news = getattr(self, 'event_flyout', None)
         if news is not None and news.isVisible():
             if event.type() == QEvent.ApplicationDeactivate:
@@ -1095,6 +1580,8 @@ class SideQuickPanel(QWidget):
         QApplication.instance().removeEventFilter(self)
         self._cancel_collapse_drag()
         self.event_flyout.close()
+        for window in self.extra_live.values():
+            window.close()
         self._cancel_handle_drag()
         self.sync_timer.stop()
         self.event_timer.stop()
@@ -1110,4 +1597,6 @@ class SideQuickPanel(QWidget):
         if hasattr(self, 'live_flyout'):
             # Hidden for an operation: never leave it over the broker windows.
             self.live_flyout.hide()
+            for window in getattr(self, 'extra_live', {}).values():
+                window.hide()
         super().hideEvent(event)

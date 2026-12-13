@@ -163,7 +163,7 @@ class PhaseTimingReportTests(unittest.TestCase):
             store = LocalPhaseTimingStore(Path(folder) / "timings.jsonl")
             owner = SimpleNamespace(
                 phase_timing_store=store,
-                _require_instruction=MagicMock(return_value="offline-item"),
+                _entry_sl_ready=lambda:True, _require_instruction=MagicMock(return_value="offline-item"),
                 automation=SimpleNamespace(fill=MagicMock()),
                 log=MagicMock(),
                 _auto_entry_after_fill_both_pending=MagicMock(),

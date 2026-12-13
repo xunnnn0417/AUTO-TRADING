@@ -50,7 +50,8 @@ class FakeBrokerPort:
         self.events.append(("preflight",role))
         if self.bad_form:raise AutomationError("bad form")
     def submit_once(
-        self,platform,role,direction,lot,key,submit_deadline=None
+        self,platform,role,direction,lot,key,submit_deadline=None,
+        before_click=None,
     ):
         if submit_deadline is not None:
             import time
@@ -61,6 +62,8 @@ class FakeBrokerPort:
         # Model the production adapter's mandatory fresh verification inside
         # the one-click submit call. Workflow code must not repeat this scan.
         self.verify_order_form(platform,role,direction,lot)
+        if before_click is not None:
+            before_click()
         self.events.append(("submit",role))
         if self.fail_submit==role:
             raise AutomationError("broker timeout after possible fill")
@@ -345,6 +348,52 @@ class AutoEntryWorkflowTests(unittest.TestCase):
                 replace(self.item,internal=replace(self.item.internal,lot=D("2"))))
         self.assertNotEqual(k1,k2)
         self.assertNotEqual(k1,k3)
+
+
+class JournalLockedFileTests(unittest.TestCase):
+    """Windows: another reader briefly holding journal.json must not fail a filled trade."""
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.journal=AutoEntryJournal(Path(self.temp.name)/"journal.json")
+
+    def locked(self, real, times):
+        calls=[]
+        def action(*args, **kwargs):
+            calls.append(args)
+            if len(calls)<=times:
+                raise PermissionError(5,"Access is denied")
+            return real(*args, **kwargs)
+        return action
+
+    def test_replace_waits_for_a_brief_lock(self):
+        import os
+        with patch("trading_helper.auto_entry.os.replace",side_effect=self.locked(os.replace,2)), \
+                patch("trading_helper.auto_entry.time.sleep") as sleep:
+            self.journal._write({"k":{"status":"filled"}})
+        self.assertEqual(sleep.call_count,2)
+        self.assertEqual(self.journal.status("k"),"filled")
+        self.assertFalse(self.journal.path.with_suffix(".tmp").exists())
+
+    def test_read_waits_for_a_brief_lock(self):
+        self.journal._write({"k":{"status":"filled"}})
+        with patch.object(Path,"read_text",autospec=True,
+                          side_effect=self.locked(Path.read_text,1)), \
+                patch("trading_helper.auto_entry.time.sleep"):
+            self.assertEqual(self.journal.status("k"),"filled")
+
+    def test_a_lock_that_never_clears_still_fails(self):
+        import os
+        self.journal._write({"k":{"status":"filled"}})
+        with patch("trading_helper.auto_entry.os.replace",side_effect=self.locked(os.replace,99)), \
+                patch("trading_helper.auto_entry.time.sleep"), self.assertRaises(PermissionError):
+            self.journal._write({"k":{"status":"changed"}})
+        with patch.object(Path,"read_text",autospec=True,
+                          side_effect=self.locked(Path.read_text,99)), \
+                patch("trading_helper.auto_entry.time.sleep"), self.assertRaises(RecoveryRequired):
+            self.journal.status("k")
+        self.assertEqual(self.journal.status("k"),"filled")
+
 
 if __name__=="__main__":
     unittest.main()

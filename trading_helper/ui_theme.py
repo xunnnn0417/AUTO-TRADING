@@ -18,6 +18,8 @@ ICON_PATHS: dict[str, str] = {
     "gear": '<path d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 0 0-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 0 0-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 0 0-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 0 0-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 0 0 1.066-2.573c-.94-1.543.826-3.31 2.37-2.37 1 .608 2.296.07 2.572-1.065z"/><circle cx="12" cy="12" r="3"/>',
     "settings": '<path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/><circle cx="12" cy="12" r="4"/>',
     "help": '<circle cx="12" cy="12" r="10"/><path d="M9.2 9a3 3 0 0 1 5.7 1.2c0 2-2.9 2.5-2.9 4.2"/><path d="M12 18h.01"/>',
+    "open-app": '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+    "flag-start": '<path d="M3 21V4"/><path d="M3 4h7l-1.5 3L10 10H3"/><path d="M13 16h8"/><path d="m18 13 3 3-3 3"/>',
     "link": '<path d="M10 13.5a5 5 0 0 0 7.1 0l2.1-2.1a5 5 0 0 0-7.1-7.1L10.9 5.5"/><path d="M14 10.5a5 5 0 0 0-7.1 0l-2.1 2.1a5 5 0 0 0 7.1 7.1l1.2-1.2"/>',
     "database": '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v7c0 1.7 4 3 9 3s9-1.3 9-3V5M3 12v7c0 1.7 4 3 9 3s9-1.3 9-3v-7"/>',
     "refresh": '<path d="M20 11a8 8 0 0 0-14-5L3 9m0-6v6h6M4 13a8 8 0 0 0 14 5l3-3m0 6v-6h-6"/>',
@@ -27,6 +29,7 @@ ICON_PATHS: dict[str, str] = {
     "sliders": '<path d="M4 6h10m4 0h2M4 12h3m4 0h9M4 18h11m4 0h1"/><circle cx="16" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>',
     "arrow-left-right": '<path d="M8 3 3 8l5 5M3 8h18M16 21l5-5-5-5M21 16H3"/>',
     "arrow-up-right": '<path d="M7 17 17 7M8 7h9v9"/>',
+    "arrow-up-down": '<path d="M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4"/>',
     "chart": '<path d="M3 3v18h18M7 16l5-6 4 3 5-7"/>',
     "history": '<path d="M3 12a9 9 0 1 0 2-5M3 4v5h5M12 7v5l3 2"/>',
     "eye": '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
@@ -794,6 +797,7 @@ QFrame#headerCard QComboBox#headerProfileCombo::down-arrow {
 QMainWindow#tradingHelperMain QToolButton#profile_manage_button,
 QMainWindow#tradingHelperMain QToolButton#display_settings_button,
 QMainWindow#tradingHelperMain QPushButton#headerHelpButton,
+QMainWindow#tradingHelperMain QPushButton#headerOpenPlatformsButton,
 QMainWindow#tradingHelperMain QPushButton#headerSheetButton {
     background: transparent;
     border: 1px solid transparent;
@@ -805,12 +809,14 @@ QMainWindow#tradingHelperMain QPushButton#headerSheetButton {
     min-height: 29px;
 }
 QMainWindow#tradingHelperMain QPushButton#headerHelpButton,
+QMainWindow#tradingHelperMain QPushButton#headerOpenPlatformsButton,
 QMainWindow#tradingHelperMain QPushButton#headerSheetButton {
     padding: 3px 9px;
 }
 QMainWindow#tradingHelperMain QToolButton#profile_manage_button:hover,
 QMainWindow#tradingHelperMain QToolButton#display_settings_button:hover,
 QMainWindow#tradingHelperMain QPushButton#headerHelpButton:hover,
+QMainWindow#tradingHelperMain QPushButton#headerOpenPlatformsButton:hover,
 QMainWindow#tradingHelperMain QPushButton#headerSheetButton:hover {
     background: #242127;
     border: 1px solid transparent;
@@ -819,6 +825,7 @@ QMainWindow#tradingHelperMain QPushButton#headerSheetButton:hover {
 QMainWindow#tradingHelperMain QToolButton#profile_manage_button:pressed,
 QMainWindow#tradingHelperMain QToolButton#display_settings_button:pressed,
 QMainWindow#tradingHelperMain QPushButton#headerHelpButton:pressed,
+QMainWindow#tradingHelperMain QPushButton#headerOpenPlatformsButton:pressed,
 QMainWindow#tradingHelperMain QPushButton#headerSheetButton:pressed {
     background: #312b36;
 }
@@ -893,6 +900,7 @@ QFrame#compactTitleBar QComboBox#headerProfileCombo::down-arrow {
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#profile_manage_button,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#display_settings_button,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerHelpButton,
+QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerOpenPlatformsButton,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerSheetButton {
     background: transparent;
     color: #d4d0d8;
@@ -910,6 +918,7 @@ QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#display_setting
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#profile_manage_button:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#display_settings_button:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerHelpButton:hover,
+QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerOpenPlatformsButton:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerSheetButton:hover {
     background: #29262c;
 }
@@ -1464,6 +1473,7 @@ QMainWindow#tradingHelperMain QFrame#compactTitleBar QComboBox#headerProfileComb
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#profile_manage_button,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#display_settings_button,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerHelpButton,
+QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerOpenPlatformsButton,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerSheetButton {
     color: #aeb0bc;
     background: transparent;
@@ -1475,6 +1485,7 @@ QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerSheetButt
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#profile_manage_button:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QToolButton#display_settings_button:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerHelpButton:hover,
+QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerOpenPlatformsButton:hover,
 QMainWindow#tradingHelperMain QFrame#compactTitleBar QPushButton#headerSheetButton:hover {
     color: #f7f8f8;
     background: #21232a;
@@ -1965,3 +1976,21 @@ def triangle_icon(direction: str, color: str = "#bcb5c0", side: float = 7.0) -> 
     painter.drawPath(path)
     painter.end()
     return QIcon(canvas)
+
+
+def steady_digits(text: str) -> str:
+    """The same text with every number outside the tags as 「88」 at least:
+    how wide it can get while it counts."""
+    import re
+    return re.sub(r"\d+(?![^<>]*>)", lambda match: "8" * max(2, len(match.group())), text)
+
+
+def rich_text_width(html: str, font) -> int:
+    """How wide a one-line rich-text label has to be to show this."""
+    import math
+    from PySide6.QtGui import QTextDocument
+    document = QTextDocument()
+    document.setDocumentMargin(0)
+    document.setDefaultFont(font)
+    document.setHtml(html)
+    return math.ceil(document.idealWidth()) + 2

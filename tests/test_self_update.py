@@ -303,7 +303,7 @@ class UpdateDialogTests(unittest.TestCase):
     def test_active_or_pending_operations_block_update_and_update_blocks_new_tasks(self):
         from trading_helper.gui import TradingHelperApp
         fake = SimpleNamespace(
-            _update_lock=threading.Lock(), _update_in_progress=False,
+            _next_sl_busy=lambda:False, _update_lock=threading.Lock(), _update_in_progress=False,
             _active_tasks=1, _fill_waiting_for_sheet=None,
             _parameter_write_active=False, _parameter_write_pending=False,
             _fill_task_lock=threading.Lock(), log=lambda text: None,

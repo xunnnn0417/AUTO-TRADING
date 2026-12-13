@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import re
 import sqlite3
@@ -121,12 +122,16 @@ def two_line(payload):
     return payload
 
 
-def load_webpush():
+def _enable_webpush_vendor():
     # Source installs may keep optional dependencies in LAB's private vendor
     # directory. Portable releases install the pinned requirements normally.
     vendor = Path(__file__).resolve().parent.parent / 'vendor' / 'webpush'
     if vendor.is_dir() and str(vendor) not in sys.path:
         sys.path.append(str(vendor))
+
+
+def load_webpush():
+    _enable_webpush_vendor()
     import pywebpush
     return pywebpush
 
@@ -219,7 +224,11 @@ class MobileNotifications(QObject):
         self._generation = 0
 
     def public_key(self):
-        load_webpush()
+        # Settings requests run on Qt's HTTP event loop. Loading the HTTP
+        # sender here can stall all mobile requests during its cold import.
+        _enable_webpush_vendor()
+        if importlib.util.find_spec('pywebpush') is None:
+            raise ImportError('Web Push 元件未安裝')
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
         private = self.store.setting('push_private_key')

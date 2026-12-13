@@ -108,7 +108,10 @@ class IncidentChoiceTests(unittest.TestCase):
         fake=SimpleNamespace(
             auto_entry_on_fill_both=SimpleNamespace(isChecked=lambda:True),
             auto_sync_sl_tp_after_entry=SimpleNamespace(isChecked=lambda:True),
-            auto_fast_pair=MagicMock(), _start=MagicMock(), _fill_both_task=MagicMock())
+            auto_fast_pair=MagicMock(), _start=MagicMock(), _fill_both_task=MagicMock(),
+            _after_close_user_action=MagicMock(),
+            _margin_check_for_fill=lambda roles: None,
+            _with_margin_reminder=lambda task, check: task)
         gui.TradingHelperApp._start_fill_worker(fake,("internal","external"),
             {"internal":"cTrader","external":"MT5"})
         fake.auto_fast_pair.isChecked.side_effect=AssertionError("Qt read from worker")
@@ -118,7 +121,7 @@ class IncidentChoiceTests(unittest.TestCase):
 
 
     def test_fill_does_not_drop_fast_option_before_test_entry(self):
-        fake=SimpleNamespace(_require_instruction=instruction,automation=MagicMock(),
+        fake=SimpleNamespace(_entry_sl_ready=lambda:True,_require_instruction=instruction,automation=MagicMock(),
             _auto_entry_after_fill_both_pending=MagicMock(),log=MagicMock())
         gui.TradingHelperApp._fill_both_task(fake,"cTrader","MT5",True,
             fast_pair=True,test_scenario="close:external")
@@ -194,6 +197,34 @@ class VerifiedModifyCleanupTests(unittest.TestCase):
         self.windows.list_windows.side_effect=[[self.window],[]]
         self.port.verify_position_sl_tp(self.pos,target_sl,target_tp)
         self.windows.press.assert_called_once_with(self.window,"esc")
+
+    def modify(self, *readbacks):
+        target_sl,target_tp=D("4111"),D("4079")
+        points={name:{"id":name} for name in ("position_order_row","position_sl_input",
+                    "position_tp_input","position_modify_confirm")}
+        self.port._bound=lambda *args:({"points":points},WindowInfo(1,"MT5",0,0,800,600))
+        self.automation._normalize_numeric_input=lambda raw,value:D(raw)
+        self.windows.wait_for_active_window_change.return_value=self.window
+        self.windows.wait_for_broker_modify.return_value=self.window
+        self.windows.read_edit_value.side_effect=list(readbacks)
+        self.port.set_position_sl_tp(self.pos,target_sl,target_tp)
+        return points
+
+    def test_price_that_did_not_land_is_typed_again(self):
+        """2026-12-12 00:24: after a confirmed entry the SL box still showed the
+        old price once, and the synchronisation gave up at the first try."""
+        points=self.modify("4110","4111","4079")
+        typed=[(c.args[1]["id"],c.args[2]) for c in self.windows.click_and_type.call_args_list]
+        self.assertEqual(typed,[("position_sl_input","4111"),("position_sl_input","4111"),
+                                ("position_tp_input","4079")])
+        self.windows.double_click.assert_called_once()
+        self.windows.click.assert_called_once_with(self.window,points["position_modify_confirm"])
+
+    def test_a_price_that_never_lands_is_not_confirmed(self):
+        with self.assertRaisesRegex(AutomationError,"拒絕按確認"):
+            self.modify("4110","4110","4110","4110")
+        self.assertEqual(self.windows.click_and_type.call_count,3)
+        self.windows.click.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 
-from trading_helper.pip_stream import HEIGHT, WIDTH, PipStream, find_ffmpeg
+from trading_helper.pip_stream import HEIGHT, SEGMENT, WIDTH, PipStream, find_ffmpeg
 from trading_helper.remote_control import MobileServer, RemoteStore
 from trading_helper.remote_mobile import ASSETS, JS
 import test_mobile_remote as phone_tests
@@ -33,6 +33,45 @@ class PipStreamTests(unittest.TestCase):
             stream.last_request = time.monotonic() - 61
             stream.tick()
         stop.assert_called_once()
+
+    def test_an_open_phone_pip_keeps_the_stream_for_half_an_hour(self):
+        stream = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        stream.hold = True
+        with patch.object(PipStream, "running", True), patch.object(stream, "stop") as stop:
+            stream.last_request = time.monotonic() - 61
+            stream.tick()
+            stop.assert_not_called()
+            stream.last_request = time.monotonic() - 31 * 60
+            stream.tick()
+        stop.assert_called_once()
+
+    def test_a_restart_continues_segment_numbers_and_time(self):
+        """A player that slept must see the same live stream moving on, not
+        one restarted from segment 0 at time 0 (frozen / black PiP)."""
+        stream = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        with patch("trading_helper.pip_stream.subprocess.Popen") as popen,              patch("trading_helper.pip_stream.threading.Thread"):
+            popen.return_value.poll.return_value = None
+            stream.start()
+            first = popen.call_args[0][0]
+            Path(stream.dir, "seg00041.ts").write_bytes(b"")
+            Path(stream.dir, "seg00042.ts").write_bytes(b"")
+            stream._started -= 30
+            stream.stop()
+            stream.start()
+            second = popen.call_args[0][0]
+            stream.stop()
+        value = lambda command, name: command[command.index(name) + 1]
+        self.assertEqual(value(first, "-start_number"), "0")
+        self.assertEqual(value(second, "-start_number"), "43")
+        self.assertGreaterEqual(float(value(second, "-output_ts_offset")), 31.0)
+        self.assertTrue(SEGMENT.fullmatch("seg123456.ts"))   # past 99999 segments too
+
+    def test_closing_pip_clears_the_lock_screen_line_and_unloads_the_video(self):
+        self.assertIn("function pipRelease(v)", JS)
+        self.assertIn("navigator.mediaSession.metadata=null", JS)
+        self.assertIn("const pipLeft=()=>{v.muted=true;pipRelease(v);", JS)
+        # The open page reloads it, muted, for the next PiP.
+        self.assertIn("if(!v.dataset.hls&&state&&state.pip_stream)pipUseStream(v);", JS)
 
     def test_phone_prefers_the_computer_stream(self):
         self.assertIn("function pipUseStream(v)", JS)

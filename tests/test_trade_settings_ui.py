@@ -85,7 +85,7 @@ class TradeSettingsUiTests(unittest.TestCase):
             start.call_args.args[1]()
             self.qtapp.processEvents()
         self.assertEqual(self.w.reader.writes,[{'C2':'是'}])
-        refresh.assert_called_once_with(retries=2)
+        refresh.assert_called_once_with(retries=2, recheck=self.w._trade_settings_context())
         self.assertTrue(self.w.trade_rule_checkboxes['C2'].isChecked())
         self.assertFalse(self.w._trade_settings_busy)
 
@@ -131,6 +131,45 @@ class TradeSettingsUiTests(unittest.TestCase):
         self.assertEqual(self.w.reader.writes,[{'A4':'真金階段'}])
         self.assertEqual(self.w.stage_selector.currentText(),'真金階段')
         self.assertTrue(self.w.stage_selector.isEnabled())
+
+    def test_product_dropdown_writes_d2_without_confirmation_and_reads_again(self):
+        w=self.w
+        w.reader=FakePreferencesReader()
+        w.reader.product_list=["黃金","NAS100","US30","白銀"]
+        settings=read_trade_settings(w.reader,w.store.data['sheet'])
+        w._show_trade_sheet_settings((w._trade_settings_context(),settings,''))
+        self.assertFalse(w.product_selector.isHidden())
+        self.assertTrue(w.data_labels['symbol'].isHidden())
+        self.assertEqual([w.product_selector.itemText(i) for i in range(w.product_selector.count())],
+                         ['GOLD','NAS100','US30'])          # gold shows as before; D2 keeps 黃金
+        self.assertEqual(w.product_selector.currentText(),'GOLD')
+        w.reader.values.update(E4='-68.42',E6='-8.27');w.reader.calc={'B42':'2','B46':'8.19'}
+        notes=[];w.signals.product_sl_note.connect(notes.append)
+        self.assertTrue(w.product_selector.property('centerCurrentText'))
+        with patch.object(gui.QMessageBox,'question') as confirm,\
+             patch.object(w,'_start') as start,\
+             patch.object(w,'_read_sheet_task') as reread:
+            w.product_selector.setCurrentIndex(1)
+            confirm.assert_not_called()
+            self.assertFalse(w.product_selector.isEnabled())
+            self.assertEqual(w.reader.writes,[])
+            start.call_args.args[1]()
+            self.qtapp.processEvents()
+        reread.assert_called_once()
+        from decimal import Decimal as D
+        self.assertEqual([list(x) for x in w.reader.writes],[['D2'],['E6']])
+        self.assertEqual(w.reader.writes[0],{'D2':'NAS100'})
+        drawn=D(w.reader.writes[1]['E6'])                      # NAS100's own range, never -8.27
+        self.assertTrue(D('-88.89')<=drawn<=D('-68.42'))
+        self.assertEqual(len(notes),1);self.assertIn(str(drawn),notes[0])
+        self.assertEqual(w.product_selector.currentText(),'NAS100')
+        self.assertTrue(w.product_selector.isEnabled())
+
+    def test_sheet_without_a_product_dropdown_keeps_the_product_text(self):
+        self.load_settings()
+        self.assertTrue(self.w.product_selector.isHidden())
+        self.assertFalse(self.w.data_labels['symbol'].isHidden())
+        self.assertFalse(self.w.product_selector.isEnabled())
 
     def test_all_three_rules_require_confirmation_in_both_directions(self):
         self.load_settings(E14='否')
@@ -192,24 +231,28 @@ class TradeSettingsUiTests(unittest.TestCase):
         self.assertEqual(warning.call_count,2)
         self.assertEqual(self.w._active_tasks,0)
 
-    def test_rules_share_automation_row_and_fit_with_a_vertical_divider(self):
-        from PySide6.QtCore import QPoint
-        from PySide6.QtWidgets import QFrame
+    def test_rules_have_their_own_row_below_and_no_text_is_cut(self):
         self.load_settings()
         for width,height in ((1438,825),(1150,630),(1020,580)):
             with self.subTest(width=width):
                 self.w.resize(width,height);self.w.switch_workspace('交易');self.qtapp.processEvents()
-                parent=self.w.auto_sync_sl_tp_after_entry.parentWidget()
-                separator=parent.findChild(QFrame,'tradeRuleSeparator')
-                self.assertEqual(separator.frameShape(),QFrame.VLine)
-                self.assertLess(self.w.auto_sync_sl_tp_after_entry.x(),separator.x())
-                previous=separator.x()
-                for checkbox in self.w.trade_rule_checkboxes.values():
-                    self.assertIs(checkbox.parentWidget(),parent)
+                rules=self.w.findChild(gui.QWidget,'tradeRuleOptionRow')
+                auto=self.w.auto_sync_sl_tp_after_entry
+                boxes=list(self.w.trade_rule_checkboxes.values())+[self.w.random_tpsl_checkbox]
+                previous=-1
+                for checkbox in boxes:
+                    self.assertIs(checkbox.parentWidget(),rules)
                     self.assertGreater(checkbox.x(),previous)
-                    self.assertLessEqual(checkbox.x()+checkbox.width(),parent.width())
-                    self.assertLessEqual(abs(checkbox.y()-self.w.auto_sync_sl_tp_after_entry.y()),2)
+                    self.assertGreaterEqual(checkbox.width(),checkbox.sizeHint().width())   # whole text shows
+                    self.assertLessEqual(checkbox.x()+checkbox.width(),rules.width())
                     previous=checkbox.x()
+                self.assertGreater(rules.mapTo(self.w,rules.rect().topLeft()).y(),
+                                   auto.mapTo(self.w,auto.rect().topLeft()).y())
+                for option in (self.w.auto_entry_on_fill_both,auto,self.w.auto_adjust_repeat_sl,
+                               self.w.rest_close_checkbox):
+                    self.assertGreaterEqual(option.width(),option.sizeHint().width())
+                sync=self.w._sync_sl_tp_button
+                self.assertGreaterEqual(sync.width(),sync.sizeHint().width())
 
     def test_single_side_fill_only_requires_its_selected_platform(self):
         self.w.internal_platform.setCurrentText('cTrader')

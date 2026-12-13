@@ -267,3 +267,123 @@ def _snapshot_mt5_account(
         return tuple(items)
     finally:
         mt.shutdown()
+
+
+# Symbol specs do not change while LAB runs: one read-only look per
+# terminal / account / symbol, so later fills add no MT5 round trip.
+_SPEC_CACHE: dict[tuple, dict] = {}
+_USD_LIKE = frozenset({"USD", "UST", "USDT", "USDC"})
+
+
+def read_mt5_symbol_spec(
+    terminal_path: Path, login: str, server: str, names, *, sdk=None,
+) -> dict:
+    """READ-ONLY symbol_info of the first name this terminal knows.
+
+    Only account_info / symbol_info: never order_send, order_check or
+    symbol_select. The account must be the one the bound window shows.
+    """
+    names = tuple(str(name) for name in names if str(name).strip())
+    key = (str(terminal_path).casefold(), str(login), str(server).casefold(), names)
+    cached = _SPEC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not names:
+        raise AutomationError("沒有可查的 MT5 商品代碼")
+    with MT5_LOCK:
+        mt = sdk if sdk is not None else _sdk()
+        if not Path(terminal_path).is_file():
+            raise AutomationError("MT5 終端執行檔不存在")
+        if not mt.initialize(path=str(terminal_path), timeout=5500):
+            raise AutomationError("MT5 唯讀終端無法連線")
+        try:
+            account = mt.account_info()
+            if (account is None or str(account.login) != str(login)
+                    or str(account.server).casefold() != str(server).casefold()):
+                raise AutomationError("MT5 唯讀帳戶和視窗上的不一樣")
+            info = None
+            for name in names:
+                info = mt.symbol_info(name)
+                if info is not None:
+                    break
+            if info is None:
+                raise AutomationError("MT5 查不到這個商品")
+            spec = {
+                "name": str(info.name),
+                "currency": str(getattr(account, "currency", "") or "").upper(),
+                "tick_size": Decimal(str(info.trade_tick_size)),
+                "tick_value": Decimal(str(info.trade_tick_value)),
+                "volume_min": Decimal(str(info.volume_min)),
+                "volume_step": Decimal(str(info.volume_step)),
+                "volume_max": Decimal(str(getattr(info, "volume_max", 0) or 0)),
+            }
+        finally:
+            mt.shutdown()
+    _SPEC_CACHE[key] = spec
+    return spec
+
+
+def read_mt5_quote(
+    terminal_path: Path, login: str, server: str, names, *, sdk=None,
+) -> tuple[str, Decimal, Decimal]:
+    """READ-ONLY current (name, Bid, Ask) of the first name this terminal
+    quotes - the same numbers its order window shows. Only account_info /
+    symbol_info_tick: never order_send, order_check or symbol_select. The
+    account must be the one the bound window shows."""
+    names = tuple(str(name) for name in names if str(name).strip())
+    if not names:
+        raise AutomationError("沒有可查的 MT5 商品代碼")
+    with MT5_LOCK:
+        mt = sdk if sdk is not None else _sdk()
+        if not Path(terminal_path).is_file():
+            raise AutomationError("MT5 終端執行檔不存在")
+        if not mt.initialize(path=str(terminal_path), timeout=5500):
+            raise AutomationError("MT5 唯讀終端無法連線")
+        try:
+            account = mt.account_info()
+            if (account is None or str(account.login) != str(login)
+                    or str(account.server).casefold() != str(server).casefold()):
+                raise AutomationError("MT5 唯讀帳戶和視窗上的不一樣")
+            for name in names:
+                tick = mt.symbol_info_tick(name)
+                if tick is None:
+                    continue
+                bid, ask = Decimal(str(tick.bid)), Decimal(str(tick.ask))
+                if bid > 0 and ask > 0:
+                    return str(name), bid, ask
+        finally:
+            mt.shutdown()
+    raise AutomationError("MT5 讀不到這個商品的報價")
+
+
+def _plain_number(value: Decimal) -> str:
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def mt5_spec_problem(spec: dict, *, contract, lot) -> str:
+    """Why these lots / this product's money per point do not fit ("" = ok)."""
+    name = spec["name"]
+    lot = Decimal(str(lot))
+    step, minimum = spec["volume_step"], spec["volume_min"]
+    if step > 0 and (lot < minimum or lot % step != 0):
+        return (
+            f"MT5 {name} 手數要是 {_plain_number(step)} 的倍數"
+            f"（最少 {_plain_number(minimum)}），這次是 {_plain_number(lot)} 手；"
+        )
+    maximum = spec.get("volume_max") or Decimal(0)
+    if maximum > 0 and lot > maximum:
+        return (
+            f"MT5 {name} 單筆最多 {_plain_number(maximum)} 手，"
+            f"這次是 {_plain_number(lot)} 手；"
+        )
+    if (contract is not None and spec["currency"] in _USD_LIKE
+            and spec["tick_size"] > 0):
+        per_point = spec["tick_value"] / spec["tick_size"]
+        contract = Decimal(str(contract))
+        if abs(per_point - contract) > contract * Decimal("0.05"):
+            return (
+                f"MT5 {name} 每點每手是 ${_plain_number(per_point)}，"
+                f"LAB 用的是 ${_plain_number(contract)}，手數會算錯；"
+            )
+    return ""

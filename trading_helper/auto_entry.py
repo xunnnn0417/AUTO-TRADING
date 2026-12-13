@@ -19,8 +19,10 @@ import json
 import os
 import threading
 import time
+import uuid
 
 from .windows import AutomationError
+from .products import index_entry_block, index_product
 from . import fill_progress
 from .recovery_policy import validate_terminal_rejection
 from .phase_timing_report import (
@@ -112,6 +114,21 @@ class DuplicateEntryDecisionRequired(RecoveryRequired):
         super().__init__("此方案已有進場紀錄，為防止重複下單，等待使用者選擇。")
 
 
+_LOCKED_FILE_WAITS = (0.05, 0.1, 0.2, 0.3, 0.5)
+
+
+def _retry_locked_file(action):
+    """Windows refuses to replace (WinError 5) or open (WinError 32) the journal
+    while another reader still holds it; that hold lasts milliseconds, so wait
+    briefly instead of failing a trade that already filled."""
+    for wait in _LOCKED_FILE_WAITS:
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(wait)
+    return action()
+
+
 class AutoEntryJournal:
     """Durable acknowledgement barrier against accidental repeated entries."""
     def __init__(self, path: Path):
@@ -119,7 +136,7 @@ class AutoEntryJournal:
         self._lock=threading.Lock()
     def _all(self) -> dict:
         try:
-            data=json.loads(self.path.read_text(encoding="utf-8"))
+            data=json.loads(_retry_locked_file(lambda: self.path.read_text(encoding="utf-8")))
             return data if isinstance(data, dict) else {}
         except FileNotFoundError:
             return {}
@@ -143,7 +160,7 @@ class AutoEntryJournal:
             json.dump(data,stream,ensure_ascii=False,indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp,self.path)
+        _retry_locked_file(lambda: os.replace(tmp,self.path))
 
     def prepare_confirmed_retry(
         self, key: str, previous: dict, *, manually_reconciled: bool=False
@@ -218,7 +235,10 @@ class AutoEntryJournal:
                 data[key]=entry
                 self._write(data)
 
-    def record(self, key: str, status: str, details: str = "") -> None:
+    def record(self, key: str, status: str, details: str = "", *,
+               entry_kind: str | None = None) -> None:
+        if entry_kind not in (None, "single", "pair"):
+            raise ValueError("不支援的進場紀錄類型。")
         with self._lock:
             data=self._all()
             old=data.get(key)
@@ -227,6 +247,8 @@ class AutoEntryJournal:
                 "status":status, "details":details,
                 "time":time.strftime("%Y-%m-%d %H:%M:%S"),
             })
+            if entry_kind is not None:
+                entry["entry_kind"] = entry_kind
             if status in ("filled_internal", "filled_external"):
                 # Sequential entry uses the same durable per-leg receipt
                 # as fast pair. This is recorded after unique fill readback,
@@ -272,6 +294,50 @@ class AutoEntryWorkflow:
     def _effective_test_symbol(symbol: str) -> str:
         return effective_test_symbol(symbol)
 
+    def _external_base(self, instruction, internal_fill, external_fill=None):
+        """Price the 場外 SL / TP are counted from. Gold: the 場內 fill, as
+        always (its brokers quote the same). An index: the 場內 fill moved by
+        the two brokers' price gap at this entry (measured from the two fills
+        of the same moment), so the 場外 TP / SL sit at the same market move
+        as the 場內 SL / TP. Without two such fills (a re-entry, recovered
+        positions) a gap measured within the last hour is used; else the
+        場內 fill as before."""
+        from .products import INDEX_OFFSET_REUSE_SECONDS, index_offset, index_product
+        if index_product(getattr(instruction,"symbol","")) is None:
+            return internal_fill
+        automation=getattr(self.port,"automation",None)
+        store=(automation.__dict__.setdefault("index_offsets",{})
+               if automation is not None else {})
+        symbol=str(instruction.symbol).upper()
+        offset=None
+        if external_fill is not None:
+            spread=None
+            quote=(getattr(automation,"last_mt5_quotes",None) or {}).get("external")
+            if quote is not None and time.time()-quote[2]<=120:
+                spread=quote[1]-quote[0]
+            offset=index_offset(instruction,internal_fill,external_fill,spread)
+            if offset is not None:
+                store[symbol]=(offset,time.time())
+        if offset is None:
+            saved=store.get(symbol)
+            if saved is not None and time.time()-saved[1]<=INDEX_OFFSET_REUSE_SECONDS:
+                offset=saved[0]
+                self.log(f"指數兩家價差：沿用 {int((time.time()-saved[1])//60)} 分鐘前量到的 "
+                         f"{offset:+.2f} 點。")
+        if offset is None:
+            self.log("指數兩家價差量不到；場外 SL/TP 照場內成交價計算。")
+            return internal_fill
+        self.log(f"指數兩家價差：場外比場內{'高' if offset>0 else '低'} {abs(offset):.2f} 點，"
+                 "場外 SL/TP 跟著移動同樣點數。")
+        return Decimal(str(internal_fill))+offset
+
+    @staticmethod
+    def _index_entry_gate(instruction, profile: str) -> None:
+        """An index without a checked exchange rate is not sent (gold: no-op)."""
+        reason=index_entry_block(instruction if instruction is not None else "",profile)
+        if reason:
+            raise AutomationError(reason)
+
     def _inspect_entry_accounts(
         self, instruction, internal_platform: str, external_platform: str,
         profile: str, sheet_url: str, *, authorized_reentry_id: str = "",
@@ -280,16 +346,29 @@ class AutoEntryWorkflow:
         """Read and validate account identities, without reading positions."""
         if prechecked_accounts is None:
             accounts_started=time.perf_counter()
-            account_e=timed_call(
-                "確認交易帳戶",self.port.inspect_account,
-                external_platform,"external",
-                platform=external_platform,role="external",
-            )
-            account_i=timed_call(
-                "確認交易帳戶",self.port.inspect_account,
-                internal_platform,"internal",
-                platform=internal_platform,role="internal",
-            )
+            # A cTrader account read moments ago is enough here: the fill
+            # re-checks it fresh, in front, before typing (faster there).
+            previous_prefer=getattr(self.port,"prefer_recent_account",None)
+            try:
+                self.port.prefer_recent_account=True
+            except AttributeError:
+                previous_prefer=False
+            try:
+                account_e=timed_call(
+                    "確認交易帳戶",self.port.inspect_account,
+                    external_platform,"external",
+                    platform=external_platform,role="external",
+                )
+                account_i=timed_call(
+                    "確認交易帳戶",self.port.inspect_account,
+                    internal_platform,"internal",
+                    platform=internal_platform,role="internal",
+                )
+            finally:
+                try:
+                    self.port.prefer_recent_account=bool(previous_prefer)
+                except AttributeError:
+                    pass
             account_read_ms=(time.perf_counter()-accounts_started)*1000
             set_expected=getattr(self.port,"set_expected_accounts",None)
             if callable(set_expected):
@@ -334,10 +413,17 @@ class AutoEntryWorkflow:
 
     def preflight_duplicate_entry(
         self, instruction, internal_platform: str, external_platform: str,
-        profile: str, sheet_url: str,
+        profile: str, sheet_url: str, *, approved_refresh=None,
     ) -> tuple[DemoAccount,DemoAccount]:
         """Stop on an exact previous attempt before either form is filled."""
         self.guard()
+        if approved_refresh is not None:
+            old = self.journal.entry(approved_refresh[0])
+            if (old is None or not self.retryable_duplicate(old) or approved_refresh != (
+                    approved_refresh[0], str(old.get("status", "")),
+                    str(old.get("time", "")), str(old.get("details", "")))):
+                raise RecoveryRequired("上次進場紀錄已改變，請重新確認；本次未送單。")
+        self._index_entry_gate(instruction,profile)
         execution_symbol=self._effective_test_symbol(instruction.symbol)
         if hasattr(self.port,"set_expected_symbol"):
             self.port.set_expected_symbol(execution_symbol)
@@ -346,7 +432,9 @@ class AutoEntryWorkflow:
         )
         self.last_key=key
         existing=self.journal.entry(key)
-        if existing:
+        if existing and approved_refresh != (
+                key, str(existing.get("status", "")),
+                str(existing.get("time", "")), str(existing.get("details", ""))):
             raise DuplicateEntryDecisionRequired(
                 key,existing,self.retryable_duplicate(existing)
             )
@@ -445,15 +533,29 @@ class AutoEntryWorkflow:
                 s.startswith("XAUUSD") and s[6:7] in (".","+","-")
             ):
                 return "XAUUSD"
+            index=index_product(s)
+            if index is not None:
+                # NAS100 / USTEC / US100 (+ broker suffix) are one index.
+                return index.code
             return s
-        if (pos.platform != platform or pos.account_id != account.account_id
-            or pos.direction != direction
-            or canonical_symbol(pos.symbol)!=canonical_symbol(symbol)
-            or pos.volume != volume or not pos.entry_price.is_finite()
-            or pos.entry_price <= 0):
+        problems=[]
+        if pos.platform != platform:
+            problems.append(f"平台 {pos.platform}（應為 {platform}）")
+        if pos.account_id != account.account_id:
+            problems.append(f"帳號 {pos.account_id}（應為 {account.account_id}）")
+        if pos.direction != direction:
+            problems.append(f"方向 {pos.direction}（應為 {direction}）")
+        if canonical_symbol(pos.symbol)!=canonical_symbol(symbol):
+            problems.append(f"商品 {pos.symbol}（應為 {symbol}）")
+        if pos.volume != volume:
+            problems.append(f"手數 {pos.volume}（應為 {volume}）")
+        if not pos.entry_price.is_finite() or pos.entry_price <= 0:
+            problems.append(f"成交價 {pos.entry_price}")
+        if problems:
+            # Which one, so the case can be checked afterwards.
             raise RecoveryRequired(
-                "成交持倉的帳戶、商品、方向、手數或成交價不一致，"
-                "已停止；請手動確認持倉。"
+                "成交持倉的帳戶、商品、方向、手數或成交價不一致（"
+                + "、".join(problems) + "），已停止；請手動確認持倉。"
             )
 
     @staticmethod
@@ -549,7 +651,8 @@ class AutoEntryWorkflow:
                             volume: Decimal, account: DemoAccount,
                             before: tuple[Position,...], symbol: str,
                             key: str,
-                            submit_deadline: float | None = None) -> Position:
+                            submit_deadline: float | None = None,
+                            before_click=None) -> Position:
         started=time.perf_counter()
         phase_times={}
         try:
@@ -567,10 +670,12 @@ class AutoEntryWorkflow:
             submit_started=time.perf_counter()
             try:
                 if submit_deadline is None:
+                    extra=({"before_click":before_click}
+                           if before_click is not None else {})
                     timed_call(
                         "最終表單核對與送單",self.port.submit_once,
                         platform,role,direction,volume,key,
-                        platform=platform,role=role,
+                        platform=platform,role=role,**extra,
                     )
                 else:
                     timed_call(
@@ -758,6 +863,8 @@ class AutoEntryWorkflow:
         """Re-enter only the missing leg while preserving its counterpart."""
         if role not in ("internal", "external"):
             raise RecoveryRequired("單邊重進測試場別無效。")
+        if operation == "test":
+            self._index_entry_gate(instruction,profile)
         if operation not in ("test", "user"):
             raise RecoveryRequired("單邊重進操作類型無效。")
         if draw_tv and not sync_sl_tp:
@@ -890,7 +997,8 @@ class AutoEntryWorkflow:
                 external=snapshots["external"][0] if role=="internal" else new_position
                 sl,tp=instruction.estimated_prices(
                     instruction.external_direction,
-                    instruction.external,reference_entry,
+                    instruction.external,
+                    self._external_base(instruction,reference_entry),
                 )
                 timed_call(
                     "重新同步場外 SL/TP",self.port.set_position_sl_tp,
@@ -1053,6 +1161,115 @@ class AutoEntryWorkflow:
                 f"單邊平倉測試尚未確認完成；不會再次點擊。原因：{exc}"
             ) from exc
 
+    @timed_operation("其他裝置單邊進場")
+    def prepare_single(self, instruction, role: str, platform: str,
+                       profile: str, sheet_url: str, *, allow_repeat: bool = False) -> dict:
+        """Read-only checks BEFORE the form is filled or a countdown starts:
+        verified account, journal repeat stop, no existing position.
+        allow_repeat: the 「測試」 方案 re-uses the same values on purpose -
+        skip only the repeat stop (each attempt gets its own journal key);
+        the existing-position check still applies."""
+        if role not in ("internal","external"):
+            raise AutomationError("單邊進場場別無效；未送單。")
+        self._index_entry_gate(instruction,profile)
+        self.last_key = None
+        self.guard()
+        symbol=self._effective_test_symbol(instruction.symbol)
+        if hasattr(self.port,"set_expected_symbol"):
+            self.port.set_expected_symbol(symbol)
+        # The platform comes to the front first: it answers the checks below
+        # much faster there, and the user sees at once that it started.
+        to_front=getattr(self.port,"ctrader_to_front",None)
+        if callable(to_front):
+            to_front(platform,role)
+            self.guard()
+        account=timed_call(
+            "確認交易帳戶",self.port.inspect_account,platform,role,
+            platform=platform,role=role,
+        )
+        if (not account.verified or not account.account_id
+                or (not account.server and platform.casefold() not in {"ctrader","gooeytrade"})
+                or account.platform!=platform):
+            raise AutomationError(f"{platform} 帳戶身分未完整核對，拒絕自動送單。")
+        attempt=f"|test-attempt|{uuid.uuid4().hex}" if allow_repeat else ""
+        key=hashlib.sha256(
+            f"{self.fingerprint(profile,sheet_url,(account,),instruction)}|single|{role}{attempt}".encode("utf-8")
+        ).hexdigest()
+        self.last_key=key
+        before=timed_call(
+            "讀取交易前持倉",self.port.snapshot_positions,platform,role,
+            platform=platform,role=role,
+        )
+        if before is None:
+            raise AutomationError("無法確認目前持倉，本次未填單也未送單；請先核對平台。")
+        if before:
+            raise AutomationError("這個帳戶已有持倉，本次未填單也未送單；請先核對持倉。")
+        # Follow a stable chain of confirmed, closed entries. A new UUID on
+        # every retry would lose an uncertain attempt and permit a second click.
+        while (existing := self.journal.entry(key)) is not None:
+            if existing.get("status") == "cancelled_before_click":
+                break
+            legs = existing.get("confirmed_legs")
+            ticket = legs.get(role) if isinstance(legs, dict) and set(legs) == {role} else None
+            if (existing.get("status") != "complete" or not ticket
+                    or str(existing.get("details")) != str(ticket)
+                    or existing.get("entry_kind") not in (None, "single")
+                    or any(existing.get(flag) for flag in ("confirmed_both", "rescued_role", "sl_tp_synchronized"))):
+                raise AutomationError(
+                    "上次單邊進場的結果尚未完整確認，本次未填單也未送單；請先到平台核對持倉。"
+                )
+            key = hashlib.sha256(f"{key}|closed-single|{ticket}".encode("utf-8")).hexdigest()
+            self.last_key = key
+        return {"account":account,"key":key,"before":before,"symbol":symbol}
+
+    def run_single(self, instruction, role: str, platform: str,
+                   profile: str, sheet_url: str, *, prepared: dict | None = None,
+                   before_click=None) -> Position:
+        """One-side entry when the other side is traded by hand on another
+        device (場內／場外 = 其他裝置). Same guards as the pair flow for this
+        one account: verified identity, journal repeat stop, no existing
+        position, fresh form readback, exactly one click, confirmed fill.
+        before_click: called right before the one click (the countdown waits
+        there, so the fresh checks are done and the click lands on time)."""
+        if prepared is None:
+            prepared=self.prepare_single(instruction,role,platform,profile,sheet_url)
+        account,key,before,symbol=(prepared["account"],prepared["key"],
+                                   prepared["before"],prepared["symbol"])
+        self.last_key=key
+        self.guard()
+        side=instruction.internal if role=="internal" else instruction.external
+        direction=(instruction.internal_direction if role=="internal"
+                   else instruction.external_direction)
+        timed_call(
+            "送單表單預檢",self.port.verify_order_form,
+            platform,role,direction,side.lot,platform=platform,role=role,
+        )
+        self.journal.record(key,"prepared","單邊預檢完成（另一邊為其他裝置）",
+                            entry_kind="single")
+        self.journal_current_attempt=True
+        reached={"click":before_click is None}
+
+        def gate():
+            before_click()
+            reached["click"]=True
+
+        try:
+            pos=self._submit_and_confirm(
+                platform,role,direction,side.lot,account,before,symbol,key,
+                before_click=gate if before_click is not None else None,
+            )
+        except BaseException:
+            if not reached["click"]:
+                # Stopped while waiting for zero: the click never happened.
+                self.journal.record(key,"cancelled_before_click","倒數中取消，未送單")
+            raise
+        self.journal.record_verified_leg(key,role,pos)
+        if role=="internal":
+            self.port.verify_internal_protection(pos,side.sl_points,side.tp_points)
+        self.journal.record(key,"complete",pos.ticket)
+        self.log(f"單邊進場完成：{role} {platform} {pos.ticket}，成交價 {pos.entry_price}")
+        return pos
+
     @timed_operation("雙邊自動進場")
     def run(self, instruction, internal_platform: str, external_platform: str,
             profile: str, sheet_url: str, *,
@@ -1072,6 +1289,7 @@ class AutoEntryWorkflow:
         self._test_delay_expired_role = None
         precheck_started=time.perf_counter()
         self.guard()
+        self._index_entry_gate(instruction,profile)
         execution_symbol=self._effective_test_symbol(instruction.symbol)
         if hasattr(self.port, "set_expected_symbol"):
             self.port.set_expected_symbol(execution_symbol)
@@ -1192,7 +1410,8 @@ class AutoEntryWorkflow:
                 if sync_sl_tp:
                     sl,tp=instruction.estimated_prices(
                         instruction.external_direction,
-                        instruction.external,first.entry_price
+                        instruction.external,
+                        self._external_base(instruction,first.entry_price),
                     )
                     self.port.set_position_sl_tp(second,sl,tp)
                     self.port.verify_position_sl_tp(second,sl,tp)
@@ -1643,7 +1862,9 @@ class AutoEntryWorkflow:
                 sync_started=time.perf_counter()
                 sl,tp=instruction.estimated_prices(
                     instruction.external_direction,
-                    instruction.external,first.entry_price
+                    instruction.external,
+                    self._external_base(instruction,first.entry_price,
+                                        second.entry_price),
                 )
                 timed_call(
                     "場外同步 SL/TP",self.port.set_position_sl_tp,

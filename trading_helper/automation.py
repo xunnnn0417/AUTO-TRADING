@@ -6,12 +6,22 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-from .config import ctrader_mode_for_profile
+from .config import (
+    ctrader_learned, ctrader_learned_key, ctrader_mode_for_profile,
+    set_ctrader_learned,
+)
 from .models import SideValues, TradeInstruction
+from .products import (
+    contract_record, platform_contract, foreign_money_reading, index_currency_block,
+    index_product,
+    learned_contract, lot_for_contract, same_contract, sheet_contract,
+    usd_per_point,
+)
 from .test_mode import active_test_symbol_override, effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .uia_inventory import fresh_controls, ACCOUNT_ID
 from .windows import (
+    MODIFY_RETYPES,
     AutomationError,
     CalibrationMismatchError,
     EmergencyController,
@@ -42,6 +52,44 @@ REQUIRED_POINTS = {
 }
 
 MAX_MT5_QUOTE_SPREAD_RATIO = Decimal("0.01")
+# More lots than this on one cTrader order: an unreadable money row is most
+# likely the platform refusing the size (its per-order maximum).
+LOT_LIMIT_HINT = Decimal("100")
+
+
+def restore_dropped_thousands(bid: Decimal, ask: Decimal):
+    """MT5 shows 「1 646.42」 with the 「1」 in a small font; OCR sometimes
+    drops it on ONE side (seen: Bid 644.44 / Ask 1647.37). When only the
+    thousands are missing, put back the other side's thousands - and only
+    if Bid / Ask are then within 1 % of each other. Returns (bid, ask) or
+    None when nothing is to restore."""
+    def spread_ok(low: Decimal, high: Decimal) -> bool:
+        low, high = min(low, high), max(low, high)
+        return (high - low) / ((high + low) / 2) <= MAX_MT5_QUOTE_SPREAD_RATIO
+
+    if spread_ok(bid, ask):
+        return None
+    bid_short = bid < ask
+    short, long_ = (bid, ask) if bid_short else (ask, bid)
+    if not (0 < short < 1000 <= long_):
+        return None
+    thousands = int(long_) // 1000 * 1000
+    for prefix in (thousands, thousands - 1000):
+        fixed = short + prefix
+        if prefix > 0 and spread_ok(fixed, long_):
+            return (fixed, ask) if bid_short else (bid, fixed)
+    return None
+
+
+def note_quote_quick(text: str) -> None:
+    """Why an MT5 quick quote read failed, kept in diagnostics (tests stub it)."""
+    try:
+        from .config import APP_DIR
+        with open(APP_DIR / "diagnostics" / "mt5-quote-quick.log", "a",
+                  encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%m-%d %H:%M:%S')} {text}\n")
+    except Exception:
+        pass
 
 TRADINGVIEW_REQUIRED_POINTS = [
     "auto_scale_button",
@@ -54,6 +102,11 @@ TRADINGVIEW_REQUIRED_POINTS = [
     "confirm_button",
 ]
 
+
+# Seconds to wait for the MT5 order window after one New order click.
+MT5_ORDER_WINDOW_WAIT = 8.0
+# Pause after MT5 comes to the front, before New order is clicked.
+MT5_FRONT_SETTLE = 0.35
 
 class CTraderDecimalInputSuggestion(AutomationError):
     """Two confirmed truncated decimal writes; let GUI offer opt-in.
@@ -70,6 +123,21 @@ class CTraderDecimalInputSuggestion(AutomationError):
             f"{role_text} cTrader {label}連續兩次輸入小數後只保留整數部分："
             f"預期 {expected}、讀回 {actual}。已停止填寫。"
         )
+
+
+class ContractConverted(AutomationError):
+    """This platform's money per point per lot differs from the sheet's by a
+    clean power of ten. The right one is remembered for this 方案 (and bound
+    account); the lots must be made for it before anything is typed again.
+    Raised before any order click - nothing was sent. The GUI rebuilds the
+    instruction with the platform's lots and fills once more by itself."""
+
+    def __init__(self, message: str, *, role: str, platform: str,
+                 symbol: str, contract: Decimal, sheet_lot, lot):
+        self.role, self.platform, self.symbol = role, platform, symbol
+        self.contract, self.sheet_lot, self.lot = contract, sheet_lot, lot
+        self.fill_request = None
+        super().__init__(message)
 
 
 class PlatformAutomation:
@@ -89,6 +157,173 @@ class PlatformAutomation:
         # Only a successful full-side UI readback can authorize a matching
         # final pre-click SL/TP comparison. A new fill attempt invalidates it.
         self._last_verified_fills: dict[tuple[str, str], dict[str, Any]] = {}
+        # What a cTrader showed on screen for one symbol (its pip, an index's
+        # full name), kept per 方案. The GUI sets learned_callback to store it
+        # on its own thread; without one it goes straight into the config.
+        self.learned_callback: Callable[[dict[str, str]], None] | None = None
+        self._learned_session: dict[tuple[str, str], str] = {}
+        # (platform, role) -> product the platform was switched to by a fill
+        # (shown once with the entry result, then cleared).
+        self.switched_products: dict[tuple[str, str], str] = {}
+        # (platform, role) -> (cTrader window, product its order panel showed
+        # at the last check): gold is not checked twice while unchanged.
+        self.product_seen: dict[tuple[str, str], tuple] = {}
+
+    def _learned_key(self, kind, platform, role, symbol):
+        return (kind, ctrader_learned_key(
+            self.profile_name,
+            self.config.get("sheet", {}).get("spreadsheet_url", ""),
+            platform, role, symbol,
+        ))
+
+    def learned_ctrader(self, kind, platform, role, symbol) -> str:
+        """A pip / full name confirmed on this side's screen before ("")."""
+        key = self._learned_key(kind, platform, role, symbol)
+        if key in self._learned_session:
+            return self._learned_session[key]
+        return ctrader_learned(
+            self.config, self.profile_name, kind, platform, role, symbol
+        )
+
+    def _verified_contract(self, profile, platform, role, symbol) -> Decimal | None:
+        """Money per point per lot checked earlier on this platform, for this
+        方案 / side / symbol and the SAME bound account (else None)."""
+        account = str((profile or {}).get("account_number", {}).get(role, "") or "")
+        return learned_contract(
+            self.learned_ctrader("contract", platform, role, symbol), account)
+
+    def _remember_contract(self, profile, platform, role, symbol, value) -> None:
+        known = self._verified_contract(profile, platform, role, symbol)
+        if known is not None and known == Decimal(str(value)):
+            return
+        account = str((profile or {}).get("account_number", {}).get(role, "") or "")
+        self.learn_ctrader("contract", platform, role, symbol,
+                           contract_record(value, account))
+
+    def _contract_differs(self, *, role, platform, role_text, instruction,
+                          side, measured, size, profile, where) -> None:
+        """The platform's money per point per lot is not the one these lots
+        were made for (a value the platform itself confirmed): remember it
+        and raise ContractConverted - the lots are remade for it and filled
+        again (2026-12-10: adapt, do not stop). Stops only when no lot
+        amount fits (it would be 0 lots or far off the sheet's money)."""
+        symbol = instruction.symbol
+        label = _product_label(symbol)
+        currency = foreign_money_reading(symbol, measured, size)
+        if currency:
+            raise AutomationError(
+                f"{role_text} {platform} {label}{where}每手每點 ${_money_text(measured)}"
+                f"看起來是{currency}金額、不是美元，不能拿來換算；已停止，未送單。"
+            )
+        real = platform_contract(measured, size)
+        if real is None:
+            raise AutomationError(
+                f"{role_text} {platform} {label}{where}讀到的每手每點金額不合理"
+                f"（${_money_text(measured)}），已停止，未送單。"
+            )
+        sheet = sheet_contract(instruction, role)
+        sheet_lot = getattr(instruction, f"{role}_sheet_lot", None) or side.lot
+        lot = lot_for_contract(sheet_lot, sheet, real) if sheet else None
+        if lot is None:
+            raise AutomationError(
+                f"{role_text} {platform} {label} 每手每點是 ${_money_text(real)}"
+                f"（試算表用 ${_money_text(sheet)}），{_plain(sheet_lot)} 手換算後"
+                "會小於 0.01 手或差太多；已停止，未送單。"
+            )
+        self._remember_contract(profile, platform, role, symbol, real)
+        raise ContractConverted(
+            f"{role_text} {platform} {label} 1 手每點是 ${_money_text(real)}，"
+            f"試算表算的是 ${_money_text(sheet)}：手數 {_plain(sheet_lot)} → {_plain(lot)}"
+            "（虧損金額跟試算表一樣），已記在這個方案。",
+            role=role, platform=platform, symbol=str(symbol), contract=real,
+            sheet_lot=sheet_lot, lot=lot,
+        )
+
+    def learn_ctrader(self, kind, platform, role, symbol, value) -> None:
+        self._learned_session[
+            self._learned_key(kind, platform, role, symbol)
+        ] = str(value)
+        callback = self.learned_callback
+        if callback is None:
+            set_ctrader_learned(
+                self.config, self.profile_name, kind, platform, role,
+                symbol, str(value),
+            )
+            return
+        callback({
+            "profile_name": self.profile_name,
+            "sheet_url": self.config.get("sheet", {}).get(
+                "spreadsheet_url", ""
+            ),
+            "kind": kind, "platform": platform, "role": role,
+            "symbol": str(symbol).strip().upper(), "value": str(value),
+        })
+
+    def _mt5_product_ready(self, port, platform, role, main, role_text) -> None:
+        """MT5 opens a new order on the chart in front. An order window left
+        open on another product is closed (like its X: nothing is sent) and
+        this product's chart is brought to the front. No chart for it: stop
+        and ask for one (LAB never opens a chart)."""
+        symbol = port.switch_symbol()
+        label = product_name(symbol)
+        _, wrong = port.wrong_mt5_order_dialogs(platform, role)
+        for dialog in wrong:
+            self.windows.close_dialog(dialog.handle)
+            self.log(f"{role_text} MT5 開著的訂單視窗是別的商品（{dialog.title}），已關掉，沒有下單。")
+        switched = self.windows.mt5_show_chart(
+            main, port.mt5_symbol_matcher(symbol),
+            f"{role_text} MT5 沒有 {label} 的圖表，沒辦法自動切換商品；"
+            f"請先在 MT5 開一個 {label} 圖表（任何週期都可以）。")
+        if switched:
+            self.log(f"{role_text} MT5 已切到 {switched} 圖表，新訂單會用這個商品。")
+            self.switched_products[(platform, role)] = switched
+
+    def _ctrader_product_ready(self, platform, role, window, symbol, role_text) -> str:
+        """The order panel must show this product before anything is typed:
+        "checked" (it did), "switched" (LAB picked it from the panel's
+        product search and its full name then checked), "" (the product
+        check is off). Never touches the chart (one-click buy / sell there)."""
+        from .demo_broker_port import DemoUiBrokerPort, WrongProductError
+        port = DemoUiBrokerPort(self, self.log)
+        port.set_expected_symbol(symbol)
+        target = port.switch_symbol()
+        if not target:
+            return ""
+        if getattr(self, "product_seen", {}).get((platform, role)) == (window.handle, target):
+            # This window showed this product at the last check: no extra
+            # UIA read (about 1 s). The name check at Send still runs; a
+            # wrong product there clears this, so the next fill switches.
+            return "unchanged"
+        controls = port._fresh_form_controls(window)
+        try:
+            port._verify_instrument(platform, role, window, _controls=controls)
+            return "checked"
+        except WrongProductError:
+            pass
+        label = product_name(target)
+        self.log(f"{role_text} cTrader 下單面板不是 {label}，自動切換商品。")
+        failed = AutomationError(
+            f"{role_text} cTrader 自動切換商品沒有成功（搜尋不到 {label}，或切完商品名稱不對）；"
+            f"請在 cTrader 右邊下單面板手動選 {label}。")
+        picked = self.windows.ctrader_pick_symbol(
+            window, port.ctrader_symbol_codes(platform, role, target),
+            near=_symbol_name_box(controls))
+        if not picked:
+            raise failed
+        deadline = time.monotonic() + 2.0
+        while True:   # the panel redraws its name a moment after the pick
+            try:
+                port._verify_instrument(
+                    platform, role, window, _controls=port._fresh_form_controls(window))
+                break
+            except WrongProductError as exc:
+                if time.monotonic() >= deadline:
+                    raise failed from exc
+                time.sleep(0.25)
+        self.learn_ctrader("code", platform, role, target, picked)
+        self.log(f"{role_text} cTrader 已切到 {picked}，商品名稱核對成功。")
+        self.switched_products[(platform, role)] = picked
+        return "switched"
 
     def fill(
         self,
@@ -98,6 +333,10 @@ class PlatformAutomation:
     ) -> None:
         self.emergency.guard()
         self._last_verified_fills.pop((platform, role), None)
+        self.switched_products.pop((platform, role), None)
+        currency_block = index_currency_block(instruction)
+        if currency_block:
+            raise AutomationError(currency_block)
         profile = self.config["platforms"][platform]
         points = profile.get("points", {})
         required=list(REQUIRED_POINTS[platform])
@@ -133,6 +372,14 @@ class PlatformAutomation:
         account_options = {"expected_account": account} if account else {}
         with timed_phase("定位平台主視窗", platform=platform, role=role):
             if _is_ctrader(platform) and isinstance(self.windows, WindowController):
+                # Several cTrader windows: pick the one seen with the bound
+                # account in the last minutes instead of reading every
+                # window's account in the background (3-10 s). The account
+                # is read again, fresh and in front, right below.
+                from .windows import ACCOUNT_HINT_SECONDS, recent_display_account
+                if account:
+                    account_options["known_account"] = (
+                        lambda handle: recent_display_account(handle, ACCOUNT_HINT_SECONDS))
                 window = self.windows.find_calibrated_main(
                     pattern, points["lot_input"], platform=platform, **account_options
                 )
@@ -159,6 +406,9 @@ class PlatformAutomation:
         bound_window = window
         role_text = "場內" if role == "internal" else "場外"
         self.log(f"已找到{role_text} {platform} 視窗：{window.title}")
+        if _is_ctrader(platform) and isinstance(self.windows, WindowController):
+            window = bound_window = self._ctrader_to_front_first(
+                platform, profile, role, window)
         if _is_ctrader(platform):
             with timed_phase("核對cTrader帳號", platform=platform, role=role):
                 self._verify_ctrader_account(platform, profile, role, window)
@@ -177,6 +427,9 @@ class PlatformAutomation:
             from .demo_broker_port import DemoUiBrokerPort
             port = DemoUiBrokerPort(self, self.log)
             port.set_expected_symbol(instruction.symbol)
+            if isinstance(self.windows, WindowController) and port.switch_symbol():
+                with timed_phase("核對MT5圖表商品", platform=platform, role=role):
+                    self._mt5_product_ready(port, platform, role, bound_window, role_text)
             with timed_phase("尋找已開啟的MT5訂單視窗", platform=platform, role=role):
                 _, mt5_order_window = port._form_window(
                     platform, role, allow_absent=True
@@ -192,8 +445,18 @@ class PlatformAutomation:
                         f"{role_text} MT5 新訂單視窗未開啟且尚未校準新訂單按鈕。"
                     )
                 with timed_phase("開啟並確認MT5訂單視窗", platform=platform, role=role):
+                    # Bring MT5 to the front first and give it a moment to
+                    # draw (a just-opened terminal repaints slowly), so the
+                    # New order click never lands while another window still
+                    # shows there.
+                    if isinstance(self.windows, WindowController):
+                        bound_window = self.windows.focus(bound_window)
+                        time.sleep(MT5_FRONT_SETTLE)
                     self.windows.click(bound_window, points["new_order_button"])
-                    deadline = time.monotonic() + 2.5
+                    # A terminal that was just started opens its first order
+                    # window slowly (seen: >2.5 s, warm ~1 s). Only re-read;
+                    # New order is never clicked twice.
+                    deadline = time.monotonic() + MT5_ORDER_WINDOW_WAIT
                     last_error = None
                     while time.monotonic() < deadline:
                         self.emergency.guard()
@@ -218,6 +481,14 @@ class PlatformAutomation:
                             "不以主視窗或過時標題代替，已停止填寫。"
                         ) from last_error
             self.log(f"{role_text} {platform} 訂單視窗：{mt5_order_window.title}")
+            if (isinstance(self.windows, WindowController)
+                    and not active_test_symbol_override()):
+                with timed_phase("唯讀核對MT5商品規格", platform=platform, role=role):
+                    self._check_mt5_symbol_spec(
+                        role_text, window, mt5_order_window, instruction,
+                        getattr(instruction, role), role=role,
+                        platform=platform, profile=profile,
+                    )
         elif should_open_panel and "new_order_button" in points:
             panel_is_open = self.windows.point_window_exists(
                 profile, role, points["lot_input"]
@@ -234,6 +505,7 @@ class PlatformAutomation:
                     profile, role, points["lot_input"], timeout=3.0
                 )
 
+        product_checked = ""   # cTrader: the product checked (and switched) before typing
         side: SideValues = getattr(instruction, role)
         direction = (
             instruction.internal_direction
@@ -249,14 +521,34 @@ class PlatformAutomation:
                     "cTrader 尚未校準"
                     f"{'買入' if direction == 'BUY' else '賣出'}方向按鈕。"
                 )
+            direction_window = self._window_for_point(
+                profile, role, points[direction_point]
+            )
+            # Every calibrated box below sits in cTrader's scrollable order
+            # panel: put it back at the top first (a no-op when it is).
+            panel_to_top = getattr(
+                self.windows, "ctrader_order_panel_to_top", None
+            )
+            if panel_to_top is not None:
+                with timed_phase(
+                    "核對cTrader下單面板位置", platform=platform, role=role
+                ):
+                    if panel_to_top(direction_window, points[direction_point]):
+                        self.log(
+                            f"{role_text} cTrader 右邊下單面板被往下捲了，"
+                            "已自動捲回最上面。"
+                        )
+            if isinstance(self.windows, WindowController):
+                with timed_phase("核對cTrader下單商品", platform=platform, role=role):
+                    product_checked = self._ctrader_product_ready(
+                        platform, role, direction_window, instruction.symbol, role_text)
+                if product_checked == "switched" and panel_to_top is not None:
+                    panel_to_top(direction_window, points[direction_point])
             self.log(
                 f"正在選擇{role_text} cTrader "
                 f"{'買入' if direction == 'BUY' else '賣出'}方向。"
             )
             with timed_phase("選擇cTrader進場方向", platform=platform, role=role):
-                direction_window = self._window_for_point(
-                    profile, role, points[direction_point]
-                )
                 self.windows.click(direction_window, points[direction_point])
         current_price = None
         if _is_mt5(platform):
@@ -265,15 +557,21 @@ class PlatformAutomation:
                 price_window = mt5_order_window or self._window_for_point(
                     profile, role, points[ask_key]
                 )
-                with timed_phase("OCR讀取MT5左右報價", platform=platform, role=role):
-                    current_price = self._read_mt5_quote_pair(
-                        price_window,
-                        points[bid_key],
-                        points[ask_key],
-                        instruction,
-                        direction,
-                        role_text,
-                    )
+                if (isinstance(self.windows, WindowController)
+                        and mt5_order_window is not None):
+                    with timed_phase("MT5 報價唯讀連線", platform=platform, role=role):
+                        current_price = self._mt5_api_quote(
+                            window, mt5_order_window, instruction, direction, role_text)
+                if current_price is None:
+                    with timed_phase("OCR讀取MT5左右報價", platform=platform, role=role):
+                        current_price = self._read_mt5_quote_pair(
+                            price_window,
+                            points[bid_key],
+                            points[ask_key],
+                            instruction,
+                            direction,
+                            role_text,
+                        )
             elif "ask_price" in points:
                 # Compatibility path for non-BTC instructions using profiles
                 # saved before separate Bid/Ask calibration was introduced.
@@ -305,6 +603,19 @@ class PlatformAutomation:
             if _is_ctrader(platform)
             else False
         )
+        # cTrader: how many price units one typed pip is. A pip confirmed on
+        # this side's screen earlier wins; else the input way as before.
+        check_conversion = (
+            _is_ctrader(platform) and not active_test_symbol_override()
+        )
+        default_pip = (
+            instruction.point_size if ctrader_uses_point_size else Decimal(1)
+        )
+        learned_pip = (
+            _positive_decimal(self.learned_ctrader(
+                "pip", platform, role, instruction.symbol
+            )) if check_conversion else None
+        )
         values = self._field_values(
             platform,
             direction,
@@ -312,7 +623,22 @@ class PlatformAutomation:
             instruction,
             current_price,
             ctrader_uses_point_size=ctrader_uses_point_size,
+            ctrader_pip=learned_pip,
         )
+        if (_is_ctrader(platform) and index_product(instruction.symbol) is not None
+                and not product_checked):
+            # The index pip is right only for GooeyTrade's own index: check
+            # the open order's full name BEFORE typing any stop or target
+            # (gold keeps its check at Send only, as before).
+            from .demo_broker_port import DemoUiBrokerPort
+            with timed_phase("核對cTrader指數商品", platform=platform, role=role):
+                index_port = DemoUiBrokerPort(self, self.log)
+                index_port.set_expected_symbol(instruction.symbol)
+                # Same targeted UIA query as the final Send check (fast).
+                index_port._verify_instrument(
+                    platform, role, window,
+                    _controls=index_port._fresh_form_controls(window),
+                )
         if _is_ctrader(platform):
             with timed_phase("確認cTrader止損止盈勾選", platform=platform, role=role):
                 self._ensure_ctrader_risk_fields(profile, role, points)
@@ -334,10 +660,40 @@ class PlatformAutomation:
                     forced_window=mt5_order_window if _is_mt5(platform) else None,
                 )
         with timed_phase("整側欄位讀回核對", platform=platform, role=role):
-            self._verify_filled_side(
-                profile, role, platform, role_text, points, window,
-                mt5_order_window, direction, values,
-            )
+            try:
+                batch = self._verify_filled_side(
+                    profile, role, platform, role_text, points, window,
+                    mt5_order_window, direction, values,
+                )
+            except CTraderDecimalInputSuggestion:
+                # The box dropped the decimals. When the panel shows its own
+                # pip, switch to it automatically (no question, no order);
+                # otherwise ask as before.
+                if not check_conversion:
+                    raise
+                batch = self._ctrader_snapshot_or_none(window, points)
+                pip = self._ctrader_screen_pip(batch)
+                if pip is None:
+                    raise
+                self.log(
+                    f"{role_text} {platform} 止損欄位不收這種小數；平台上 1 pip＝"
+                    f"{_plain(pip)} 價格，自動改用這個換算重填 SL/TP。"
+                )
+                values, batch = self._ctrader_refill_with_pip(
+                    profile, role, platform, role_text, points, window,
+                    direction, side, instruction, pip,
+                )
+        if check_conversion:
+            with timed_phase("核對cTrader換算與金額", platform=platform, role=role):
+                values, batch = self._ctrader_check_conversion(
+                    profile, role, platform, role_text, points, window,
+                    direction, side, instruction, values, batch,
+                    assumed_pip=(
+                        _positive_decimal(_ctrader_typed_pip(values, side))
+                        or learned_pip or default_pip
+                    ),
+                    default_pip=default_pip,
+                )
         verified_values = {
             key: self._normalize_numeric_input(value)
             for key, _label, value in values
@@ -404,7 +760,7 @@ class PlatformAutomation:
         mt5_order_window,
         direction: str,
         values: list[tuple[str,str,str]],
-    ) -> None:
+    ) -> dict[str, Any] | None:
         """Verify each side AFTER all initial writes, then repair mismatches.
 
         Each field is written at most THREE times TOTAL (initial + two
@@ -517,7 +873,7 @@ class PlatformAutomation:
                     + ("，方向與 SL/TP 勾選狀態正常"
                        if _is_ctrader(platform) else "")
                 )
-                return
+                return batch
             # Repair just ONE wrong field then reread the ENTIRE side: a
             # platform may recompute another field when this one changes.
             point_name,label,value,readback=mismatches[0]
@@ -526,6 +882,8 @@ class PlatformAutomation:
                 platform == "cTrader"
                 and ctrader_mode_for_profile(self.config, self.profile_name)
                     == "native"
+                and (self.config["platforms"].get(platform, {}).get("launch", {})
+                     .get(role) or {}).get("kind") != "broker"
                 and point_name in ("sl_input", "tp_input")
                 and count >= 2
             ):
@@ -633,6 +991,13 @@ class PlatformAutomation:
                     raise AutomationError(
                         f"左右報價無效（Bid {bid}、Ask {ask}）"
                     )
+                restored = restore_dropped_thousands(bid, ask)
+                if restored is not None:
+                    note_quote_quick(f"第{attempt + 1}輪 補回千位數：Bid {bid}→{restored[0]}、"
+                                     f"Ask {ask}→{restored[1]}")
+                    self.log(f"{role_text} MT5 報價有一邊少讀了千位數（Bid {bid}／Ask {ask}），"
+                             f"已依另一邊補回：Bid {restored[0]}／Ask {restored[1]}。")
+                    bid, ask = restored
                 if bid > ask:
                     inverted_mid = (bid + ask) / Decimal("2")
                     inverted_spread_ratio = (bid - ask) / inverted_mid
@@ -660,6 +1025,12 @@ class PlatformAutomation:
                 break
             except (AutomationError, InvalidOperation, TypeError, ValueError) as exc:
                 last_error = exc
+                # Why the quick read failed (shown in 操作紀錄): tells whether
+                # the slow full OCR came from cut digits, a wrong spot, ...
+                self.log(f"{role_text} MT5 報價快速讀取第{attempt + 1}輪沒過："
+                         f"Bid {bid}、Ask {ask}；{exc}")
+                # also kept on disk, so the slow cases can be studied
+                note_quote_quick(f"第{attempt + 1}輪 Bid {bid!r} Ask {ask!r}：{exc}")
                 candidate_reader = getattr(
                     self.windows, "read_number_candidates", None
                 )
@@ -738,6 +1109,46 @@ class PlatformAutomation:
         price_key = self._mt5_price_point(role_text, direction)
         return ask if price_key == "ask_price_right" else bid
 
+    def _mt5_api_quote(self, main_window, order_window, instruction,
+                       direction, role_text):
+        """Bid / Ask straight from the bound MT5 terminal's read-only
+        connection: about 10 ms instead of 1.5-3 s of OCR, and no misread
+        digits. Same checks as the OCR pair. None when it cannot be read:
+        the OCR runs as before."""
+        from .mt5_native_readonly import read_mt5_quote, terminal_path_for_window
+        symbol = effective_test_symbol(instruction.symbol).strip().upper()
+        try:
+            match = re.search(
+                r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
+                str(getattr(main_window, "title", "") or ""),
+            )
+            if not match:
+                raise AutomationError("主視窗標題看不到帳號")
+            names = _mt5_symbol_candidates(getattr(order_window, "title", ""), symbol)
+            if not names:
+                raise AutomationError("訂單視窗標題看不到商品代碼")
+            name, bid, ask = read_mt5_quote(
+                terminal_path_for_window(main_window),
+                match.group(1), match.group(2).strip(), names,
+            )
+            if ask < bid:
+                raise AutomationError(f"Bid {bid} 高於 Ask {ask}")
+            spread = ask - bid
+            if spread / ((ask + bid) / Decimal("2")) > MAX_MT5_QUOTE_SPREAD_RATIO:
+                raise AutomationError(f"Bid／Ask 價差超過 1%（{bid}／{ask}）")
+            if active_test_symbol_override() == symbol and bid < Decimal("1000"):
+                raise AutomationError(f"{symbol} 報價低於 LAB 測試下限 1000（{bid}／{ask}）")
+        except Exception as exc:
+            self.log(f"{role_text} MT5 報價沒有從唯讀連線讀到（{exc}），改用畫面辨識。")
+            return None
+        self.log(f"已讀取{role_text} MT5 報價（唯讀連線 {name}）：Bid {bid}／Ask {ask}，"
+                 f"價差 {spread}。")
+        # Kept for the index price-gap at sync (its own spread is taken off).
+        self.__dict__.setdefault("last_mt5_quotes", {})[
+            "external" if "外" in str(role_text) else "internal"] = (bid, ask, time.time())
+        price_key = self._mt5_price_point(role_text, direction)
+        return ask if price_key == "ask_price_right" else bid
+
     @staticmethod
     def _allow_sheet_price_fallback(symbol: str) -> bool:
         original=str(symbol or "").strip().upper()
@@ -789,6 +1200,34 @@ class PlatformAutomation:
             else:
                 self.log(f"cTrader {label}原本未勾選，已打開。")
 
+    def _ctrader_to_front_first(self, platform, profile, role, window):
+        """cTrader answers screen reads several times slower while it is in
+        the background (seen: account 2-9 s behind, 0.3 s in front). When
+        this window showed the bound account moments ago, bring it to the
+        front BEFORE the fresh account check / tab switch; a wrong account
+        seen lately stops here without touching the window. Nothing known
+        lately: the old order (check first) is kept."""
+        from .demo_broker_port import recent_ctrader
+        expected = "".join(re.findall(r"\d+", str(
+            profile.get("account_number", {}).get(role, "")).strip()))
+        recent = recent_ctrader(getattr(window, "handle", None), "account")
+        if not recent or not expected:
+            return window
+        if recent != expected:
+            role_text = "場內" if role == "internal" else "場外"
+            raise AutomationError(
+                f"{role_text} cTrader 帳號不符：目前偵測到 {recent}，"
+                f"綁定帳號是 {expected}。請更改{role_text}帳號。"
+            )
+        self.emergency.guard()
+        try:
+            with timed_phase("cTrader 先切到前景", platform=platform, role=role):
+                return self.windows.focus(window)
+        except AutomationError as exc:
+            # Not in front: the steps below still work, only slower.
+            self.log(f"cTrader 沒有先切到前景（{exc}），照原本順序繼續。")
+            return window
+
     def _verify_ctrader_account(
         self,
         platform: str,
@@ -823,6 +1262,10 @@ class PlatformAutomation:
             detected = self.windows.read_account_number(
                 window, point, expected_digits=expected_digits
             )
+        from .demo_broker_port import remember_ctrader
+        # Remembered even when it is not the bound one: the next fill then
+        # knows this window shows another account and picks the right one.
+        remember_ctrader(getattr(window, "handle", None), account=detected)
         if detected != expected_digits:
             raise AutomationError(
                 f"{role_text} cTrader 帳號不符：目前偵測到 {detected}，"
@@ -933,9 +1376,15 @@ class PlatformAutomation:
         base_price: Decimal | None = None,
         *,
         ctrader_uses_point_size: bool = False,
+        ctrader_pip: Decimal | None = None,
     ) -> list[tuple[str, str, str]]:
         if _is_ctrader(platform):
-            if ctrader_uses_point_size:
+            # An index on any cTrader is checked AFTER typing: the panel's own
+            # price rows show its pip (see _ctrader_check_conversion).
+            if ctrader_pip is not None:
+                sl_value = side.sl_points / ctrader_pip
+                tp_value = side.tp_points / ctrader_pip
+            elif ctrader_uses_point_size:
                 sl_value = side.sl_points / instruction.point_size
                 tp_value = side.tp_points / instruction.point_size
             else:
@@ -1126,6 +1575,20 @@ class PlatformAutomation:
             self.windows.wait(0.35)
             self.log(f"TradingView 已新增{label}價格鬧鐘：{text}")
 
+    def _index_base(self, instruction, entry_price):
+        """同步 by hand: an index's 場外 SL / TP move by the two brokers' gap
+        measured at this entry (within the last hour); gold as always."""
+        from .products import INDEX_OFFSET_REUSE_SECONDS, index_product
+        if index_product(getattr(instruction, "symbol", "")) is None:
+            return entry_price
+        saved = (self.__dict__.get("index_offsets") or {}).get(
+            str(instruction.symbol).upper())
+        if saved is None or time.time() - saved[1] > INDEX_OFFSET_REUSE_SECONDS:
+            self.log("指數兩家價差沒有最近的紀錄；場外 SL/TP 照場內成交價計算。")
+            return entry_price
+        self.log(f"指數兩家價差：用進場時量到的 {saved[0]:+.2f} 點移動場外 SL/TP。")
+        return Decimal(str(entry_price)) + saved[0]
+
     def sync_external_sl_tp(
         self,
         instruction: TradeInstruction,
@@ -1147,7 +1610,7 @@ class PlatformAutomation:
         sl_price, tp_price = instruction.estimated_prices(
             instruction.external_direction,
             instruction.external,
-            entry_price,
+            self._index_base(instruction, entry_price),
         )
         profile = self.config["platforms"][external_platform]
         points = profile.get("points", {})
@@ -1432,6 +1895,20 @@ class PlatformAutomation:
                     platform=external_platform, role="external",
                 )
                 actual = self._normalize_numeric_input(raw, Decimal(value))
+                for _ in range(MODIFY_RETYPES):
+                    if actual == Decimal(value):
+                        break
+                    # Nothing is sent before it reads back right: fill again.
+                    self.log(f"場外{label}讀回 {raw}，應為 {value}；重新輸入。")
+                    self.windows.wait(0.3)
+                    timed_call(
+                        "改單價格重新輸入", self.windows.click_and_type,
+                        modify_window, operation_points[point_name], value,
+                        platform=external_platform, role="external",
+                    )
+                    raw = self.windows.read_edit_value(
+                        modify_window, operation_points[point_name])
+                    actual = self._normalize_numeric_input(raw, Decimal(value))
                 if actual != Decimal(value):
                     self.emergency.guard()
                     self.windows.press(modify_window, "esc")
@@ -1457,6 +1934,7 @@ class PlatformAutomation:
                     platform=external_platform,role="external",
                 )
                 return None
+            unclosed = None
             try:
                 timed_call(
                     "等待場外修改完成", self.windows.wait_for_active_window_change,
@@ -1464,10 +1942,25 @@ class PlatformAutomation:
                     platform=external_platform, role="external",
                 )
             except AutomationError as exc:
+                unclosed = exc
+            if self._ctrader_modify_left_open(modify_window):
+                # cTrader can keep its edit window open after the change was
+                # applied. Close it with ESC only once the position list
+                # shows the new SL/TP (otherwise ESC could drop the change).
+                if not self._position_shows_sl_tp(
+                        external_platform, instruction, sl_price, tp_price):
+                    raise AutomationError(
+                        f"已按場外 {external_platform} 修改送出，但修改視窗仍未關閉，"
+                        "持倉列也還看不到新的止盈止損；結果不明，請先核對持倉列，不要重複送出。"
+                    ) from unclosed
+                self.emergency.guard()
+                self.windows.press(modify_window, "esc")
+                self.log(f"場外 {external_platform} 持倉列已是新的止盈止損，已關閉留下的修改視窗。")
+            elif unclosed is not None:
                 raise AutomationError(
                     f"已按場外 {external_platform} 修改送出，但修改視窗仍未關閉；"
                     "結果不明，請先核對持倉列，不要重複送出。"
-                ) from exc
+                ) from unclosed
             self.log(
                 f"場外 {external_platform} 持倉止盈止損已送出；"
                 "修改視窗已關閉，請核對持倉列。"
@@ -1488,6 +1981,35 @@ class PlatformAutomation:
             f"止盈 {_plain(instruction.external.tp_points)} 點。"
         )
         return None
+
+    def _ctrader_modify_left_open(self, modify_window) -> bool:
+        """True when the exact edit window is still there after confirm."""
+        if not isinstance(self.windows, WindowController):
+            return False
+        try:
+            return any(w.handle == modify_window.handle for w in self.windows.list_windows())
+        except Exception:
+            return False
+
+    def _position_shows_sl_tp(self, platform, instruction, sl_price, tp_price) -> bool:
+        """Read-only: the one 場外 position already shows the new SL/TP."""
+        from .demo_broker_port import DemoUiBrokerPort
+        port = DemoUiBrokerPort(self, self.log)
+        target = (instruction.format_price(sl_price), instruction.format_price(tp_price))
+        deadline = time.monotonic() + 6.0
+        while True:
+            self.emergency.guard()
+            try:
+                positions = port.snapshot_positions(platform, "external")
+            except AutomationError:
+                positions = ()
+            if (len(positions) == 1 and positions[0].sl is not None and positions[0].tp is not None
+                    and (instruction.format_price(positions[0].sl),
+                         instruction.format_price(positions[0].tp)) == target):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.25)
 
     def _activate_mt5_trade_tab(
         self,
@@ -1671,6 +2193,263 @@ class PlatformAutomation:
             value,
         )
 
+    def _ctrader_snapshot_or_none(self, window, points):
+        """One extra READ-ONLY panel read; None when it cannot be taken."""
+        if not hasattr(self.windows, "read_fill_snapshot"):
+            return None
+        try:
+            return self.windows.read_fill_snapshot(window, points, ctrader=True)
+        except AutomationError:
+            return None
+
+    def _ctrader_screen_pip(self, batch) -> Decimal | None:
+        """The panel's own pip: SL-to-TP price gap / (SL pips + TP pips).
+
+        None when the rows under the SL / TP boxes are not readable. A gap
+        that fits no 0.0001 ... 100 pip stops instead of guessing.
+        """
+        rows = (batch or {}).get("risk_rows") if isinstance(batch, dict) else None
+        if not rows:
+            return None
+        try:
+            values = batch["values"]
+            pips = (abs(self._normalize_numeric_input(values["sl_input"]))
+                    + abs(self._normalize_numeric_input(values["tp_input"])))
+            gap = abs(self._normalize_numeric_input(rows["tp_price"])
+                      - self._normalize_numeric_input(rows["sl_price"]))
+        except (AutomationError, KeyError, TypeError):
+            return None
+        if pips <= 0 or gap <= 0:
+            return None
+        raw = gap / pips
+        for exponent in range(-5, 3):
+            pip = Decimal(1).scaleb(exponent)
+            if abs(raw / pip - 1) <= Decimal("0.2"):
+                return pip
+        raise AutomationError(
+            f"cTrader 止損換算看不懂：每 1 pip 約 {raw:.6g} 價格，"
+            "不是常見的 0.01／0.1／1；已停止，未送單。"
+        )
+
+    def _ctrader_refill_with_pip(
+        self, profile, role, platform, role_text, points, window,
+        direction, side, instruction, pip,
+    ):
+        """Retype ONLY SL / TP with this pip and verify the whole side again."""
+        values = self._field_values(
+            platform, direction, side, instruction, None, ctrader_pip=pip,
+        )
+        for point_name, label, value in values:
+            if point_name == "lot_input":
+                continue
+            with timed_phase(f"重填欄位－{label}", platform=platform, role=role):
+                self._fill_field(
+                    profile, role, points, role_text, platform,
+                    point_name, label, value,
+                )
+        batch = self._verify_filled_side(
+            profile, role, platform, role_text, points, window, None,
+            direction, values,
+        )
+        return values, batch
+
+    def _ctrader_check_conversion(
+        self, profile, role, platform, role_text, points, window,
+        direction, side, instruction, values, batch, *,
+        assumed_pip, default_pip,
+    ):
+        """After the typed numbers read back right: do they also MEAN the
+        right distance and money on this cTrader? Fix the pip once by itself
+        (remembered per 方案); stop on a money mismatch. Never sends."""
+        index = index_product(instruction.symbol)
+        pip = self._ctrader_screen_pip(batch)
+        if pip is None:
+            if index is not None and side.lot > LOT_LIMIT_HINT:
+                # Seen 2026-12-08: IC cTrader 日經 ¥1 per point needed 335
+                # lots; the panel then shows no money row at all.
+                raise AutomationError(
+                    f"{role_text} {platform} 讀不到止損下面的價格／金額列；"
+                    f"這次 {index.label} 要 {_plain(side.lot)} 手，很可能超過這個平台的單筆上限"
+                    f"（平台不接受），已停止，未送單。這個方案的 {index.label} 不適合進場。"
+                )
+            if index is not None:
+                raise AutomationError(
+                    f"{role_text} {platform} 讀不到止損下面的價格／金額列，"
+                    f"無法確認 {index.label} 的換算；已停止，未送單。"
+                )
+            size = usd_per_point(instruction, role) or _contract_size(instruction.symbol)
+            known = self._verified_contract(profile, platform, role, instruction.symbol)
+            if known is None or size is None or not same_contract(known, size):
+                raise AutomationError(
+                    f"{role_text} {platform} 讀不到止損下面的價格／金額列；這個帳戶的"
+                    f"{_product_label(instruction.symbol)}還沒核對過 1 pip 和每手金額，"
+                    "第一次一定要核對才填，已停止，未送單。"
+                    "請確認 cTrader 下單面板止損欄下方有顯示價格和金額。"
+                )
+            self.log(
+                f"{role_text} {platform} 讀不到止損下面的價格列；這個帳戶的"
+                f"{_product_label(instruction.symbol)}規格之前核對過，照原本方式。"
+            )
+            return values, batch
+        if pip != assumed_pip:
+            self.log(
+                f"{role_text} {platform} 止損換算不對：這個平台 1 pip＝"
+                f"{_plain(pip)} 價格（原本用 {_plain(assumed_pip)}），"
+                f"自動改用 {_plain(pip)} 重填 SL/TP。"
+            )
+            values, batch = self._ctrader_refill_with_pip(
+                profile, role, platform, role_text, points, window,
+                direction, side, instruction, pip,
+            )
+            if self._ctrader_screen_pip(batch) != pip:
+                raise AutomationError(
+                    f"{role_text} {platform} 改用新換算重填後仍對不上，"
+                    "已停止，未送單。"
+                )
+        stored = _positive_decimal(
+            self.learned_ctrader("pip", platform, role, instruction.symbol)
+        )
+        if (stored != pip) and (stored is not None or pip != default_pip):
+            self.learn_ctrader("pip", platform, role, instruction.symbol,
+                               _plain(pip))
+            self.log(
+                f"{role_text} {platform} {instruction.symbol} 1 pip＝"
+                f"{_plain(pip)} 價格，已記到這個方案，下次直接用。"
+            )
+        self._ctrader_money_check(platform, role_text, side, instruction, batch,
+                                  role=role, profile=profile)
+        return values, batch
+
+    def _ctrader_money_check(self, platform, role_text, side, instruction, batch,
+                             *, role="", profile=None):
+        """The panel's SL money must be distance x lots x contract (±5%).
+        The contract is what these lots were made for: the platform's own
+        when LAB converted them, else the sheet's (B43 / B51), else the
+        built-in one (gold 100). A clean power-of-ten difference is
+        remembered and raises ContractConverted; any other difference stops.
+        Not readable: allowed only when this account's contract for this
+        symbol was checked before - the first time always has to be."""
+        size = usd_per_point(instruction, role) or _contract_size(instruction.symbol)
+        if size is None:
+            return
+        label = _product_label(instruction.symbol)
+        rows = batch.get("risk_rows") or {}
+        account = _account_money(batch.get("account_text"))
+        money = percent = None
+        try:
+            money = abs(self._normalize_numeric_input(rows["sl_money"]))
+            percent = abs(self._normalize_numeric_input(rows["sl_percent"]))
+        except (AutomationError, KeyError, TypeError):
+            money = None
+        if account is not None and not account[0]:
+            raise AutomationError(
+                f"{role_text} {platform} 帳戶不是美元，試算表的金額沒辦法核對，"
+                "已停止，未送單。"
+            )
+        problem = ""
+        if account is None or money is None:
+            problem = "讀不到美元帳戶的止損金額"
+        # The % box must agree with money / balance; otherwise the boxes are
+        # not where expected - never trust a layout guess.
+        elif abs(percent - money / account[1] * 100) > max(
+            Decimal("0.02"), percent * Decimal("0.15")
+        ):
+            problem = "止損金額列無法確定"
+        if problem:
+            known = self._verified_contract(profile, platform, role, instruction.symbol)
+            if known is None or not same_contract(known, size):
+                raise AutomationError(
+                    f"{role_text} {platform} {problem}；這個帳戶的{label}還沒核對過"
+                    "每手金額，第一次一定要核對才填，已停止，未送單。"
+                    "請確認 cTrader 下單面板止損欄下方有顯示價格、金額和 %。"
+                )
+            self.log(
+                f"{role_text} {platform} {problem}；這個帳戶的{label}每手金額"
+                "之前核對過，這次沒有另外核對。"
+            )
+            return
+        distance = abs(side.sl_points)
+        expected = distance * size * side.lot
+        if abs(money - expected) > max(Decimal(1), expected * Decimal("0.05")):
+            if distance <= 0 or side.lot <= 0:
+                raise AutomationError(
+                    f"{role_text} {platform} 止損金額不符：預期約 ${expected:,.2f}，"
+                    f"平台顯示 ${money:,.2f}；已停止，未送單。"
+                )
+            self._contract_differs(
+                role=role, platform=platform, role_text=role_text,
+                instruction=instruction, side=side,
+                measured=money / (distance * side.lot), size=size,
+                profile=profile,
+                where=f" 止損金額不符：平台顯示 ${money:,.2f}（{_plain(side.lot)} 手），",
+            )
+        self._remember_contract(profile, platform, role, instruction.symbol, size)
+        self.log(
+            f"{role_text} {platform} 止損金額核對通過：約 ${money:,.2f}。"
+        )
+
+    def _check_mt5_symbol_spec(
+        self, role_text, main_window, order_window, instruction, side, *, role="",
+        platform="MT5", profile=None,
+    ) -> None:
+        """READ-ONLY MT5 symbol spec (money per point, lot step / min / max)
+        before any value is typed. A clean power-of-ten contract difference
+        raises ContractConverted (lots remade, filled again); anything else
+        wrong stops. Unreadable: allowed only when this account's contract for
+        this symbol was checked before - the first time always has to be."""
+        from .mt5_native_readonly import (
+            _USD_LIKE, mt5_spec_problem, read_mt5_symbol_spec, terminal_path_for_window,
+        )
+        contract = usd_per_point(instruction, role) or _contract_size(instruction.symbol)
+        label = _product_label(instruction.symbol)
+        try:
+            match = re.search(
+                r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
+                str(main_window.title or ""),
+            )
+            if not match:
+                raise AutomationError("主視窗標題看不到帳號")
+            names = _mt5_symbol_candidates(
+                getattr(order_window, "title", ""), instruction.symbol
+            )
+            if not names:
+                raise AutomationError("訂單視窗標題看不到商品代碼")
+            spec = read_mt5_symbol_spec(
+                terminal_path_for_window(main_window),
+                match.group(1), match.group(2).strip(), names,
+            )
+        except Exception as exc:
+            known = self._verified_contract(profile, platform, role, instruction.symbol)
+            if known is None or contract is None or not same_contract(known, contract):
+                raise AutomationError(
+                    f"{role_text} MT5 商品規格讀不到（{exc}）；這個帳戶的{label}"
+                    "還沒核對過規格，第一次一定要核對才填，已停止，未送單。"
+                ) from exc
+            self.log(f"{role_text} MT5 商品規格讀不到（{exc}）；這個帳戶的{label}"
+                     "規格之前核對過，這次沒有另外核對。")
+            return
+        if contract is not None:
+            if spec.get("currency") not in _USD_LIKE:
+                raise AutomationError(
+                    f"{role_text} MT5 帳戶幣別是 {spec.get('currency') or '未知'}，"
+                    "試算表的美元金額沒辦法核對，已停止，未送單。"
+                )
+            if spec["tick_size"] <= 0 or spec["tick_value"] <= 0:
+                raise AutomationError(
+                    f"{role_text} MT5 {spec['name']} 讀不到每點金額，已停止，未送單。")
+            per_point = spec["tick_value"] / spec["tick_size"]
+            if not same_contract(per_point, contract):
+                self._contract_differs(
+                    role=role, platform=platform, role_text=role_text,
+                    instruction=instruction, side=side, measured=per_point,
+                    size=contract, profile=profile, where=f"（MT5 {spec['name']}）",
+                )
+        problem = mt5_spec_problem(spec, lot=side.lot, contract=contract)
+        if problem:
+            raise AutomationError(f"{role_text} {problem}已停止，未送單。")
+        if contract is not None:
+            self._remember_contract(profile, platform, role, instruction.symbol, contract)
+
     def _ctrader_uses_point_size(
         self,
         platform: str,
@@ -1679,6 +2458,9 @@ class PlatformAutomation:
         points: dict[str, dict[str, Any]],
     ) -> bool:
         if platform == "GooeyTrade":
+            return True
+        # 券商版 cTrader (bound window started from e.g. GooeyTrade cTrader).
+        if (profile.get("launch", {}).get(role) or {}).get("kind") == "broker":
             return True
         if platform == "cTrader" and ctrader_mode_for_profile(
             self.config, self.profile_name
@@ -1692,6 +2474,101 @@ def _plain(value: Decimal) -> str:
     if "." not in text:
         return text
     return text.rstrip("0").rstrip(".")
+
+
+def _positive_decimal(value) -> Decimal | None:
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+def _ctrader_typed_pip(values, side) -> Decimal | None:
+    """The pip the typed SL stands for (sl points / typed pips), if any."""
+    for key, _label, value in values:
+        if key != "sl_input":
+            continue
+        try:
+            typed = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            return None
+        if typed == 0 or side.sl_points == 0:
+            return None
+        return abs(side.sl_points / typed)
+    return None
+
+
+_USD_MARKS = ("$", "US$", "USD")
+
+
+def _contract_size(symbol) -> Decimal | None:
+    from .random_targets import contract_size
+    return contract_size(symbol)
+
+
+def _product_label(symbol) -> str:
+    index = index_product(symbol)
+    return index.label if index is not None else "黃金"
+
+
+def _money_text(value) -> str:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return str(value)
+    if number >= 1:
+        return f"{number:,.2f}".rstrip("0").rstrip(".")
+    return format(number.normalize(), "f")
+
+
+def _account_money(text) -> tuple[bool, Decimal] | None:
+    """cTrader account line "$ 48 894.19 · 1:30" -> (is USD, balance).
+    Lark cTrader 5.10 (2026-12-10) writes "$\u00a053\u00a0473.45 \u2022 1:30":
+    any dot / bullet separates the leverage."""
+    part = re.split(r"[\u00b7\u2022\u2219\u22c5|]", str(text or ""))[0].strip()
+    if not part:
+        return None
+    mark = "".join(
+        ch for ch in part
+        if not (ch.isdigit() or ch in " .,\u00a0\u202f'-\u2212")
+    )
+    digits = "".join(
+        ch for ch in part
+        if ch.isdigit() or ch in ".,"
+    )
+    if "," in digits and "." in digits:
+        digits = digits.replace(",", "")
+    elif "," in digits:
+        digits = digits.replace(",", ".")
+    balance = _positive_decimal(digits)
+    if balance is None:
+        return None
+    return mark.upper() in _USD_MARKS, balance
+
+
+def _mt5_symbol_candidates(title, symbol) -> list[str]:
+    """MT5 codes in the order window title that stand for this symbol."""
+    wanted = str(symbol or "").strip().upper()
+    index = index_product(wanted)
+    found = []
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+_#-]*", str(title or "")):
+        upper = token.upper()
+        if token[:3] != upper[:3] and (index is None or index_product(upper) is not index):
+            # a description word ("Gold vs US Dollar"), not a code - but
+            # Bybit writes the Nikkei code itself in mixed case (Nikkei225).
+            continue
+        if wanted in ("GOLD", "XAUUSD"):
+            ok = upper == "GOLD" or upper.startswith("XAUUSD")
+        elif index is not None:
+            ok = index_product(upper) is index
+        else:
+            ok = upper == wanted or any(
+                upper.startswith(wanted + s) for s in (".", "+", "-", "_")
+            )
+        if ok and token not in found:
+            found.append(token)
+    return found
 
 
 def _decimal_close(
@@ -1712,3 +2589,41 @@ def _is_mt5(platform: str) -> bool:
 
 def _uses_position_modify_flow(platform: str) -> bool:
     return _is_mt5(platform) or _is_ctrader(platform)
+
+
+def product_name(symbol) -> str:
+    """How LAB names a product to the user (日經 225, 黃金)."""
+    symbol = str(symbol or "").strip().upper()
+    index = index_product(symbol)
+    if index is not None:
+        return index.label
+    return {"XAUUSD": "黃金", "GOLD": "黃金", "XAGUSD": "白銀", "SILVER": "白銀"}.get(symbol, symbol)
+
+
+def _symbol_name_box(controls):
+    """cTrader order panel's product name box among fresh controls (or None)."""
+    for item in controls or ():
+        try:
+            if (str(item.element_info.automation_id).endswith(
+                    "SymbolQuickInfoTemplates__TextBlock_Description_AId")
+                    and item.is_visible()):
+                return item
+        except Exception:
+            continue
+    return None
+
+
+def switched_products_line(switched: dict, platforms: dict) -> str:
+    """One line for the entry result: which platform LAB switched, to what."""
+    parts = []
+    for role, side in (("internal", "場內"), ("external", "場外")):
+        platform = platforms.get(role, "")
+        code = switched.get((platform, role))
+        if code:
+            parts.append((f"{side} {platform}", code))
+    if not parts:
+        return ""
+    if len({code for _, code in parts}) == 1:
+        names = "、".join(name for name, _ in parts)
+        return f"已自動切換商品：{names} {'都' if len(parts) > 1 else ''}改成 {parts[0][1]}"
+    return "已自動切換商品：" + "、".join(f"{name} 改成 {code}" for name, code in parts)

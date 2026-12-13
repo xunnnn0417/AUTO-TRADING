@@ -452,7 +452,16 @@ class MobileDesktopAdapterTests(unittest.TestCase):
         local.show()
         self.qtapp.processEvents()
         try:
-            self.assertIsNone(self.controller._dialog_snapshot())
+            # Shown on the phone (2026-12-08: every waiting window is), but
+            # only as 「要在電腦完成」: no button the phone could press.
+            descriptor = self.controller._dialog_snapshot()
+            self.assertTrue(descriptor["desktop_required"])
+            self.assertEqual(descriptor["buttons"], [])
+            self.controller._command(self.device, dict(
+                id=secrets.token_hex(12), action="dialog",
+                args={"dialog": descriptor["id"], "button": "x", "checks": {}}))
+            self.assertEqual(self.replies[-1]["type"], "rejected")
+            self.assertTrue(local.isVisible())
         finally:
             local.reject()
 
@@ -603,6 +612,24 @@ class MobileDesktopAdapterTests(unittest.TestCase):
         self.controller._finish()
         self.assertTrue(self.controller.store.latest(self.device)['result']['popup_required'])
 
+    def test_phone_close_both_record_follows_each_side_result(self):
+        # Record only: no close runs here (the result text is handed in).
+        def run(text):
+            self.command('refresh_news')
+            self.controller.active['action'] = 'close_both'
+            self.controller._close_result(text)
+            self.controller.last_busy = 0
+            self.controller._finish()
+            return self.controller.store.latest(self.device)
+        failed = run('場內 cTrader：沒有完成——平台視窗重試後仍無法取得焦點，已停止。\n'
+                     '場外 MT5：沒有完成——平台視窗重試後仍無法取得焦點，已停止。')
+        self.assertEqual(failed['status'], 'needs_review')
+        self.assertIn('場內未執行', failed['result']['message'])
+        self.assertNotIn('操作流程已完成', failed['result']['message'])
+        self.assertFalse(failed['result']['popup_required'])   # result box is already on the phone
+        done = run('場內 cTrader：已平倉，並確認無剩餘持倉。\n場外 MT5：無持倉，已略過。')
+        self.assertEqual(done['status'], 'completed')
+
     def test_phone_settings_show_fixed_setup_and_only_offer_revoke_after_selection(self):
         from PySide6.QtWidgets import QListWidget, QPushButton, QGroupBox
         self.controller.show_settings()
@@ -667,7 +694,10 @@ class MobileDesktopAdapterTests(unittest.TestCase):
                            CalendarEvent(now+timedelta(hours=1), 'USD', 'near')]
         calendar.news = [Announcement(now, '來源', '金價曾反彈1%'),
                          Announcement(now, '來源', '美軍襲擊中東基地', '來源提供的事件內容')]
-        items = self.controller.snapshot()['news']
+        # Holiday / expiry rows depend on today's date; this test is about the bounds.
+        with patch('trading_helper.calendar_events.holiday_events', return_value=[]), \
+                patch('trading_helper.calendar_events.index_expiry_events', return_value=[]):
+            items = self.controller.snapshot()['news']
         self.assertEqual([item['title'] for item in items if item['scheduled']], ['near', 'later'])
         self.assertEqual([item['title'] for item in items if not item['scheduled']], ['美軍襲擊中東基地'])
         self.assertEqual(items[-1]['details'], '來源提供的事件內容')
@@ -695,3 +725,9 @@ class PipPageTests(unittest.TestCase):
         self.assertIn('"x-safari-"+pipUrl()', js0)   # home-screen app: open the page in Safari
         js = ASSETS["/app.js"][1]
         self.assertIn('location.pathname==="/pip"', js)
+
+
+class PipCardSyncTests(unittest.TestCase):
+    def test_leaving_pip_does_not_hide_the_closed_card(self):
+        from trading_helper import remote_mobile
+        self.assertNotIn("pip.dismissed", remote_mobile.JS)   # PiP follows the shared card rule

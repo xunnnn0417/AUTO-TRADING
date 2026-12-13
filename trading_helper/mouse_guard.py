@@ -2,7 +2,9 @@
 
 Only physical mouse events are swallowed. A physical right-click during the
 guard stops the task like Escape and its context-menu click is consumed.
-Injected automation and all keyboard input remain available. The Windows hook
+Injected automation and all keyboard input remain available - except, once the
+first order was clicked (emergency.committed), a physical Escape: the entry is
+no longer stoppable and Escape would close the broker's order window. The Windows hook
 is released on every exit or error, with a hard watchdog.
 No input suppression occurs merely by importing this module.
 """
@@ -15,6 +17,10 @@ from ctypes import wintypes
 from .windows import AutomationError
 
 _WH_MOUSE_LL = 14
+_WH_KEYBOARD_LL = 13
+_WM_BLOCK_ESCAPE = 0x8000 + 1   # WM_APP + 1, to the hook thread
+_VK_ESCAPE = 0x1B
+_LLKHF_INJECTED = 0x10
 _WM_QUIT = 0x0012
 _WM_RBUTTONDOWN = 0x0204
 _WM_RBUTTONUP = 0x0205
@@ -38,6 +44,26 @@ class _MOUSE_HOOK_DATA(ctypes.Structure):
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
+
+
+class _KEY_HOOK_DATA(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+def entry_committed(emergency) -> bool:
+    """開始進場了: the operation can no longer be stopped by the user."""
+    return getattr(emergency, "committed", False) is True
+
+
+def physical_escape_blocked(key: int, flags: int, committed: bool) -> bool:
+    """Only a physical Escape, only once the entry can no longer be stopped."""
+    return committed and key == _VK_ESCAPE and not (flags & _LLKHF_INJECTED)
 
 
 def should_block_physical_mouse(flags: int, active: bool,
@@ -118,7 +144,7 @@ class PhysicalMouseGuard:
         api.GetMessageW.restype = wintypes.BOOL
         kernel.GetCurrentThreadId.restype = wintypes.DWORD
 
-        hook = None
+        hook = key_hook = None
         try:
             self._thread_id = int(kernel.GetCurrentThreadId())
             msg = wintypes.MSG()
@@ -135,7 +161,8 @@ class PhysicalMouseGuard:
                         flags = int(mouse.flags)
                         if physical_right_click_stops(
                             int(wparam), flags, True,
-                            self.emergency.event.is_set(),
+                            self.emergency.event.is_set()
+                            or entry_committed(self.emergency),
                         ):
                             # Consume the opening edge and its matching release
                             # so no broker context menu appears after stopping.
@@ -160,6 +187,22 @@ class PhysicalMouseGuard:
                         return api.CallNextHookEx(None, code, wparam, lparam)
                 return api.CallNextHookEx(None, code, wparam, lparam)
 
+            @_HOOKPROC
+            def keyboard(code, wparam, lparam):
+                if code >= 0 and self._active.is_set():
+                    try:
+                        data = ctypes.cast(
+                            lparam, ctypes.POINTER(_KEY_HOOK_DATA)
+                        ).contents
+                        if physical_escape_blocked(
+                            int(data.vkCode), int(data.flags),
+                            entry_committed(self.emergency),
+                        ):
+                            return 1
+                    except Exception:
+                        pass
+                return api.CallNextHookEx(None, code, wparam, lparam)
+
             self._hook_proc = callback
             hook = api.SetWindowsHookExW(_WH_MOUSE_LL, callback, None, 0)
             if not hook:
@@ -171,6 +214,11 @@ class PhysicalMouseGuard:
                     break
                 if ret == -1:
                     raise ctypes.WinError(ctypes.get_last_error())
+                if msg.message == _WM_BLOCK_ESCAPE:
+                    # Not before: typing into the forms keeps its full speed.
+                    key_hook = key_hook or api.SetWindowsHookExW(
+                        _WH_KEYBOARD_LL, keyboard, None, 0)
+                    continue
                 api.TranslateMessage(ctypes.byref(msg))
                 api.DispatchMessageW(ctypes.byref(msg))
         except Exception as exc:
@@ -178,8 +226,9 @@ class PhysicalMouseGuard:
             self._ready.set()
         finally:
             self._active.clear()
-            if hook:
-                api.UnhookWindowsHookEx(hook)
+            for handle in (hook, key_hook):
+                if handle:
+                    api.UnhookWindowsHookEx(handle)
             self._hook_proc = None
             self._ready.set()
 
@@ -188,8 +237,25 @@ class PhysicalMouseGuard:
             return
         self.close()
         # Stop the automation as well; never keep working with unguarded
-        # physical mouse after the time limit has expired.
+        # physical mouse after the time limit has expired (even an entry that
+        # the user can no longer stop).
+        release = getattr(self.emergency, "release", None)
+        if callable(release):
+            release()
         self.emergency.stop()
+
+    def _block_escape(self) -> None:
+        """First order about to be clicked (any thread): see _hook_loop."""
+        if self._thread_id and self._active.is_set():
+            self._post(_WM_BLOCK_ESCAPE)
+
+    def _post(self, message: int) -> None:
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        api.PostThreadMessageW.argtypes = [
+            wintypes.DWORD, wintypes.UINT,
+            wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        api.PostThreadMessageW(self._thread_id, message, 0, 0)
 
     def start(self):
         if self._thread is not None:
@@ -205,6 +271,9 @@ class PhysicalMouseGuard:
                 "Cannot safely lock physical mouse for LAB operation: "
                 + str(self._startup_error or "hook did not become ready")
             )
+        listeners = getattr(self.emergency, "on_commit", None)
+        if isinstance(listeners, list):
+            listeners.append(self._block_escape)
         self._timer = threading.Timer(self.maximum_seconds, self._watchdog)
         self._timer.daemon = True
         self._timer.start()
@@ -219,18 +288,15 @@ class PhysicalMouseGuard:
                 timeout=_RIGHT_RELEASE_DRAIN_SECONDS
             )
         self._active.clear()
+        listeners = getattr(self.emergency, "on_commit", None)
+        if isinstance(listeners, list) and self._block_escape in listeners:
+            listeners.remove(self._block_escape)
         timer = self._timer
         if timer is not None:
             timer.cancel()
             self._timer = None
-        thread_id = self._thread_id
-        if thread_id:
-            api = ctypes.WinDLL("user32", use_last_error=True)
-            api.PostThreadMessageW.argtypes = [
-                wintypes.DWORD, wintypes.UINT,
-                wintypes.WPARAM, wintypes.LPARAM,
-            ]
-            api.PostThreadMessageW(thread_id, _WM_QUIT, 0, 0)
+        if self._thread_id:
+            self._post(_WM_QUIT)
         if self._thread and threading.current_thread() is not self._thread:
             self._thread.join(timeout=0.8)
 

@@ -7,4 +7,4 @@ pythonw = "C:\Users\User\Desktop\codex\trading-workflow-helper\.venv\Scripts\pyt
 entryPoint = "C:\Users\User\Desktop\codex\AUTO-TRADING-lab-unified\main.py"
 shell.CurrentDirectory = "C:\Users\User\Desktop\codex\AUTO-TRADING-lab-unified"
 command = """" & pythonw & """ """ & entryPoint & """"
-shell.Run command, 0, False
+shell.Run command, 1, False

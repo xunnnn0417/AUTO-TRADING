@@ -38,10 +38,9 @@ def acquire_single_instance():
 
 
 def focus_running_instance() -> bool:
-    """Bring the already-running helper (main window or a calibration
-    dialog) to the front. Only visible Qt windows of another python process
-    with our window titles are considered; nothing is closed or changed."""
+    """Bring the helper, or its active owned prompt, to the foreground."""
     from ctypes import wintypes
+    from trading_helper.platform_launch import bring_back
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
     own_pid = os.getpid()
@@ -62,7 +61,7 @@ def focus_running_instance() -> bool:
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(hwnd, _):
-        if not user32.IsWindowVisible(hwnd) or not user32.IsWindowEnabled(hwnd):
+        if not user32.IsWindowVisible(hwnd):
             return True
         title = ctypes.create_unicode_buffer(256)
         user32.GetWindowTextW(hwnd, title, 256)
@@ -81,22 +80,66 @@ def focus_running_instance() -> bool:
     try:
         user32.EnumWindows(visit, 0)
         for hwnd in found:
+            root_pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(root_pid))
+            seen = {hwnd}
+            for _ in range(8):
+                popup = user32.GetLastActivePopup(hwnd)
+                if not popup or popup in seen or not user32.IsWindowVisible(popup):
+                    break
+                popup_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(popup, ctypes.byref(popup_pid))
+                if popup_pid.value != root_pid.value:
+                    break
+                seen.add(popup)
+                hwnd = popup
+            if not user32.IsWindowEnabled(hwnd):
+                continue
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            if user32.SetForegroundWindow(hwnd):
+            if bring_back(hwnd):
                 return True
     except (AttributeError, OSError):
         pass
     return False
 
 
+def allow_foreground(pid: int) -> None:
+    """Pass a user-initiated launch's foreground permission to its runtime."""
+    if type(pid) is not int or pid <= 0:
+        return
+    try:
+        ctypes.windll.user32.AllowSetForegroundWindow(pid)
+    except (AttributeError, OSError):
+        pass
+
+
+def show_main_window(app) -> None:
+    """Request the foreground once at startup, without an always-on-top flag."""
+    app.show()
+    app.raise_()
+    app.activateWindow()
+    try:
+        from trading_helper.platform_launch import bring_back
+        bring_back(int(app.winId()))
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> None:
+    if len(sys.argv) > 2 and sys.argv[1] == "--close-platforms":
+        # Started by 對沖小幫手 while closing: close the chosen platforms and
+        # answer their own 「要關閉嗎？」, then exit (no window of its own).
+        from trading_helper.platform_launch import close_and_confirm
+        close_and_confirm(sys.argv[3:], sys.argv[2] or None)
+        return
     # Existing desktop/taskbar shortcuts keep working after a runtime update.
     # Select the private, verified runtime before importing any Qt/OCR DLLs.
     from trading_helper.self_update import installed_python
     selected=installed_python(APP_BASE)
     if selected and Path(sys.executable).resolve()!=selected.resolve():
         import subprocess
-        subprocess.Popen([str(selected),str(APP_BASE/"main.py")],cwd=APP_BASE)
+        runtime = subprocess.Popen([str(selected),str(APP_BASE/"main.py")],cwd=APP_BASE)
+        allow_foreground(runtime.pid)
         return
     enable_dpi_awareness()
     # Whole-app size (trial): 0.9 = everything at 90 %. Must be set before Qt starts;
@@ -134,11 +177,13 @@ def main() -> None:
     # operation (e.g. a sidebar fill) silently quit the whole app.
     qt.setQuitOnLastWindowClosed(False)
     app.main_window_closed.connect(qt.quit)
-    app.show()
+    show_main_window(app)
     QTimer.singleShot(100, app.initialize_side_panel)
     updater = UpdateController(app, APP_BASE)
     qt._update_controller = updater
     QTimer.singleShot(1200, updater.start)
+    # Started late: building the window must not count as not answering.
+    QTimer.singleShot(5000, lambda: crash_log.watch_window(qt))
     receipt = os.environ.pop("HEDGE_UPDATE_RECEIPT", "")
     if receipt:
         app.begin_update()

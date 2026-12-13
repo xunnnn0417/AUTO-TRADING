@@ -7,8 +7,12 @@ short-segment HLS live stream. The phone only plays it, so the numbers keep
 coming from the computer even while the page is frozen.
 
 ffmpeg runs only while a phone asks for the stream and stops a minute after
-the last request. Without ffmpeg nothing changes: the phone keeps its old
-in-page video.
+the last request - or half an hour while a phone's PiP is open (`hold`): a
+locked phone or a PiP swiped aside stops asking for minutes, and a stream
+restarted from segment 0 was one its player could not join again (2026-12-08,
+frozen / black PiP). A restart also continues the segment numbers and the
+time stamps, so the phone's player sees the same live stream moving on.
+Without ffmpeg nothing changes: the phone keeps its old in-page video.
 """
 from __future__ import annotations
 
@@ -25,9 +29,11 @@ import time
 
 WIDTH, HEIGHT, FPS = 720, 400, 2
 IDLE_SECONDS = 60
+HOLD_SECONDS = 30 * 60   # while a phone's PiP is open but its player went quiet
 LIST_SEGMENTS = 3   # tiny playlist window: nothing to rewind to (lock-screen ±15 s)
 KEEP_SECONDS = 30  # old files stay on disk so a resumed player still finds them
-SEGMENT = re.compile(r"(live\.m3u8|seg\d{5}\.ts)")
+SEGMENT = re.compile(r"(live\.m3u8|seg\d{5,9}\.ts)")
+NUMBER = re.compile(r"seg(\d+)\.ts")
 
 
 def find_ffmpeg() -> str:
@@ -51,7 +57,13 @@ class PipStream:
         self.dir = ""
         self.frames: queue.Queue = queue.Queue(maxsize=2)
         self.last_request = 0.0
+        self.last_fetch = 0.0   # last playlist request from the phone's player
         self.writer = None
+        self.hold = False        # a phone's PiP is open: wait longer before stopping
+        self.sequence = 0        # next segment number, continued across restarts
+        self.offset = 0.0        # stream seconds so far: time stamps never go back
+        self._started = 0.0
+        self._last_tick = 0.0    # diagnostics: LAB too busy to draw the picture
 
     @property
     def available(self) -> bool:
@@ -69,7 +81,14 @@ class PipStream:
         """Bytes of a playlist / segment for an HTTP request, or None."""
         if not self.available or token != self.token or not SEGMENT.fullmatch(name):
             return None
-        self.last_request = time.monotonic()
+        now = time.monotonic()
+        if name == "live.m3u8" and self.last_fetch and now - self.last_fetch > 5:
+            # The phone's player stopped asking for a while (PiP paused / phone asleep).
+            from . import pip_diag
+            pip_diag.note("pip_stream_resumed", gap_seconds=round(now - self.last_fetch, 1))
+        if name == "live.m3u8":
+            self.last_fetch = now
+        self.last_request = now
         if not self.running:
             self.start()
         target = os.path.join(self.dir, name)
@@ -97,7 +116,9 @@ class PipStream:
             "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "32k",
             "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
             "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
+            "-output_ts_offset", f"{self.offset:.3f}",
             "-f", "hls", "-hls_time", "1", "-hls_list_size", str(LIST_SEGMENTS), "-hls_delete_threshold", str(KEEP_SECONDS),
+            "-start_number", str(self.sequence),
             "-hls_flags", "delete_segments+independent_segments+omit_endlist",
             "-hls_segment_filename", os.path.join(self.dir, "seg%05d.ts"),
             os.path.join(self.dir, "live.m3u8"),
@@ -105,17 +126,52 @@ class PipStream:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, creationflags=flags)
+        self._started = time.monotonic()
+        self._last_tick = 0.0
         self.frames = queue.Queue(maxsize=2)
         self.writer = threading.Thread(target=self._write, args=(self.proc, self.frames), daemon=True)
         self.writer.start()
 
     def _write(self, proc, frames) -> None:
+        """Feed ffmpeg exactly FPS frames a second on its own clock, repeating
+        the newest picture. The pictures are drawn on the GUI thread; when it
+        is busy for a few seconds the video used to stop, the phone's player
+        ran dry and reloaded the stream - the PiP went black for a moment.
+        Now the picture only holds still and the video keeps flowing.
+
+        The video clock must never fall behind the wall clock: the silent
+        audio runs in real time (-re), and a video that lost a few seconds
+        (this thread delayed, e.g. busy Python) stayed behind for good - the
+        phone kept reaching the live edge, waited 6 s and reloaded (black
+        flash), more often the longer it ran. Missed ticks are therefore made
+        up at once with the newest picture (same picture, nothing visible)."""
+        period = 1.0 / FPS
+        started = time.monotonic()
+        written = 0               # frames sent since start
+        frame = None
         while proc.poll() is None:
-            frame = frames.get()
-            if frame is None:
-                break
+            due = started + written * period
             try:
-                proc.stdin.write(frame)
+                item = frames.get(timeout=max(0.0, due - time.monotonic()))
+                if item is None:
+                    break
+                frame = item
+                continue          # a newer picture: still wait for the next tick
+            except queue.Empty:
+                pass
+            if frame is None:
+                started = time.monotonic()   # nothing drawn yet: the clock starts later
+                time.sleep(period / 2)
+                continue
+            behind = int((time.monotonic() - started) / period) + 1 - written
+            count = max(1, min(behind, FPS * 30))   # the rest next round, at once
+            if behind > FPS:
+                from . import pip_diag
+                pip_diag.note("pip_writer_caught_up", seconds=round(behind / FPS, 1))
+            try:
+                for _ in range(count):
+                    proc.stdin.write(frame)
+                    written += 1
                 proc.stdin.flush()
             except (OSError, ValueError):
                 break
@@ -124,9 +180,18 @@ class PipStream:
         """Called FPS times a second on the GUI thread."""
         if not self.running:
             return
-        if time.monotonic() - self.last_request > IDLE_SECONDS:
+        if time.monotonic() - self.last_request > (HOLD_SECONDS if self.hold else IDLE_SECONDS):
+            from . import pip_diag
+            pip_diag.note("pip_stream_stopped_idle", held=self.hold)
             self.stop()
             return
+        now = time.monotonic()
+        last, self._last_tick = self._last_tick, now
+        if last and now - last > 2.0:
+            # The video keeps flowing (same picture) but its numbers stood
+            # still this long: LAB's window was busy. For 「子母畫面卡住」.
+            from . import pip_diag
+            pip_diag.note("pip_picture_held", seconds=round(now - last, 1))
         frame = self.render()
         if not frame:
             return
@@ -141,6 +206,20 @@ class PipStream:
                 self.frames.put_nowait(frame)
             except queue.Full:
                 pass
+
+    def _carry_on(self) -> None:
+        """Where the next ffmpeg continues: after the last segment written and
+        after the time this one ran (real time: the silent audio is -re)."""
+        numbers = []
+        try:
+            numbers = [int(m.group(1)) for m in map(NUMBER.fullmatch, os.listdir(self.dir)) if m]
+        except OSError:
+            pass
+        self.sequence = max([self.sequence, *(n + 1 for n in numbers)])
+        if self._started:
+            # +1 s: never overlap the last segment; well below the 26 h MPEG-TS wrap.
+            self.offset = (self.offset + time.monotonic() - self._started + 1) % 72000
+            self._started = 0.0
 
     def stop(self) -> None:
         proc, self.proc = self.proc, None
@@ -157,6 +236,7 @@ class PipStream:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
+            self._carry_on()
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)
             self.dir = ""

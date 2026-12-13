@@ -254,8 +254,10 @@ class FillVerificationTests(unittest.TestCase):
                 self.window,{}, {},instruction,"BUY","場內"
             )
             self.assertEqual(result,D("2425.79"))
-            self.fake.read_number_candidates.assert_any_call(self.window,{})
-            self.assertTrue(any("完整 OCR 候選交叉核對" in line for line in self.log))
+            # The lost 「2」 thousands is restored from Ask at once (same
+            # answer the slow full candidate scan gave), no 6 s scan.
+            self.fake.read_number_candidates.assert_not_called()
+            self.assertTrue(any("已依另一邊補回" in line for line in self.log))
 
     def test_full_mt5_quote_candidate_scan_combines_all_crops(self):
         controller=object.__new__(WindowController)
@@ -383,7 +385,7 @@ class FillVerificationTests(unittest.TestCase):
         from trading_helper.gui import TradingHelperApp
         fake_app=SimpleNamespace(
             automation=SimpleNamespace(fill=fill),
-            _require_instruction=lambda:object(),
+            _entry_sl_ready=lambda:True, _require_instruction=lambda:object(),
             _auto_entry_after_fill_both_pending=MagicMock(),
         )
         with self.assertRaisesRegex(AutomationError,"手數核對失敗"):

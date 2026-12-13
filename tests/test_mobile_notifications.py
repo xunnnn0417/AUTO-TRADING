@@ -49,6 +49,11 @@ class MobileNotificationTests(unittest.TestCase):
         cls.qt = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        # Widgets earlier tests left to deleteLater are freed here, not inside
+        # the first 3-second wait below (in the full unittest run they took
+        # ~2.8 s there and the wait ran out; GitHub 2026-12-13).
+        from PySide6.QtCore import QCoreApplication, QEvent
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
         self.temp = tempfile.TemporaryDirectory()
         self.store = RemoteStore(Path(self.temp.name)/'mobile.db')
         self.service = MobileNotifications(self.store)
@@ -80,6 +85,12 @@ class MobileNotificationTests(unittest.TestCase):
         self.assertEqual(public, other.public_key())
         self.assertEqual(len(base64.urlsafe_b64decode(public+'=')), 65)
         self.assertNotEqual(public, self.store.setting('push_private_key'))
+
+    def test_reading_public_key_does_not_initialize_the_push_http_sender(self):
+        with patch('trading_helper.remote_notifications.load_webpush',
+                   side_effect=AssertionError('設定讀取不應載入推播傳送元件')):
+            public = self.service.public_key()
+        self.assertEqual(len(base64.urlsafe_b64decode(public + '=' * (-len(public) % 4))), 65)
 
     def test_subscription_accepts_only_known_https_push_services_and_valid_points(self):
         self.assertEqual(validated_subscription(self.sub), self.sub)
@@ -184,16 +195,19 @@ class MobileNotificationTests(unittest.TestCase):
             MobileNotifications._dispatch(self.service,self.now+190)
             self.assertEqual(send.call_count,3)
 
-    def test_stale_missing_source_error_and_old_releases_do_not_notify(self):
+    def test_missing_schedule_and_old_releases_do_not_notify(self):
         self.calendar.events = [CalendarEvent(datetime.fromtimestamp(self.now-70, timezone.utc), 'USD', 'CPI')]
         self.service.poll(self.calendar, self.origin, self.now)
         self.calendar.events = [CalendarEvent(datetime.fromtimestamp(self.now+500, timezone.utc), 'USD', 'CPI')]
-        self.calendar.source_errors['ff'] = 'offline'
-        self.service.poll(self.calendar, self.origin, self.now+6)
-        self.calendar.source_errors.clear()
         self.calendar.source_times.clear()
         self.service.poll(self.calendar, self.origin, self.now+12)
         self.assertEqual(self.rows(), [])
+
+    def test_failed_refresh_still_notifies_the_phone(self):
+        self.calendar.events = [CalendarEvent(datetime.fromtimestamp(self.now+500, timezone.utc), 'USD', 'CPI')]
+        self.calendar.source_errors['ff'] = 'offline'
+        self.service.poll(self.calendar, self.origin, self.now)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_only_new_relevant_real_news_are_queued_not_recaps_or_preview(self):
         self.service.poll(self.calendar, self.origin, self.now)

@@ -257,6 +257,7 @@ class MobileServer(QObject):
         self._last_encoded = ""
         self.pip_stream = None  # set by RemoteController (computer-rendered PiP video)
         self.pip_silent = False
+        self.pip_active = False
 
     @property
     def local_origin(self):
@@ -295,7 +296,7 @@ class MobileServer(QObject):
     # Display-only values that change many times a second. They never bump
     # the revision (a phone command must not be rejected because a P/L
     # number moved) and travel as a small separate message.
-    LIVE_KEYS = ("live_pnl", "live_profile", "live_choices")
+    LIVE_KEYS = ("live_pnl", "live_profile", "live_choices", "position_status")
 
     def publish(self, state: dict):
         live = {key: state.get(key) for key in self.LIVE_KEYS}
@@ -421,6 +422,38 @@ class MobileServer(QObject):
                 self.websockets.handleConnection(sock)
                 return
             sock.read(end+4+length)
+            if path.split('?', 1)[0] == '/api/history':
+                device = self.store.authenticate(self._cookie_token(headers.get('cookie', '')), origin)
+                if not device:
+                    self._respond(sock, 401, b'Pairing required')
+                    return
+                try:
+                    from urllib.parse import parse_qsl
+                    if method != 'GET' or length:
+                        raise ValueError('Invalid history request')
+                    pairs = parse_qsl(path.partition('?')[2], keep_blank_values=True,
+                                      strict_parsing=True, max_num_fields=5)
+                    query = dict(pairs)
+                    if (len(query) != len(pairs) or not set(query) <= {'tab', 'profile', 'offset', 'limit', 'sort'}
+                            or query.get('tab') not in {'close', 'operation'}
+                            or query.get('sort', 'entry') not in {'entry', 'close'}
+                            or len(query.get('profile', '')) > 200
+                            or query['tab'] == 'operation' and query.get('profile')):
+                        raise ValueError('Invalid history query')
+                    for key, default, low, high in (('offset', '0', 0, 1000000), ('limit', '25', 1, 25)):
+                        value = query.get(key, default)
+                        if not re.fullmatch(r'[0-9]{1,7}', value) or not low <= int(value) <= high:
+                            raise ValueError('Invalid history page')
+                        query[key] = int(value)
+                    query.setdefault('profile', '')
+                    provider = getattr(self, 'history_page', None)
+                    if provider is None:
+                        self._respond(sock, 503, b'History unavailable')
+                        return
+                    self._respond(sock, 200, json.dumps(provider(query), ensure_ascii=False).encode(), 'application/json')
+                except ValueError:
+                    self._respond(sock, 400, b'Invalid history request')
+                return
             if method == "GET" and path == "/api/session" and not length:
                 authenticated = self.store.authenticate(self._cookie_token(headers.get("cookie", "")), origin)
                 body = (json.dumps({"paired": True, "passkey": self.store.has_passkey(authenticated)}).encode()
@@ -612,6 +645,7 @@ class MobileServer(QObject):
             self._respond(sock, 400, message.encode("utf-8"))
 
     def _respond(self, sock, status, body, content_type="text/plain; charset=utf-8", extra=()):
+        from .remote_mobile import HEAD_STYLE_CSP
         self.pending.discard(sock)
         origins = [self.local_origin] + ([self.public_origin] if self.public_origin else [])
         websocket_sources = " ".join(o.replace("http", "ws", 1) for o in origins)
@@ -619,7 +653,8 @@ class MobileServer(QObject):
                    f"Content-Length: {len(body)}", "Connection: close", "Cache-Control: no-store",
                    "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY",
                    "Referrer-Policy: no-referrer", "Permissions-Policy: camera=(), microphone=(), geolocation=()",
-                   "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; "
+                   "Content-Security-Policy: default-src 'none'; script-src 'self'; "
+                   f"style-src 'self' {HEAD_STYLE_CSP}; "
                    f"connect-src 'self' {websocket_sources}; img-src 'self' data:; media-src 'self'; manifest-src 'self'; "
                    "worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"]
         if self.public_origin:
@@ -644,7 +679,11 @@ class MobileServer(QObject):
             sock.setMaxAllowedIncomingFrameSize(MAX_MESSAGE)
             sock.setMaxAllowedIncomingMessageSize(MAX_MESSAGE)
             sock.textMessageReceived.connect(lambda raw, target=sock: self._message(target, raw))
-            sock.disconnected.connect(lambda target=sock: self.sockets.pop(target, None))
+            from . import pip_diag
+            pip_diag.note("phone_connected", phones=len(self.sockets))
+            sock.disconnected.connect(lambda target=sock: (
+                self.sockets.pop(target, None),
+                pip_diag.note("phone_disconnected", phones=len(self.sockets))))
             sock.disconnected.connect(sock.deleteLater)
             self.send(sock, {"type": "state", "revision": self.revision, "lease": self.lease,
                              "state": self.state, "operation": self.store.latest(device)})
@@ -666,12 +705,47 @@ class MobileServer(QObject):
             if payload.get("type") == "pip_silent":
                 # Display only: the phone PiP went silent (another app has the sound),
                 # so the computer-drawn PiP shows 「鎖定不更新」 next to the time.
-                self.pip_silent = payload.get("on") is True
+                silent, active = payload.get("on") is True, payload.get("active") is True
+                if (silent, active) != (self.pip_silent, self.pip_active):
+                    from . import pip_diag
+                    pip_diag.note("phone_pip", silent=silent, active=active)
+                self.pip_silent, self.pip_active = silent, active
+                return
+            if payload.get("type") == "pip_event":
+                # Display diagnostics only: why the phone PiP video paused / reloaded.
+                reason = payload.get("reason")
+                if reason in ("paused", "waiting", "reload_stalled", "reload_error", "reload_replaced",
+                              "released"):
+                    from . import pip_diag
+                    pip_diag.note("phone_pip_event", reason=reason, active=payload.get("active") is True,
+                                  hidden=payload.get("hidden") is True)
+                return
+            if payload.get("type") == "pip_artwork":
+                silent, active = payload.get("on") is True, payload.get("active") is True
+                # Only bounded display diagnostics; never URLs, cookies, account data or commands.
+                art = payload.get("artwork")
+                if (isinstance(art, dict) and set(art) == {"version", "loaded", "failed", "width", "height", "metadata", "meta_failed", "hidden", "page"}
+                        and isinstance(art["version"], str) and len(art["version"]) == 12
+                        and all(c in "0123456789abcdef" for c in art["version"])
+                        and all(type(art[k]) is bool for k in ("loaded", "failed", "metadata", "meta_failed", "hidden"))
+                        and all(type(art[k]) is int and 0 <= art[k] <= 1024 for k in ("width", "height"))
+                        and art["page"] in ("control", "pip")):
+                    signature = (silent, active, tuple(sorted(art.items())))
+                    if signature != getattr(sock, "_artwork_note", None):
+                        sock._artwork_note = signature
+                        from . import pip_diag
+                        pip_diag.note("phone_artwork", viewer=hashlib.sha256(device.encode()).hexdigest()[:12],
+                                      active=active, silent=silent, **art)
                 return
             if payload.get("type") == "ping":
                 echo = payload.get("echo", 0)
                 self.send(sock, {"type": "pong", "time": time.time(),
                                  "echo": echo if type(echo) is int else 0})
+                if payload.get("state") is True:
+                    # Back in front: the open socket answers with the current
+                    # state - no reconnect (session, push, version) needed.
+                    self.send(sock, {"type": "state", "revision": self.revision, "lease": self.lease,
+                                     "state": self.state, "operation": self.store.latest(device)})
                 return
             self.command.emit(device, payload)
         except (ValueError, TypeError):

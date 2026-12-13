@@ -124,7 +124,7 @@ class ExistingMt5OrderDialogTests(unittest.TestCase):
             return_value=(self.profile, None),
         ), patch(
             "trading_helper.automation.time.monotonic",
-            side_effect=[1, 4],
+            side_effect=[1, 10],  # past MT5_ORDER_WINDOW_WAIT
         ):
             with self.assertRaisesRegex(AutomationError, "點擊新訂單後未找到"):
                 self.automation.fill("MT5", "external", self.instruction)
@@ -150,7 +150,7 @@ class ExistingMt5OrderDialogTests(unittest.TestCase):
         with patch.object(
             DemoUiBrokerPort,"_form_window",
             side_effect=[(self.profile,None),failure],
-        ), patch("trading_helper.automation.time.monotonic",side_effect=[0,0,3]),\
+        ), patch("trading_helper.automation.time.monotonic",side_effect=[0,0,9]),\
              patch("trading_helper.automation.time.sleep"):
             with self.assertRaisesRegex(AutomationError,"點擊新訂單後未找到") as caught:
                 self.automation.fill("MT5","external",self.instruction)

@@ -71,6 +71,7 @@ class AutoEntryOptionTests(unittest.TestCase):
             events.append((role, platform, instruction))
         hook = MagicMock()
         fake = SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             _require_instruction=lambda: "fake-instruction",
             automation=SimpleNamespace(fill=fill),
             _auto_entry_after_fill_both_pending=hook,
@@ -90,6 +91,7 @@ class AutoEntryOptionTests(unittest.TestCase):
             self.assertTrue(options["fast_pair"])
             events.append("reserved-hook")
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             _require_instruction=lambda:"fake",
             automation=SimpleNamespace(fill=fill),
             _auto_entry_after_fill_both_pending=hook,
@@ -103,6 +105,7 @@ class AutoEntryOptionTests(unittest.TestCase):
             if role=="external":
                 raise RuntimeError("fake second-side failure")
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             _require_instruction=lambda:"fake",
             automation=SimpleNamespace(fill=fill),
             _auto_entry_after_fill_both_pending=hook,
@@ -117,6 +120,7 @@ class AutoEntryOptionTests(unittest.TestCase):
         )
         fill=MagicMock()
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             _require_instruction=lambda:"instruction",
             _preflight_duplicate_entry=preflight,
             automation=SimpleNamespace(fill=fill),
@@ -148,7 +152,12 @@ class AutoEntryOptionTests(unittest.TestCase):
         run=MagicMock()
         fill=MagicMock()
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             auto_entry_on_fill_both=button,_start=run,_fill_both_task=fill,
+            _after_close_user_action=lambda: None,
+            # Sheet without the margin rows: no check, task unchanged.
+            _margin_check_for_fill=lambda roles: None,
+            _with_margin_reminder=lambda task, check: task,
         )
         platforms={"internal":inside.currentText(),"external":outside.currentText()}
         TradingHelperApp._start_fill_worker(fake,("internal","external"),platforms)
@@ -256,7 +265,7 @@ class AutoEntryOptionTests(unittest.TestCase):
         source=inspect.getsource(TradingHelperApp._build)
         self.assertIn("self.log_text.setMinimumHeight(150)",source)
         self.assertIn("record_layout.setContentsMargins(16, 0, 16, 12)",source)
-        self.assertIn("record_layout.addWidget(log_box, 0, Qt.AlignTop)",source)
+        self.assertIn('self.record_tabs.addTab(log_box, "操作紀錄")',source)
         resize_source=inspect.getsource(TradingHelperApp._update_activity_log_height)
         self.assertIn("contentsRect().height() * 2 / 3",resize_source)
         self.assertIn("box.setFixedHeight(height)",resize_source)
@@ -278,6 +287,7 @@ class AutoEntryOptionTests(unittest.TestCase):
         self.assertIn("display_layout.addWidget(self.always_on_top)", code)
         log=MagicMock()
         fake=SimpleNamespace(
+            _entry_sl_ready=lambda:True,
             log=log,
             emergency=SimpleNamespace(guard=MagicMock()),
             automation=MagicMock(),

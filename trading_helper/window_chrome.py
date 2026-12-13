@@ -320,8 +320,44 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._center_when_owner_hidden()
         if sys.platform == "win32":
             QTimer.singleShot(0, self._ensure_taskbar_entry)
+
+    def _center_when_owner_hidden(self) -> None:
+        """A dialog whose main window is hidden / minimized (e.g. during a
+        fill) would open at the top-left corner: put it mid-screen instead.
+        Dialogs moved on purpose (beside the side panel, ...) keep their place."""
+        if getattr(self, "_owner_centered", False) or self.testAttribute(Qt.WA_Moved):
+            return
+        self._owner_centered = True
+        owner = self.parentWidget().window() if self.parentWidget() is not None else None
+        if owner is not None and owner.isVisible() and not owner.isMinimized():
+            return
+        try:
+            from PySide6.QtGui import QCursor
+            from PySide6.QtWidgets import QApplication
+            # Mid-PROGRAM even while the main window is hidden / minimized
+            # (same spot as every other notice); mid-screen only without one.
+            main = owner
+            if main is None:
+                main = next((w for w in QApplication.topLevelWidgets()
+                             if w.objectName() == "tradingHelperMain"), None)
+            if main is not None:
+                area = main.normalGeometry() if main.isMinimized() else main.geometry()
+                if area.isValid() and area.width() > 0:
+                    frame = self.frameGeometry()
+                    frame.moveCenter(area.center())
+                    self.move(frame.topLeft())
+                    return
+            screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+            area = screen.availableGeometry()
+            # Only move it: never resize (a dialog keeps the size it set).
+            frame = self.frameGeometry()
+            frame.moveCenter(area.center())
+            self.move(frame.topLeft())
+        except Exception:
+            pass
 
     def _ensure_taskbar_entry(self) -> None:
         """Keep owned app dialogs reachable from the Windows taskbar."""

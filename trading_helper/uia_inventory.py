@@ -5,6 +5,10 @@ from __future__ import annotations
 FORM_TYPES = ('Edit', 'Spinner', 'RadioButton', 'CheckBox', 'Text', 'Button')
 INPUT_TYPES = ('Edit', 'Spinner', 'RadioButton', 'CheckBox')
 ACCOUNT_ID = 'CTraderAccountNumberTextBlock_AId'
+ACCOUNT_DETAILS_ID = 'CTraderAccountDetailsTextBlock_AId'
+SYMBOL_DESCRIPTION_ID = (
+    'Apps_TradeApp_SymbolQuickInfo_SymbolQuickInfoTemplates__TextBlock_Description_AId'
+)
 PLACE_ORDER_ID = 'Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId'
 
 

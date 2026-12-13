@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import hashlib
 import json
 import os
@@ -16,9 +17,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 import shiboken6
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QTimer, Qt, Signal, QSize, QPointF, QRectF
+from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QRect, QTimer, Qt, Signal, QSize, QPointF, QRectF, QStringListModel, QSignalBlocker
 from PySide6.QtGui import (
     QColor,
+    QFontMetrics,
     QCloseEvent,
     QIcon,
     QPainter,
@@ -32,6 +34,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCompleter,
     QButtonGroup,
     QCheckBox,
     QApplication,
@@ -73,9 +76,12 @@ from PySide6.QtWidgets import (
 )
 
 from .automation import (
-    PlatformAutomation, CTraderDecimalInputSuggestion,
+    PlatformAutomation, CTraderDecimalInputSuggestion, ContractConverted,
 )
-from .sheet_preferences import TRADE_RULES, read_trade_settings, write_trade_setting
+from .sheet_preferences import (
+    PRODUCT_SETTING, TRADE_RULES, product_label, read_trade_settings, redraw_expected_sl,
+    write_trade_setting,
+)
 from .auto_entry import (
     AutoEntryJournal, AutoEntryWorkflow, RecoveryRequired,
     DuplicateEntryDecisionRequired,
@@ -86,10 +92,13 @@ from .entry_status_report import (
     build_entry_status_report, summarize_interruption_reason,
 )
 from .expected_sl_adjustment import (
-    choose_repeat_adjustment, choose_widened_sl, random_repeat_adjustment_range, widened_sl_range,
+    choose_repeat_adjustment, choose_widened_sl, random_repeat_adjustment_range, rule_numbers,
+    widened_sl_range,
 )
 from .config import APP_DIR
+from .waiting_text import set_waiting_label
 from . import crash_log
+from . import random_targets
 from .field_detection import inspect_uia_window
 from .calibration_scan import Candidate as ScanCandidate, ScanReport, inspect_all_targets
 from .bulk_close_calibration import (
@@ -112,10 +121,14 @@ from .ui_inspector import (
     CandidateOutline, CandidatePointMarker, hover_snapshot, process_id_for_window,
 )
 from .config import (
-    ConfigStore, DEFAULT_CONFIG, ProfileStore, ctrader_mode_for_profile,
-    set_ctrader_mode_for_profile,
+    ConfigStore, DEFAULT_CONFIG, ProfileStore, ctrader_learned, ctrader_mode_for_profile,
+    set_ctrader_learned, set_ctrader_mode_for_profile,
 )
 from .test_mode import effective_test_symbol
+from .margin_check import (
+    DAY_HIGH_PRICE, MARGIN_SHEET_REFERENCES, LiveQuote, after_entry_message, block_message,
+    check_margin, mt5_quote_factory, percent_text, read_ctrader_day_high,
+)
 from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError
 from . import fill_progress
 from .automation import REQUIRED_POINTS
@@ -123,6 +136,8 @@ from .sheets import (
     MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, spreadsheet_gid_from_url,
 )
 from .trading_day import trading_day_key
+from .compact_controls import SmallDisclosureButton
+from . import platform_launch
 from .ui_theme import (
     DIALOG_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
 )
@@ -137,6 +152,7 @@ from .window_chrome import (
     ThemedDialog, WindowChromeButton,
 )
 from .windows import (
+    CTRADER_MAIN_TITLE,
     AutomationError,
     EmergencyController,
     EmergencyStopped,
@@ -161,6 +177,15 @@ class _CalibrationAbort:
 
 
 PLATFORMS = ("cTrader", "MT5")
+# Extra 場內／場外 choices: 其他裝置 = that side is traded by hand on another
+# device (this computer only assists); 無 = that side does not exist.
+SIDE_OTHER = "其他裝置"
+SIDE_NONE = "無"
+
+
+def platform_index(combo, text) -> int:
+    """Index of a saved platform; blank never matches the separator row."""
+    return combo.findText(text) if str(text or "").strip() else -1
 APP_BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 APP_ICON = APP_BASE / "assets" / "app.ico"
 
@@ -248,11 +273,19 @@ for _bulk_platform in ('cTrader', 'MT5', 'BYBIT MT5', '原版MT5'):
     CALIBRATION_TARGETS[_bulk_platform] = list(CALIBRATION_TARGETS[_bulk_platform]) + list(bulk_close_targets(_bulk_platform))
 
 
-def side_origin_panel():
+def _left_button_down() -> bool:
+    """Read-only: is the physical left mouse button held right now?"""
+    import ctypes
+    return bool(ctypes.WinDLL("user32").GetAsyncKeyState(0x01) & 0x8000)
+
+
+def side_origin_panel(parent=None):
     """The side panel when the current action came from it, else None.
 
     Messages caused by something pressed in the side panel are shown at the
-    side panel's edge instead of the middle of the screen.
+    side panel's edge instead of the middle of the screen - also answers
+    that come back later (sheet updated, read done): the panel was the last
+    window used and the message belongs to the main window (parent).
     """
     try:
         active = QApplication.activeWindow()
@@ -261,28 +294,129 @@ def side_origin_panel():
             if panel is None or not isinstance(panel, QWidget):
                 continue
             from_panel = active is not None and (active is panel or active.parentWidget() is panel)
+            later = (getattr(widget, "_side_last_origin", False) is True
+                     and parent is not None and parent.window() is widget)
             if (getattr(widget, "_side_fill_active", False) is True
-                    or getattr(widget, "_side_action_active", False) is True or from_panel):
+                    or getattr(widget, "_side_action_active", False) is True
+                    or from_panel or later):
                 return panel
     except Exception:
         return None
     return None
 
 
+BESIDE_GAP = 8
+
+
+def panel_flyouts(panel) -> list:
+    """The side panel's own open windows (目前持倉, every extra one, ...)."""
+    found = [getattr(panel, name, None) for name in ("live_flyout", "event_flyout", "warning_flyout")]
+    extra = getattr(panel, "extra_live", None)
+    found += list(extra.values()) if isinstance(extra, dict) else []
+    return [flyout for flyout in found if flyout is not None and flyout.isVisible()]
+
+
+def beside_panel_obstacles(panel, exclude=None) -> list:
+    """What a popup beside the side panel must not cover: the panel, its
+    open 目前持倉 / 重大事件 / 警示 panels (wherever they were dragged), and
+    every other popup already placed beside it (notices, 重大消息)."""
+    rects = [panel.frameGeometry()]
+    rects += [flyout.frameGeometry() for flyout in panel_flyouts(panel)]
+    for widget in QApplication.topLevelWidgets():
+        if (widget is not exclude and widget.isVisible()
+                and getattr(widget, "_beside_side_panel", False) is True):
+            rects.append(widget.frameGeometry())
+    return rects
+
+
+def beside_panel_position(size, panel, *, exclude=None) -> QPoint:
+    """Top-left for a popup of `size` left of the side panel, touching
+    nothing in beside_panel_obstacles. Popups stack from the panel's top
+    edge downwards, each right under the one before; a column that is full
+    continues in a column further left."""
+    frame = panel.frameGeometry()
+    screen = QApplication.screenAt(frame.center()) or QApplication.primaryScreen()
+    area = screen.availableGeometry()
+    gap = BESIDE_GAP
+    width, height = size.width(), size.height()
+    obstacles = beside_panel_obstacles(panel, exclude)
+    top = max(area.top() + gap, min(frame.top(), area.bottom() - height - gap))
+
+    def free(x: int, y: int) -> bool:
+        if y + height > area.bottom() - gap + 1:
+            return False
+        rect = QRect(x, y, width, height).adjusted(-gap // 2, -gap // 2, gap // 2, gap // 2)
+        return not any(rect.intersects(other) for other in obstacles)
+
+    # Open 目前持倉 / 重大事件 next to the panel count as part of it: the
+    # popups make one column left of them (a flyout dragged away does not).
+    edge = frame.left()
+    flyouts = [flyout.frameGeometry() for flyout in panel_flyouts(panel)]
+    moved = True
+    while moved:
+        moved = False
+        for rect in flyouts:
+            if rect.left() < edge <= rect.right() + 1 + 3 * gap:
+                edge, moved = rect.left(), True
+    right = edge - gap - width
+    for _column in range(4):
+        x = max(area.left() + gap, right)
+        ys = sorted({top} | {other.bottom() + 1 + gap for other in obstacles
+                             if other.bottom() + 1 + gap >= top})
+        for y in ys:                                # topmost free place first
+            if free(x, y):
+                return QPoint(x, y)
+        # This column is full: the next column left of everything here.
+        column = [r for r in obstacles if r.right() >= x and r.left() < frame.left()]
+        if not column or x <= area.left() + gap:
+            break
+        right = min(r.left() for r in column) - gap - width
+    return QPoint(max(area.left() + gap, frame.left() - gap - width), top)
+
+
+_BESIDE_ORDER = [0]
+
+
 def place_beside_side_panel(box, panel) -> None:
-    """Put a popup just left of the side panel, vertically centred on it."""
+    """Put a popup just left of the side panel, never on top of the panel's
+    open 目前持倉 / 重大事件 or another popup that is already beside it:
+    the panel lays them out in one column (目前持倉, notices, 重大事件)."""
     try:
-        frame = panel.frameGeometry()
-        screen = QApplication.screenAt(frame.center()) or QApplication.primaryScreen()
-        area = screen.availableGeometry()
         box.adjustSize()
-        edge = panel.popup_left_edge() if hasattr(panel, "popup_left_edge") else frame.left()
-        x = max(area.left() + 8, edge - box.width() - 8)
-        y = frame.center().y() - box.height() // 2
-        y = max(area.top() + 8, min(y, area.bottom() - box.height() - 8))
-        box.move(x, y)
+        if not getattr(box, "_beside_side_panel", False):
+            _BESIDE_ORDER[0] += 1
+            box._beside_order = _BESIDE_ORDER[0]
+        box._beside_side_panel = True
+        box._beside_panel_owner = panel
+        if hasattr(panel, "layout_beside"):
+            panel.layout_beside(extra=box)
+        else:
+            box.move(beside_panel_position(box.frameGeometry().size(), panel, exclude=box))
     except Exception:
         pass
+
+
+def _message_icon_pixmap(glyph: str, fill: str, edge: str, ink: str, size: int = 30) -> QPixmap:
+    """Round message icon; the glyph is centred on its ink, not its font box."""
+    from PySide6.QtGui import QFont, QFontMetricsF
+    scale = 2
+    pixmap = QPixmap(size * scale, size * scale)
+    pixmap.fill(Qt.transparent)
+    pixmap.setDevicePixelRatio(scale)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(QPen(QColor(edge), 1))
+    painter.setBrush(QColor(fill))
+    painter.drawEllipse(QRectF(0.5, 0.5, size - 1, size - 1))
+    font = QFont("Segoe UI")
+    font.setPixelSize(18)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor(ink))
+    box = QFontMetricsF(font).tightBoundingRect(glyph)
+    painter.drawText(QPointF(size / 2 - box.center().x(), size / 2 - box.center().y()), glyph)
+    painter.end()
+    return pixmap
 
 
 class ThemedMessageBox(ThemedDialog):
@@ -337,6 +471,8 @@ class ThemedMessageBox(ThemedDialog):
         self._icon_label.setObjectName("messageIcon")
         self._icon_label.setFixedSize(30, 30)
         self._icon_label.setAlignment(Qt.AlignCenter)
+        # The circle is drawn in the pixmap (setIcon), not by the style sheet.
+        self._icon_label.setStyleSheet("background: transparent; border: 0;")
         message_row.addWidget(self._icon_label, 0, Qt.AlignTop)
         self._icon_label.hide()  # shown by setIcon(); never an empty circle
         text_stack = QVBoxLayout()
@@ -363,18 +499,56 @@ class ThemedMessageBox(ThemedDialog):
         self._body.addLayout(self._button_layout)
         self.setStyleSheet(DIALOG_THEME)
         self.install_chrome()
-        self._side_panel = side_origin_panel()
+        self._side_panel = side_origin_panel(parent)
         if self._side_panel is not None:
             # Belongs to the side panel, not the main window: clicking
             # elsewhere must not send it behind other windows together with
             # the main window. It stays up with the (always-on-top) panel.
             self.setParent(self._side_panel, self.windowFlags() | Qt.WindowStaysOnTopHint)
+            # The panel is hidden while platforms are operated: a notice
+            # about what was pressed there brings the panel back with it.
+            owner = getattr(self._side_panel, "app", None)
+            toggle = getattr(owner, "side_panel_checkbox", None)
+            if self._side_panel.isHidden() and toggle is not None and toggle.isChecked():
+                try:
+                    self._side_panel.show()
+                    self._side_panel.dock()
+                except Exception:
+                    pass
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        from .notice_order import register
+        register(self)
+        self._fit_height()
+        QTimer.singleShot(0, self, self._fit_height)
         if getattr(self, "_side_panel", None) is not None and not getattr(self, "_placed_beside", False):
             self._placed_beside = True
             place_beside_side_panel(self, self._side_panel)
+
+    def _fit_height(self) -> None:
+        """Wrapped text: Qt sizes the window for the text squeezed to a
+        narrower width, which leaves an empty band above the buttons. Fit the
+        height to the text at the real width (grows again if text grows)."""
+        layout = self.layout()
+        if layout is None or not layout.hasHeightForWidth() or not self.isVisible():
+            return
+        height = layout.totalHeightForWidth(self.width())
+        if height > 0 and height != self.height():
+            self.setMinimumHeight(height)
+            self.resize(self.width(), height)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            QTimer.singleShot(0, self, self._fit_height)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        panel = getattr(self, "_beside_panel_owner", None)
+        if panel is not None and hasattr(panel, "layout_beside"):
+            # Closed: the notices under it move up.
+            QTimer.singleShot(0, panel, panel.layout_beside)
 
     def setIcon(self, icon) -> None:
         glyph, severity = {
@@ -383,7 +557,15 @@ class ThemedMessageBox(ThemedDialog):
             QtMessageBox.Warning: ("!", "warning"),
             QtMessageBox.Critical: ("×", "critical"),
         }.get(icon, ("i", "information"))
-        self._icon_label.setText(glyph)
+        # Drawn, not typed: the glyph is centred on its ink so 「!」 and 「?」
+        # sit exactly in the middle of the circle. 「!」「?」「i」 are all blue.
+        fill, edge, ink = {
+            "critical": ("#3b292b", "#704246", "#ffb8bc"),
+            "information": ("#28313a", "#3d596b", "#b9e1f1"),
+        }.get(severity, ("#263343", "#3a5879", "#b9d8ff"))
+        self._icon_label.setText("")
+        self._icon_label.setAccessibleName(glyph)
+        self._icon_label.setPixmap(_message_icon_pixmap(glyph, fill, edge, ink))
         self._icon_label.show()
         self._icon_label.setProperty("severity", severity)
         self._icon_label.style().unpolish(self._icon_label)
@@ -396,15 +578,22 @@ class ThemedMessageBox(ThemedDialog):
             title_label.setText(str(title))
 
     def setText(self, text: str) -> None:
-        self._primary_text.setText(str(text))
+        from .waiting_text import set_waiting_label
+        set_waiting_label(self._primary_text, text)
+        if self.isVisible():
+            QTimer.singleShot(0, self, self._fit_height)
 
     def setInformativeText(self, text: str) -> None:
-        self._informative_text.setText(str(text))
+        from .waiting_text import set_waiting_label
+        set_waiting_label(self._informative_text, text)
         self._informative_text.setVisible(bool(text))
+        if self.isVisible():
+            QTimer.singleShot(0, self, self._fit_height)
 
     def setCheckBox(self, checkbox: QCheckBox | None) -> None:
         if checkbox is not None:
             checkbox.setParent(self)
+            install_checkmark_only_indicator(checkbox)   # white tick only
             self._auxiliary_layout.addWidget(checkbox)
 
     def addButton(self, text: str, role) -> QPushButton:
@@ -417,7 +606,7 @@ class ThemedMessageBox(ThemedDialog):
             lambda checked=False, target=button: self._on_message_button(target)
         )
         self._buttons.append(button)
-        self._button_layout.insertWidget(self._button_layout.count() - 1, button)
+        self._button_layout.addWidget(button)      # after the stretch: right side
         return button
 
     def _on_message_button(self, button: QPushButton) -> None:
@@ -450,12 +639,17 @@ class ThemedMessageBox(ThemedDialog):
         box.setWindowTitle(str(title))
         box.setIcon(icon)
         box.setText(str(text))
+        if (button_flags == int(QtMessageBox.Ok) and parent is not None
+                and (parent.objectName() == "tradingHelperMain" or parent.property("phoneDialog") is True)):
+            box.setProperty("phoneDialog", True)
         for standard, label, role in cls._STANDARD_BUTTONS:
             standard_value = int(standard)
             if not button_flags & standard_value:
                 continue
             button_label = (button_texts or {}).get(standard_value, label)
             button = box.addButton(button_label, role)
+            if box.property("phoneDialog") is True and button_flags == int(QtMessageBox.Ok):
+                button.setProperty("phoneDismiss", True)
             box._standard_by_button[button] = standard
             box._button_by_standard[standard_value] = button
         if not box._buttons:
@@ -509,6 +703,23 @@ class ThemedMessageBox(ThemedDialog):
 
 QMessageBox = ThemedMessageBox
 
+# 進場倒數 presets in 設定 (plus 自訂, 1-60 s).
+ENTRY_COUNTDOWN_CHOICES = (10, 15, 20)
+# 「訂單已結束」 card: just long enough to notice the TP/SL (the desktop and
+# phone notices stay; this card is not a log).
+AFTER_CLOSE_CARD_SECONDS = 30
+# A one-side position not read for this long (its cTrader minimized) is read
+# the way a close confirmation is: shown without focus, read, minimized.
+SINGLE_STALE_SECONDS = 120
+
+
+def _same_sheet_value(old, new) -> bool:
+    old, new = str(old).strip(), str(new).strip()
+    if old == new:
+        return True
+    a, b = decimal_value(old), decimal_value(new)
+    return a is not None and a == b
+
 # TradingView drawing is hidden for now (not used); while hidden it is off.
 TRADINGVIEW_ENABLED = False
 
@@ -522,8 +733,290 @@ def next_profile_name(existing) -> str:
     return f"方案{number}"
 
 
+PROFILE_NAME_SIZES = ("5k", "10k", "25k", "50k", "100k", "200k")
+PROFILE_NAME_KINDS = ("考試", "真金")
+
+
+def profile_name_suggestions(text: str) -> list[str]:
+    """考試商_金額 first, then 考試商_金額_考試／真金; nothing once complete."""
+    text = text.strip()
+    if not text:
+        return []
+    firm, sep, rest = text.partition("_")
+    if not sep:
+        return [f"{text}_{size}" for size in PROFILE_NAME_SIZES]
+    size, sep, kind = rest.partition("_")
+    if not sep:
+        if size in PROFILE_NAME_SIZES:
+            return [f"{text}_{k}" for k in PROFILE_NAME_KINDS]
+        return [name for name in (f"{firm}_{s}" for s in PROFILE_NAME_SIZES)
+                if name.lower().startswith(text.lower())]
+    if size not in PROFILE_NAME_SIZES:
+        return []
+    return [name for name in (f"{firm}_{size}_{k}" for k in PROFILE_NAME_KINDS)
+            if name.startswith(text) and name != text]
+
+
+def attach_profile_name_suggestions(entry: QLineEdit) -> QCompleter:
+    """Drop-down under the 方案名稱 box: pick one and the next step shows."""
+    model = QStringListModel(entry)
+    completer = QCompleter(model, entry)
+    completer.setCaseSensitivity(Qt.CaseInsensitive)
+    completer.setCompletionMode(QCompleter.UnfilteredPopupCompletion)
+    completer.setMaxVisibleItems(8)
+    completer.popup().setObjectName("profileNameSuggestions")
+    completer.popup().setStyleSheet(
+        "QListView { background: #141f2e; color: #e8eef6; border: 1px solid #26374b;"
+        " outline: 0; padding: 2px; }"
+        " QListView::item { padding: 4px 8px; }"
+        " QListView::item:selected { background: #2b3f5c; color: #ffffff; }")
+    entry.setCompleter(completer)
+
+    def refresh(text: str) -> None:
+        options = profile_name_suggestions(text)
+        model.setStringList(options)
+        if options and entry.hasFocus():
+            completer.complete()
+        else:
+            completer.popup().hide()
+
+    entry.textEdited.connect(refresh)
+    # After a pick the box shows it, then the next choices appear.
+    completer.activated.connect(
+        lambda value: QTimer.singleShot(0, lambda: refresh(entry.text())))
+    return completer
+
+
+SYMBOL_SPAN = "<span style=\"font-family:'Segoe UI Symbol'\">{}</span>"
+
+
+def toast_rows_html(text: str, tail: str = "") -> str:
+    """「標題：甲\n乙；下一行」 -> one centred part per 「；」:
+    - 「標題：」 with items: one block (items start right after the colon),
+      the block centred as a whole;
+    - a plain line: that line centred on its own.
+    tail (e.g. 「…另有 N 則…」) goes at the end of the last line."""
+    import html
+    segments = str(text).split("；")
+    parts = []
+    for index, segment in enumerate(segments):
+        label, colon, rest = segment.partition("：")
+        # A block only for 「標題：」 with several items under it; a single
+        # 「甲：乙」 line (e.g. one balance) is a plain centred line.
+        # 「標題\n甲：乙」 (the 「：」 is in a later line): plain centred
+        # lines, not the title glued to 「甲：」 as one label.
+        if not colon or len(label) > 24 or "\n" not in rest or "\n" in label:
+            label, rest = "", segment
+        items = [html.escape(item) for item in rest.split("\n")]
+        if tail and index == len(segments) - 1:
+            items[-1] += "　" + html.escape(tail)
+        # 「✓」「⚠」 from a symbol font: the first line's ✓ was drawn as a box.
+        items = [item.replace("✓", SYMBOL_SPAN.format("✓")).replace("⚠", SYMBOL_SPAN.format("⚠"))
+                 for item in items]
+        if label:
+            parts.append(
+                "<table align='center' cellspacing='0' cellpadding='1'><tr>"
+                f"<td style='white-space:nowrap; vertical-align:top'>{html.escape(label + colon)}</td>"
+                f"<td style='vertical-align:top'>{'<br>'.join(items)}</td></tr></table>")
+        else:
+            parts.append(f"<p align='center' style='margin:1px 0'>{'<br>'.join(items)}</p>")
+    return "".join(parts)
+
+
+TOAST_MAX_ROWS = 6   # more 「；」 rows: the first ones + 「…另有 N 則…」
+SCREEN_TOAST_LIFT = 70   # side panel 快訊: this far above the screen's bottom edge
+
+
+def _toast_logger(parent):
+    for owner in (parent, getattr(parent, "app", None)):
+        log = getattr(owner, "log", None)
+        if callable(log):
+            return log
+    return None
+
+
+class _FloatingToast(QLabel):
+    """A see-through floating window does not paint a style sheet
+    background (only the text showed, straight on the screen), so the pill
+    is drawn here."""
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#4a4258"), 1))
+        painter.setBrush(QColor("#24202e"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 13, 13)
+        painter.end()
+        super().paintEvent(event)
+
+
+ENTRY_DONE_TOAST_MS = 3000  # 進場完成快訊（電腦＋手機）：只瞄第一行點差
+
+
+def _window_spot_visible(window, y: int) -> bool:
+    """Is the middle of this window, y below its top edge, really on screen -
+    not minimised, not hidden, no other program in front of it there?"""
+    if not window.isVisible() or window.isMinimized():
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(wintypes.HWND(int(window.winId())), ctypes.byref(rect)):
+            return True
+        point = wintypes.POINT((rect.left + rect.right) // 2,
+                               rect.top + int(y * float(window.devicePixelRatioF())))
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(wintypes.HWND(user32.WindowFromPoint(point)), ctypes.byref(owner))
+        return owner.value == os.getpid()
+    except Exception:
+        return True
+
+
+def flash_toast(parent: QWidget, text: str, ms: int = 2000, *, logged: bool = False,
+                floating: bool = False) -> QLabel:
+    """Pill under 帳號進度 (see toast_top); shows for ~2 s, then fades away.
+    More than TOAST_MAX_ROWS rows: the rest is folded into one row that
+    points to 紀錄 (where the whole text is written unless already logged)."""
+    from PySide6.QtCore import QPropertyAnimation
+    from PySide6.QtWidgets import QGraphicsOpacityEffect
+    # From the side panel (pressed there, or shown for it): the side panel
+    # is too narrow, so the 快訊 shows at the bottom middle of the screen.
+    side = parent if hasattr(parent, "layout_beside") else (
+        side_origin_panel(parent) if floating else None)
+    if side is not None and not side.isVisible():
+        side = None
+    if side is not None:
+        parent, floating = side, True
+    cache_name = ("_screen_toast" if side is not None
+                  else "_entry_success_toast" if floating else "_flash_toast")
+    toast = getattr(parent, cache_name, None)
+    if toast is None:
+        toast = _FloatingToast() if floating else QLabel(parent)
+        if floating:
+            # WindowTransparentForInput: clicks pass through to the platform
+            # under it - a 快訊 over a box LAB is filling never eats the click.
+            toast.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                                 | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+            toast.setAttribute(Qt.WA_ShowWithoutActivating, True)
+            toast.setAttribute(Qt.WA_TranslucentBackground, True)
+            parent.destroyed.connect(toast.deleteLater)
+        toast.setObjectName("flashToast")
+        toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        # Floating: the same size and text, the pill painted by _FloatingToast.
+        toast.setStyleSheet(
+            "QLabel#flashToast { background: %s; border: 1px solid %s;"
+            " border-radius: 13px; color: #ece8f4; padding: 4px 14px; font-size: 12px; }"
+            % (("transparent", "transparent") if floating else ("#24202e", "#4a4258")))
+        effect = QGraphicsOpacityEffect(toast)
+        toast.setGraphicsEffect(effect)
+        toast._fade = QPropertyAnimation(effect, b"opacity", toast)
+        toast._fade.setDuration(300)
+        toast._timer = QTimer(toast)
+        toast._timer.setSingleShot(True)
+
+        def fade() -> None:
+            toast._fade.stop()
+            toast._fade.setStartValue(1.0)
+            toast._fade.setEndValue(0.0)
+            toast._fade.start()
+
+        toast._timer.timeout.connect(fade)
+        toast._fade.finished.connect(
+            lambda: toast.hide() if toast.graphicsEffect().opacity() < 0.05 else None)
+        setattr(parent, cache_name, toast)
+    # Long text wraps (「；」 = next line, 「\n」 = more items of the same
+    # line, lined up after its 「：」) and stays up longer: about 0.12 s per
+    # character on top of the given time, at most 20 s.
+    text = str(text)
+    # Every shown line counts: 「；」 rows and the 「\n」 items inside them.
+    rows = [row.split("\n") for row in text.split("；")]
+    total = sum(len(items) for items in rows)
+    tail = ""
+    if total > TOAST_MAX_ROWS:
+        tail = f"…另有 {total - TOAST_MAX_ROWS} 則，完整內容在紀錄頁的操作紀錄"
+        if not logged:
+            log = _toast_logger(parent)
+            if log is not None:
+                log(text.replace(chr(10), "、"))
+        kept, room = [], TOAST_MAX_ROWS
+        for items in rows:
+            if room <= 0:
+                break
+            kept.append("\n".join(items[:room]))
+            room -= len(items[:room])
+        text = "；".join(kept)
+    if len(text) > 20:                   # short notes (countdowns) keep their time
+        ms = max(ms, min(20000, ms + 120 * (len(text) - 20)))
+    toast.setWordWrap(False)
+    toast.setMinimumSize(0, 0)
+    toast.setMaximumSize(16777215, 16777215)
+    if "；" in text or "\n" in text or tail:
+        toast.setTextFormat(Qt.RichText)
+        from .waiting_text import set_waiting_label
+        set_waiting_label(toast, toast_rows_html(text, tail))
+    else:
+        toast.setTextFormat(Qt.PlainText)
+        from .waiting_text import set_waiting_label
+        set_waiting_label(toast, text)
+    toast.adjustSize()
+    if side is not None:
+        area = (QApplication.screenAt(side.frameGeometry().center())
+                or QApplication.primaryScreen()).availableGeometry()
+        limit = max(200, min(1232, area.width() - 120))
+    else:
+        limit = max(200, parent.width() - 60)
+    if toast.width() > limit:
+        toast.setWordWrap(True)
+        toast.setFixedWidth(limit)
+        toast.setFixedHeight(toast.heightForWidth(limit))
+    # The first line starts at the top of 帳號進度 (parent.toast_top()) and
+    # more lines go downwards; too tall to fit there: moved up just enough.
+    top_of = getattr(parent, "toast_top", None)
+    top = None
+    if callable(top_of):
+        try:
+            top = top_of()
+        except Exception:
+            top = None
+    if top is None:                      # others: bottom centre, as before
+        lift = 14 + 3 * toast.fontMetrics().lineSpacing()
+        top = parent.height() - toast.height() - lift
+    top = max(8, min(int(top), parent.height() - toast.height() - 8))
+    toast.move((parent.width() - toast.width()) // 2, top)
+    if side is None and floating and not _window_spot_visible(parent, top + toast.height() // 2):
+        # The main window is minimised / behind the platforms: where it used
+        # to be is the middle of the platforms (使用者 2026-12-11). Same
+        # place as a 快訊 of the side panel.
+        area = parent.screen().availableGeometry()
+        toast.move(area.left() + (area.width() - toast.width()) // 2,
+                   area.bottom() - toast.height() - SCREEN_TOAST_LIFT)
+    elif side is not None:
+        # Bottom middle of the screen the side panel is on; more lines grow
+        # upwards.
+        toast.move(area.left() + (area.width() - toast.width()) // 2,
+                   area.bottom() - toast.height() - SCREEN_TOAST_LIFT)
+    elif floating:
+        geometry = parent.geometry()
+        point = geometry.topLeft() + QPoint((geometry.width() - toast.width()) // 2, top)
+        screen = parent.screen().availableGeometry()
+        point.setX(max(screen.left() + 8, min(point.x(), screen.right() - toast.width() - 8)))
+        point.setY(max(screen.top() + 8, min(point.y(), screen.bottom() - toast.height() - 8)))
+        toast.move(point)
+    toast._fade.stop()
+    toast.graphicsEffect().setOpacity(1.0)
+    toast.show()
+    toast.raise_()
+    toast._timer.start(ms)
+    return toast
+
+
 def themed_input_text(
     parent: QWidget, title: str, label_text: str, text: str = "",
+    *, profile_name: bool = False,
 ) -> tuple[str, bool]:
     """Single-line text prompt using the application's own window chrome."""
     dialog = ThemedDialog(parent)
@@ -536,6 +1029,8 @@ def themed_input_text(
     entry = QLineEdit(dialog)
     entry.setText(text)
     entry.selectAll()  # a prefilled suggestion is replaced by typing
+    if profile_name:
+        dialog._name_completer = attach_profile_name_suggestions(entry)
     layout.addWidget(entry)
     buttons = QHBoxLayout()
     buttons.addStretch(1)
@@ -695,6 +1190,20 @@ class _InlineFieldControls(QObject):
         self.right.move(max(0, width - 2 - self.right.width()), 2)
 
 
+class _DayStartButton(QToolButton):
+    """Flag in 每日獲利/虧損: its tooltip is built when shown, so it always
+    names today's 初始餘額 (or says there is none yet)."""
+
+    def __init__(self, parent, tip_source):
+        super().__init__(parent)
+        self._tip_source = tip_source
+
+    def event(self, event):
+        if event.type() == QEvent.ToolTip:
+            self.setToolTip(self._tip_source())
+        return super().event(event)
+
+
 class UiSignals(QObject):
     log = Signal(str)
     status = Signal(str)
@@ -706,6 +1215,7 @@ class UiSignals(QObject):
     balance_warning = Signal(object)
     balance_warning_cleared = Signal(object)
     trade_values_preview = Signal(object)
+    sheet_value_error = Signal(object)
     sheet_validation = Signal(object)
     trade_settings_finished = Signal()
     operation_started = Signal()
@@ -717,14 +1227,36 @@ class UiSignals(QObject):
     parameter_write_retry = Signal()
     external_price_result = Signal(object)
     ctrader_decimal_suggestion = Signal(object)
+    ctrader_learned = Signal(object)
+    contract_converted = Signal(object)
+    margin_reminder = Signal(object)
     duplicate_entry_decision = Signal(object)
     window_binding_result = Signal(object)
     auto_entry_result = Signal(object)
     remote_task_result = Signal(object)
     close_both_result = Signal(str)
+    platform_launch_note = Signal(str)
+    product_sl_note = Signal(str)   # 換商品後新抽的預期止損（快訊）
+    platform_launch_progress = Signal(object)
+    platform_launch_queued = Signal(object)
+    platform_balances_read = Signal(object)
+    platform_pnl_readback = Signal(object)
+    parameters_written = Signal(object)
+    platforms_missing_at_start = Signal(object)
+    sheet_title = Signal(object)
     internal_balance_read = Signal(object)
     live_pnl = Signal(object)
+    live_pnl_raw = Signal(object)  # read loop; becomes live_pnl after the card rule
     live_pnl_closed = Signal(object)
+    entry_countdown = Signal(object)
+    operation_hint_text = Signal(str)
+    single_entry_done = Signal(object)
+    parameters_changed = Signal()  # a hand update really changed sheet values
+    single_live_check = Signal(object)  # one-side (cTrader) position read back
+    after_close_background = Signal(object)
+    close_balance_watch = Signal(object)
+    next_sl_prepared = Signal(object)
+    close_selection_read = Signal(object)  # read-only holdings available for selection
 
 
 class ProfileItemDelegate(QStyledItemDelegate):
@@ -795,8 +1327,9 @@ class ToolbarMenuButton(QToolButton):
 class ExpectedSlWarningBadge(QLabel):
     """Draw a tiny warning mark directly, avoiding font-baseline offsets."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, color: str = "#fa5362") -> None:
         super().__init__("", parent)
+        self._badge_color = color
         self.setObjectName("expectedSlWarningBadge")
         self.setFixedSize(12, 12)
         self.setAccessibleName("預期止損提醒")
@@ -805,7 +1338,7 @@ class ExpectedSlWarningBadge(QLabel):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#fa5362"))
+        painter.setBrush(QColor(self._badge_color))
         painter.drawEllipse(0, 0, self.width() - 1, self.height() - 1)
 
         center_x = (self.width() - 1) / 2
@@ -820,6 +1353,25 @@ class ExpectedSlWarningBadge(QLabel):
         painter.end()
 
 
+class ProfileListView(QListView):
+    """方案 list that can still be reordered by dragging, but a click with a
+    small hand movement selects the 方案 instead of starting a drag (that
+    closed the list without switching, so it took two clicks)."""
+
+    DRAG_DISTANCE = 18
+
+    def mousePressEvent(self, event):
+        self._press_at = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        start = getattr(self, "_press_at", None)
+        if (start is not None and event.buttons() & Qt.LeftButton
+                and (event.position().toPoint() - start).manhattanLength() < self.DRAG_DISTANCE):
+            return  # not a drag yet
+        super().mouseMoveEvent(event)
+
+
 class DraggableProfileCombo(ChevronCombo):
     orderChanged = Signal(list)
 
@@ -827,7 +1379,7 @@ class DraggableProfileCombo(ChevronCombo):
         super().__init__()
         self._model = QStandardItemModel(self)
         self.setModel(self._model)
-        view = QListView()
+        view = ProfileListView()
         view.setDragDropMode(QAbstractItemView.InternalMove)
         view.setDefaultDropAction(Qt.MoveAction)
         view.setDragDropOverwriteMode(False)
@@ -962,7 +1514,10 @@ class SheetNoteIndicator(QLabel):
         self._popup.hide()
 
 
-class TradingHelperApp(FramelessNativeMixin, QMainWindow):
+from .close_lifecycle import CloseLifecycleMixin
+
+
+class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     # Emitted once the main window has really closed. main.py quits on this
     # instead of Qt's "last window closed": while the main window is hidden
     # for an operation, closing a parentless popup used to end the app.
@@ -982,7 +1537,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.setWindowIcon(QIcon(str(APP_ICON)))
         self.resize(1150, 630)
         self.setMinimumWidth(1020)
-        self.setMinimumHeight(660)
+        self.setMinimumHeight(620)
         self.phase_timing_store = LocalPhaseTimingStore(
             APP_DIR / "diagnostics" / "workflow_phase_timings.jsonl"
         )
@@ -993,6 +1548,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._profile_switching = False
         self.reader = SheetReader()
         self.instruction: TradeInstruction | None = None
+        self.sheet_instruction: TradeInstruction | None = None   # the sheet's own TP/SL (隨機前)
+        self._random_used: TradeInstruction | None = None
         self.ruler_sheet_values: dict[str, dict[str, str]] | None = None
         self.ruler_sheet_status = "等待試算表資料"
         # A typed balance/P&L is a draft until that field's Enter key or
@@ -1018,6 +1575,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._fill_task_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._active_tasks = 0
+        self._live_pause_tasks = 0
         self._update_in_progress = False
         self._allow_update_exit = False
         self._fill_confirmed_text: dict[str, str] = {}
@@ -1030,18 +1588,46 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.signals.status.connect(self._set_status)
         self.signals.error.connect(self._show_error)
         self.signals.close_both_result.connect(self._show_close_both_result)
+        self.signals.platform_launch_note.connect(self._show_platform_launch_note)
+        self.signals.product_sl_note.connect(self._show_platform_launch_note)
+        self.signals.platform_launch_progress.connect(self._show_platform_launch_progress)
+        self.signals.platform_launch_queued.connect(self._open_platform_names)
+        self.signals.platform_balances_read.connect(self._platform_balances_done)
+        self.signals.platform_pnl_readback.connect(self._platform_pnl_readback_done)
+        self.signals.parameters_written.connect(self._after_parameters_written)
+        self.signals.platforms_missing_at_start.connect(self._ask_open_platforms_at_start)
+        self.signals.sheet_title.connect(self._show_sheet_title)
         self.signals.internal_balance_read.connect(self._apply_internal_balance_read)
         self.signals.live_pnl.connect(self._show_live_pnl)
+        self.signals.live_pnl_raw.connect(self._on_live_raw)
+        self.signals.parameters_changed.connect(self._after_close_user_action)
+        self.signals.single_live_check.connect(self._single_live_checked)
         self.signals.live_pnl_closed.connect(self._live_pnl_closed)
+        self.signals.after_close_background.connect(self._after_close_background_done)
+        self.signals.close_balance_watch.connect(self._close_balance_watch_read)
+        self.signals.next_sl_prepared.connect(self._next_sl_done)
+        from .close_selection import apply_selection
+        self.signals.close_selection_read.connect(lambda payload: apply_selection(self, payload))
+        # 場內 on another device: the summary follows the user's own 更新.
+        self.signals.parameters_changed.connect(
+            lambda: setattr(self, "_after_close_manual_armed",
+                            time.monotonic() < getattr(self, "_after_close_manual_until", 0)))
+        self._single_recheck: dict[str, str] = {}
         self._rest_close_done: set[str] = set()
         self._rest_close_countdown = None
         self._rest_close_timer = QTimer(self)
         self._rest_close_timer.setInterval(15_000)
         self._rest_close_timer.timeout.connect(self._check_rest_close)
         self._rest_close_timer.start()
+        # Holidays: each one told ONCE, also across restarts (kept on disk a
+        # few days); the same 15 s timer keeps checking for new ones.
+        self._special_day_notified: set[str] = self._load_special_day_notified()
+        self._rest_close_timer.timeout.connect(lambda: self._check_special_days())
+        QTimer.singleShot(1500, self, lambda: self._check_special_days())
         self.signals.ctrader_decimal_suggestion.connect(
             self._show_ctrader_decimal_suggestion
         )
+        self.signals.contract_converted.connect(self._after_contract_converted)
         self.signals.duplicate_entry_decision.connect(
             self._show_duplicate_entry_decision
         )
@@ -1052,6 +1638,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.signals.balance_warning.connect(self._set_balance_warning)
         self.signals.balance_warning_cleared.connect(self._clear_balance_warning)
         self.signals.trade_values_preview.connect(self._show_trade_values_preview)
+        self.signals.sheet_value_error.connect(self._sheet_value_error)
         self.signals.sheet_validation.connect(self._show_sheet_validation)
         self.signals.trade_settings_finished.connect(self._finish_trade_settings_write)
         self.signals.operation_started.connect(self._hide_for_operation)
@@ -1062,12 +1649,18 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._window_binding_dialog = None
         self._auto_entry_receipt = None
         self.emergency = EmergencyController(self._emergency_callback)
+        self.emergency.on_commit.append(self._entry_started)
         self.windows = WindowController(self.emergency)
         threading.Thread(target=self.windows.warm_ocr, daemon=True).start()
         self.automation = PlatformAutomation(
             self.store.data, self.windows, self.emergency, self.log,
             profile_name=self.profiles.active_name,
         )
+        # A pip / index name a fill confirmed on screen is saved on THIS
+        # thread (the fill runs in a worker).
+        self.signals.ctrader_learned.connect(self._store_ctrader_learned)
+        self.signals.margin_reminder.connect(self._show_margin_reminder)
+        self.automation.learned_callback = self.signals.ctrader_learned.emit
         self._build()
         # Style only our test helper widgets; all existing business callbacks remain intact.
         self.setStyleSheet(MAIN_THEME)
@@ -1075,8 +1668,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.signals.entry_price_reset.connect(self.entry_price_value.clear)
         self.signals.parameter_inputs_reset.connect(self._clear_parameter_inputs)
         self.signals.parameter_write_busy.connect(self._set_parameter_write_busy)
-        self.signals.parameter_write_retry.connect(self.update_all_trade_parameters)
+        self.signals.parameter_write_retry.connect(self._retry_parameter_write)
         self.signals.external_price_result.connect(self._show_external_price_result)
+        self.signals.operation_hint_text.connect(self.set_operation_hint_text)
+        self.signals.single_entry_done.connect(self._show_single_entry_done)
+        self.signals.remote_task_result.connect(self._other_device_sync_finished)
         self._build_operation_hint()
         self._dock_top()
         QApplication.instance().installEventFilter(self)
@@ -1085,7 +1681,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # Some Windows launcher/chrome combinations apply startup placement
         # *after* QWidget.__init__. Reapply the compact size once shown.
         QTimer.singleShot(80, self._dock_top)
+        self._startup_platform_check_pending = True
         QTimer.singleShot(350, self.read_sheet)
+        QTimer.singleShot(4000, self._prewarm_profile_sheets)
         self._mobile_resume_timer = QTimer(self)
         self._mobile_resume_timer.setSingleShot(True)
         self._mobile_resume_timer.timeout.connect(self._resume_mobile_remote)
@@ -1126,12 +1724,20 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             except ValueError as exc:
                 QMessageBox.warning(self, '手機連線', str(exc))
 
+    OPERATION_HINT = "操作進行中｜按 ESC 或右鍵停止"
+
+    def _entry_started(self) -> None:
+        """Any thread: the first order (or 平倉) is about to be clicked - from
+        here it is finished, never stopped half way."""
+        word = "平倉" if getattr(self, "_active_task_name", "") == "兩邊平倉" else "進場"
+        self.signals.operation_hint_text.emit(f"正在{word}｜完成前不能停止")
+
     def _build_operation_hint(self) -> None:
         self._operation_restore_geometry = None
         self._operation_restore_maximized = False
         self._operation_screen = None
         self._calibration_dialog_active = False
-        self.operation_hint = QLabel("操作進行中｜按 ESC 或右鍵停止")
+        self.operation_hint = QLabel(self.OPERATION_HINT)
         self.operation_hint.setWindowFlags(
             Qt.Tool
             | Qt.FramelessWindowHint
@@ -1178,9 +1784,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             )
         self.operation_hint.show()
         self.operation_hint.raise_()
+        self._park_notices()
 
     def set_operation_hint_text(self, text: str) -> None:
-        self.operation_hint.setText(text)
+        set_waiting_label(self.operation_hint, text)
         self.operation_hint.adjustSize()
         screen = self._operation_screen
         if screen is None or not shiboken6.isValid(screen):
@@ -1196,7 +1803,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.operation_hint.raise_()
 
     def _restore_after_operation(self) -> None:
+        self._unpark_notices()
         self.operation_hint.hide()
+        self.set_operation_hint_text(self.OPERATION_HINT)   # not the last one's words
         panel = getattr(self, "side_panel", None)
         if getattr(self, "_side_fill_active", False) is True:
             # Side-origin fills keep the broker visible. The collapsed
@@ -1243,6 +1852,51 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         except Exception:
             crash_log.record("re-dock sidebar after operation")
 
+    def _park_notices(self) -> None:
+        """While the platforms are operated, our always-on-top notices must
+        not cover a price or field the automation reads or clicks (2026-12-08:
+        the MT5 quote could not be read during a phone entry). They move off
+        screen - still open and still on the phone - and come back when the
+        operation ends. Questions waiting for an answer (modal) stay put.
+        Runs again every 0.2 s for notices that appear meanwhile."""
+        parked = self.__dict__.setdefault("_parked_notices", {})
+        screens = QApplication.screens()
+        if not screens:
+            return
+        area = screens[0].virtualGeometry()
+        keep = (self, getattr(self, "operation_hint", None), getattr(self, "side_panel", None))
+        for widget in QApplication.topLevelWidgets():
+            try:
+                if (any(widget is other for other in keep) or not widget.isVisible()
+                        or not isinstance(widget, (QDialog, _FloatingToast)) or widget.isModal()
+                        or not widget.windowFlags() & Qt.WindowStaysOnTopHint
+                        or not widget.frameGeometry().intersects(area)):
+                    continue
+                # A notice moved back meanwhile (re-laid out beside the side
+                # panel) is parked again from its new place.
+                parked[id(widget)] = (widget, widget.pos())
+                widget.move(area.right() + 400, area.top())
+            except RuntimeError:
+                continue
+        timer = getattr(self, "_park_timer", None)
+        if timer is None:
+            timer = self._park_timer = QTimer(self)
+            timer.setInterval(200)
+            timer.timeout.connect(self._park_notices)
+        if not timer.isActive():
+            timer.start()
+
+    def _unpark_notices(self) -> None:
+        timer = getattr(self, "_park_timer", None)
+        if timer is not None:
+            timer.stop()
+        for widget, position in (self.__dict__.pop("_parked_notices", None) or {}).values():
+            if shiboken6.isValid(widget):
+                try:
+                    widget.move(position)
+                except RuntimeError:
+                    pass
+
     def initialize_side_panel(self) -> None:
         self._get_event_calendar()  # Alerts also run when the sidebar is disabled.
         # Opening the helper parks the side panel at the screen edge; it only
@@ -1272,6 +1926,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 or not self.can_update()):
             return
         self._side_fill_active = True
+        self._side_last_origin = True
         panel.set_collapsed(True)
         try:
             self._launch_fill(("internal", "external"))
@@ -1376,12 +2031,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.profile_manage_button.setIcon(themed_icon("gear", "#b8afb9", 16))
         self.profile_manage_button.setIconSize(QSize(16, 16))
         self.profile_manage_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.profile_manage_button.setToolTip("建立、儲存、重新命名或刪除目前方案")
+        self.profile_manage_button.setToolTip("建立、重新命名或刪除目前方案")
         self.profile_manage_button.setPopupMode(QToolButton.InstantPopup)
         self.profile_manage_menu = QMenu(self.profile_manage_button)
         for label, icon_name, callback in (
             ("建立新方案", "plus", self.create_profile),
-            ("儲存目前方案", "save", self.save_current_profile),
             ("重新命名目前方案", "edit", self.rename_profile),
         ):
             action = self.profile_manage_menu.addAction(
@@ -1408,7 +2062,27 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         help_button.setIconSize(QSize(16, 16))
         help_button.clicked.connect(self.open_help)
         top_row.addWidget(help_button)
+        # 開啟平台: start each 方案's cTrader / MT5 the way it was bound.
+        self.open_platforms_button = QPushButton("開啟平台")
+        self.open_platforms_button.setObjectName("headerOpenPlatformsButton")
+        self.open_platforms_button.setIcon(themed_icon("open-app"))
+        self.open_platforms_button.setIconSize(QSize(16, 16))
+        self.open_platforms_menu = QMenu(self.open_platforms_button)
+        self.open_platforms_menu.setStyleSheet(
+            "QMenu {background:#17151e;color:#eae4f2;border:1px solid #3c3548;"
+            "border-radius:7px;padding:4px;} QMenu::item {padding:5px 16px;}"
+            " QMenu::item:selected {background:#2c2638;}")
+        self.open_current_platforms_action = self.open_platforms_menu.addAction("開啟目前方案的平台")
+        self.open_current_platforms_action.triggered.connect(lambda: self.open_platforms(False))
+        self.open_all_platforms_action = self.open_platforms_menu.addAction("開啟全部方案的平台")
+        self.open_all_platforms_action.triggered.connect(lambda: self.open_platforms(True))
+        self.open_platforms_menu.aboutToShow.connect(self._refresh_open_platforms_menu)
+        self.open_platforms_button.clicked.connect(
+            lambda: self.open_platforms_menu.popup(self.open_platforms_button.mapToGlobal(
+                QPoint(0, self.open_platforms_button.height() + 2))))
+        top_row.addWidget(self.open_platforms_button)
         sheet_url_button = QPushButton("打開試算表")
+        self.sheet_url_button = sheet_url_button   # tooltip: the sheet's full name
         sheet_url_button.setObjectName("headerSheetButton")
         sheet_url_button.setIcon(themed_icon("link"))
         sheet_url_button.setIconSize(QSize(16, 16))
@@ -1473,12 +2147,44 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         )
         self.side_panel_checkbox.toggled.connect(self.toggle_side_panel)
         display_layout.addWidget(self.side_panel_checkbox)
+        # 側邊快捷's 目前持倉 (the same for every 方案).
+        self.side_live_two = QCheckBox("側邊同時顯示兩個持倉", display_container)
+        self.side_live_two.setToolTip("兩個方案同時持倉時，自動多開一個持倉視窗。\n"
+                                      "不勾選：要看時按「目前持倉」方案清單右邊的小視窗圖示。")
+        self.side_live_two.setChecked(bool(self._shared_setting("side_live_two", True)))
+        self.side_live_two.toggled.connect(self._side_live_two_changed)
+        display_layout.addWidget(self.side_live_two)
+        size_row = QWidget(display_container)
+        size_layout = QHBoxLayout(size_row)
+        size_layout.setContentsMargins(0, 2, 0, 2)
+        size_layout.setSpacing(6)
+        size_layout.addWidget(QLabel("側邊持倉大小", size_row))
+        from .extra_live import SIZE_LABELS
+        self.side_live_size_buttons = {}
+        chosen = self._shared_setting("side_live_size", "medium")
+        for key, caption in SIZE_LABELS:
+            button = QPushButton(caption, size_row)
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setFixedSize(34, 28)
+            button.setStyleSheet(
+                "QPushButton{border-radius:6px;padding:0;min-height:0;font-size:12px;"
+                "background:#1c1b23;color:#c9c3d6;border:1px solid #34303d;}"
+                "QPushButton:hover{border-color:#6f5fae;}"
+                "QPushButton:checked{background:#6f54d8;color:#ffffff;border-color:#8d77ea;}")
+            button.setChecked(key == chosen)
+            button.clicked.connect(lambda _=False, k=key: self._side_live_size_chosen(k))
+            size_layout.addWidget(button)
+            self.side_live_size_buttons[key] = button
+        size_layout.addStretch(1)
+        size_row.setFixedHeight(34)
+        display_layout.addWidget(size_row)
         self.always_on_top = QCheckBox("保持最上層", display_container)
         self.always_on_top.setChecked(False)
         self.always_on_top.toggled.connect(self.set_always_on_top)
         display_layout.addWidget(self.always_on_top)
         for option in (self.tv_draw_internal, self.show_calibration_badges,
-                       self.side_panel_checkbox, self.always_on_top):
+                       self.side_panel_checkbox, self.side_live_two, self.always_on_top):
             install_checkmark_only_indicator(option)
         display_action = QWidgetAction(display_menu)
         display_action.setDefaultWidget(display_container)
@@ -1492,7 +2198,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.chrome_close = WindowChromeButton("close", self.title_bar)
         self.chrome_minimize.clicked.connect(self.showMinimized)
         self.chrome_maximize.clicked.connect(self.toggle_maximized)
-        self.chrome_close.clicked.connect(self.close)
+        self.chrome_close.clicked.connect(self.close_by_user)
         chrome_controls = QHBoxLayout()
         chrome_controls.setContentsMargins(0, 0, 0, 0)
         chrome_controls.setSpacing(1)
@@ -1513,18 +2219,24 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         platform_layout.setSpacing(18)
         self.internal_platform = ChevronCombo()
         self.internal_platform.addItems(PLATFORMS)
+        self.internal_platform.insertSeparator(len(PLATFORMS))
+        self.internal_platform.addItems((SIDE_OTHER, SIDE_NONE))
         self.internal_platform.setPlaceholderText("請選擇")
-        self.internal_platform.setCurrentIndex(self.internal_platform.findText(self.store.data["ui"]["internal_platform"]))
+        self.internal_platform.setCurrentIndex(platform_index(self.internal_platform, self.store.data["ui"]["internal_platform"]))
         self.external_platform = ChevronCombo()
         self.external_platform.addItems(PLATFORMS)
+        self.external_platform.insertSeparator(len(PLATFORMS))
+        self.external_platform.addItems((SIDE_OTHER, SIDE_NONE))
         self.external_platform.setPlaceholderText("請選擇")
-        self.external_platform.setCurrentIndex(self.external_platform.findText(self.store.data["ui"]["external_platform"]))
+        self.external_platform.setCurrentIndex(platform_index(self.external_platform, self.store.data["ui"]["external_platform"]))
         self.internal_platform.currentTextChanged.connect(
-            lambda _value: self._platform_selection_changed()
+            lambda _value: self._platform_selection_changed(self.internal_platform)
         )
         self.external_platform.currentTextChanged.connect(
-            lambda _value: self._platform_selection_changed()
+            lambda _value: self._platform_selection_changed(self.external_platform)
         )
+        self._platform_previous = {id(combo): combo.currentText()
+                                   for combo in (self.internal_platform, self.external_platform)}
         # Match the exact same two equal-width columns used by the trade data.
         # Unlike the previous four independent widgets, these headers cannot
         # drift out of alignment when the window is resized.
@@ -1570,6 +2282,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         data_heading = QLabel("交易資訊", reload_header)
         data_heading.setObjectName("tradeDataHeading")
         reload_layout.addWidget(data_heading)
+        # 有沒有持倉／距上次平倉多久 of the 方案 on screen (display only).
+        self.position_status_label = QLabel("", reload_header)
+        self.position_status_label.setObjectName("positionStatus")
+        self.position_status_label.setTextFormat(Qt.RichText)
+        self.position_status_label.setStyleSheet("font-size:12px;background:transparent;")
+        reload_layout.addSpacing(16)
+        reload_layout.addWidget(self.position_status_label)
         reload_layout.addStretch(1)
         data_shell.addWidget(reload_header)
         sheet_separator = QFrame(data_box)
@@ -1649,6 +2368,19 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.data_labels[key] = summary_value
             summary_cell_layout.addWidget(summary_name)
             summary_cell_layout.addWidget(summary_value)
+            if key == "symbol":
+                # 商品 = 主要計算區 D2: picked here like 階段 (written back to
+                # D2, then read again). A sheet without a D2 list keeps the text.
+                self.product_selector = ChevronCombo()
+                self.product_selector.setObjectName("tradeProductSelector")
+                self.product_selector.setAccessibleName("商品")
+                self.product_selector.setProperty("centerCurrentText", True)
+                self.product_selector.setPlaceholderText("尚未讀取")
+                self.product_selector.setMinimumWidth(0)
+                self.product_selector.setEnabled(False)
+                self.product_selector.hide()
+                self.product_selector.currentIndexChanged.connect(self._product_selection_changed)
+                summary_cell_layout.addWidget(self.product_selector)
             summary_layout.addWidget(summary_cell, 1)
         data_layout.addLayout(summary_layout)
 
@@ -1658,7 +2390,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         data_layout.addWidget(data_divider)
         # The two detail lists retain matching column stretches beneath
         # the prominent platform-selection row and centered sheet summary.
-        side_by_side = QHBoxLayout()
+        self.trade_detail_box = QWidget(sheet_values)
+        self.trade_detail_box.setObjectName("tradeDetailBox")
+        side_by_side = QHBoxLayout(self.trade_detail_box)
+        side_by_side.setContentsMargins(0, 0, 0, 0)
         side_by_side.setSpacing(24)
         for entries in (
             (("方向", "internal_direction"), ("手數", "internal_lot"),
@@ -1671,7 +2406,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             for text, key in entries:
                 side.addWidget(info_item(text, key))
             side_by_side.addLayout(side, 1)
-        data_layout.addLayout(side_by_side)
+        data_layout.addWidget(self.trade_detail_box)
+        for side in ("internal", "external"):      # same row height for all four rows
+            for key in ("direction", "lot", "tp", "sl"):
+                self.data_labels[f"{side}_{key}"].setTextFormat(Qt.RichText)   # 原值(刪除線) → 新值
         data_layout.addSpacing(16)
         data_box.setMinimumHeight(max(320, data_box.sizeHint().height() + 18))
         self.entry_price_input = QLineEdit()
@@ -1798,14 +2536,35 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 elif key == "daily_pnl":
                     self.pnl_warning_container = field_widget
                     badge = self.pnl_warning_badge
+                    # 旗子→: 目前餘額 − 今天的初始餘額 into this box.
+                    self.day_start_button = _DayStartButton(entry, self._day_start_tooltip)
+                    self.day_start_button.setObjectName("dayStartPnlButton")
+                    self.day_start_button.setIcon(themed_icon("flag-start", "#9a90b0", 14))
+                    self.day_start_button.setIconSize(QSize(14, 14))
+                    self.day_start_button.setCursor(Qt.PointingHandCursor)
+                    self.day_start_button.setFixedSize(30, 32)
+                    self.day_start_button.setStyleSheet(
+                        "QToolButton#dayStartPnlButton { background: transparent; border: 0;"
+                        " border-radius: 5px; padding: 0; min-height: 0; }"
+                        "QToolButton#dayStartPnlButton:hover { background: #1d1b24; }")
+                    self.day_start_button.clicked.connect(lambda: self.fill_pnl_from_day_start("main"))
+                    # Like the balance read key: a check after filling; editing
+                    # the number or pressing 「更新」 brings the flag back.
+                    entry.textChanged.connect(self._pnl_text_edited)
+                    self.parameter_update_button.clicked.connect(
+                        lambda: self._set_day_start_button_state("idle"))
+                    entry.setTextMargins(0, 0, 48, 0)
+                    self._day_start_inline = _InlineFieldControls(entry, (), self.day_start_button)
+                    self.day_start_button.hide()
                 else:
                     self.balance_warning_container = field_widget
                     badge = self.balance_warning_badge
-                    # 「~」「−」: real buttons left of the box (in the label
+                    # 「~」: a real button left of the box (in the label
                     # column, so the box lines up with the field below);
                     # the read icon stays inside the box at the right.
+                    # (No 「−」 button: a typed 「-」 still works.)
                     self.balance_prefix_buttons = {}
-                    for symbol, name in (("~", "balancePrefixTilde"), ("-", "balancePrefixMinus")):
+                    for symbol, name in (("~", "balancePrefixTilde"),):
                         toggle = QToolButton()
                         toggle.setObjectName(name)
                         toggle.setText("~" if symbol == "~" else "\u2212")
@@ -1845,6 +2604,19 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 badge.setParent(field_widget)
                 badge.setFixedSize(12, 12)
                 field_widget.installEventFilter(self)
+                if key == "internal_balance":
+                    self.balance_intro_badge = ExpectedSlWarningBadge(field_widget, color="#5b9bf0")
+                    self.balance_intro_badge.setObjectName("balanceIntroBadge")
+                    self.balance_intro_badge.setAccessibleName("認識餘額與今日盈虧功能")
+                    self.balance_intro_badge.setCursor(Qt.PointingHandCursor)
+                    self.balance_intro_badge.setToolTip("認識餘額與今日盈虧功能")
+                    self.balance_intro_badge.installEventFilter(self)
+                    QApplication.instance().installEventFilter(self)
+                    QTimer.singleShot(2000, self, self._offer_balance_intro)
+                    self._balance_day_timer = QTimer(self)
+                    self._balance_day_timer.setInterval(30_000)
+                    self._balance_day_timer.timeout.connect(self._refresh_balance_read_state)
+                    self._balance_day_timer.start()
             self.parameter_inputs[key] = entry
             if key == "internal_balance":
                 cell = parameter_cell(label, field_widget)
@@ -1865,8 +2637,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 stack = QVBoxLayout()
                 stack.setContentsMargins(0, 0, 0, 0)
                 stack.setSpacing(2)
+                stack.addStretch(1)      # the single 「~」 centred beside the box
                 for toggle in self.balance_prefix_buttons.values():
                     stack.addWidget(toggle)
+                stack.addStretch(1)
                 head_layout.addLayout(stack)
                 parameter_layout.addWidget(cell, row, column)
             else:
@@ -1892,6 +2666,19 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             action_button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             inline_actions_layout.addWidget(action_button, 2 if width == 114 else 1)
         parameter_layout.addWidget(param_inline, 2, 1)
+        self.balance_audit_label = QLabel('尚未核對平台餘額')
+        self.balance_audit_label.setObjectName("balanceAuditStatus")
+        self.balance_audit_label.setFixedHeight(16)
+        self.balance_audit_label.setStyleSheet('color:#99929f;font-size:10px;')
+        parameter_layout.addWidget(self.balance_audit_label, 3, 0, 1, 2)
+        self._balance_audit_timer = QTimer(self)
+        self._balance_audit_timer.setInterval(1000)
+        self._balance_audit_timer.timeout.connect(self._refresh_balance_audit)
+        self._balance_audit_timer.start()
+        self._operation_timer = QTimer(self)
+        self._operation_timer.setInterval(100)
+        self._operation_timer.timeout.connect(self._refresh_operation_controls)
+        self._operation_timer.start()
         parameter_layout.setColumnStretch(0, 1)
         parameter_layout.setColumnStretch(1, 1)
         # Parameter controls will live above the fill actions on the right.
@@ -1981,9 +2768,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             for text, column in (("校準 cTrader", 0), ("校準 MT5", 3)):
                 action_layout.removeWidget(self.action_buttons[text])
                 action_layout.addWidget(self.action_buttons[text], 2, column, 1, 3)
-        # 「兩邊平倉」 sits right of 「填入兩邊」, red so it is never mistaken for it.
+        # 「同步 SL/TP」 and 「兩邊平倉」 sit right of 「填入兩邊」 (same outline look).
         action_layout.removeWidget(self.action_buttons["填入兩邊"])
-        action_layout.addWidget(self.action_buttons["填入兩邊"], 1, 0, 1, 5)
+        action_layout.addWidget(self.action_buttons["填入兩邊"], 1, 0, 1, 4)
         self.close_both_button = QPushButton("兩邊平倉")
         self.close_both_button.setObjectName("closeBothButton")
         self.close_both_button.setIcon(themed_icon("square-x", "#c9b8ff", 13))
@@ -1993,7 +2780,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             " border: 1px solid #6a55d8; border-radius: 7px; padding: 3px 8px; }"
             "QPushButton#closeBothButton:hover { background: #1f1a33; border-color: #8a75ee; color: #e1d8ff; }"
             "QPushButton#closeBothButton:disabled { background: #2a2027; color: #7f6c72; border-color: #4a3a40; }")
-        self.close_both_button.setToolTip("平掉場內、場外兩個帳戶的全部持倉；會先確認兩次。")
+        self.close_both_button.setToolTip("選擇平倉方案（會先確認）")
         self.close_both_button.clicked.connect(lambda: self.close_both_sides())
         action_layout.addWidget(self.close_both_button, 1, 5, 1, 1)
         automation_row = QWidget(actions)
@@ -2057,17 +2844,19 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.auto_adjust_repeat_sl.setChecked(
             self._shared_setting("auto_adjust_repeat_sl", self.store.data["ui"].get("auto_adjust_repeat_sl")) is True)
         self.auto_adjust_repeat_sl.setToolTip(
-            "進場前自動審核：預期 SL 和上次一樣時，不再跳出詢問，"
-            "直接換成建議的新數值並繼續進場。")
+            "確認平倉且餘額更新後，依規則準備下一筆預期 SL，寫回並讀回確認；"
+            "單邊與雙邊都適用，進場時不再等待這項寫入。")
         self.auto_adjust_repeat_sl.toggled.connect(self._toggle_auto_adjust_repeat_sl)
+        self._auto_adjust_value = self.auto_adjust_repeat_sl.isChecked()
+        self.auto_adjust_repeat_sl.toggled.connect(
+            lambda value: setattr(self, "_auto_adjust_value", bool(value)))
         automation_layout.addWidget(self.auto_adjust_repeat_sl)
-        rule_separator = QFrame(automation_row)
-        rule_separator.setObjectName("tradeRuleSeparator")
-        rule_separator.setFrameShape(QFrame.VLine)
-        rule_separator.setFixedHeight(17)
-        rule_separator.setFixedWidth(1)
-        rule_separator.setStyleSheet("background-color:#5a5465;")
-        automation_layout.addWidget(rule_separator)
+        # 試算表規則 and 隨機 TP/SL on a second row, so no text is cut.
+        rule_row = QWidget(actions)
+        rule_row.setObjectName("tradeRuleOptionRow")
+        rule_layout = QHBoxLayout(rule_row)
+        rule_layout.setContentsMargins(3, 0, 0, 2)
+        rule_layout.setSpacing(4)
         self.trade_rule_checkboxes = {}
         for cell, (label, detail, _off_detail) in TRADE_RULES.items():
             choice = QCheckBox(label)
@@ -2078,7 +2867,20 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             choice.setEnabled(False)
             choice.toggled.connect(lambda checked, target=cell: self._confirm_trade_rule(target, checked))
             self.trade_rule_checkboxes[cell] = choice
-            automation_layout.addWidget(choice)
+            rule_layout.addWidget(choice)
+        # 隨機 TP/SL 點數 (per 方案; the range is in the 設定 beside 休市平倉).
+        self.random_tpsl_checkbox = QCheckBox("隨機 TP/SL 點數", rule_row)
+        self.random_tpsl_checkbox.setObjectName("randomTpSl")
+        self.random_tpsl_checkbox.setStyleSheet("font-size:10px;spacing:3px;")
+        install_checkmark_only_indicator(self.random_tpsl_checkbox)
+        self.random_tpsl_checkbox.setChecked(
+            random_targets.config(self.store.data["ui"]).get("enabled") is True)
+        self.random_tpsl_checkbox.setToolTip(
+            "每筆交易把試算表的止盈、止損點數隨機改一次（止損只縮小），場外照原本的差距跟著換算。"
+            "範圍在休市平倉旁的齒輪設定；試算表不會被改。")
+        self.random_tpsl_checkbox.toggled.connect(self._toggle_random_tpsl)
+        rule_layout.addWidget(self.random_tpsl_checkbox)
+        rule_layout.addStretch(1)
         for option in (
             self.auto_entry_on_fill_both, self.auto_fast_pair,
             self.auto_sync_sl_tp_after_entry, self.auto_draw_tv_after_entry,
@@ -2103,7 +2905,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.store.data["ui"].get("rest_close_enabled") is True
         )
         self.rest_close_checkbox.setToolTip(
-            "休市前自動把兩邊平倉。定時執行尚未接上，目前勾選只保存設定，不會平倉。"
+            "勾選後，休市前會自動把場內、場外兩邊的全部持倉平倉；"
+            "時間到先倒數 10 秒，可以取消。時間在齒輪裡設定。"
         )
         self.rest_close_checkbox.toggled.connect(self._toggle_rest_close)
         automation_layout.addWidget(self.rest_close_checkbox)
@@ -2118,7 +2921,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             "QToolButton:hover{background:rgba(255,255,255,18);border-radius:4px;}"
         )
         self.rest_close_settings_button.setToolTip(
-            "休市平倉設定：場內／場外要關對應持倉或全部持倉。只存設定，不會平倉。"
+            "設定：進場／平倉倒數秒數、休市前平倉。只存設定，不會下單或平倉。"
         )
         self.rest_close_settings_button.clicked.connect(self.open_rest_close_settings)
         automation_layout.addWidget(self.rest_close_settings_button)
@@ -2126,6 +2929,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # Main fill actions come before the optional automation preferences.
         action_layout.setRowMinimumHeight(2, 10)
         action_layout.addWidget(automation_row, 3, 0, 1, 6)
+        action_layout.addWidget(rule_row, 4, 0, 1, 6)
         # Manual follow-up controls will be separate from this grid.
 
         future = QGroupBox("手動進場後操作")
@@ -2141,8 +2945,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.parameter_locked_buttons.append(sync_sl_tp_button)
         sync_sl_tp_button.setText("同步 SL/TP")
         sync_sl_tp_button.setToolTip("手動同步場外 SL/TP")
-        sync_sl_tp_button.setStyleSheet("QPushButton#manualSyncSlTp{min-height:22px;padding:1px 8px;font-size:11px;}")
-        automation_layout.addWidget(sync_sl_tp_button)
+        sync_sl_tp_button.setIcon(themed_icon("refresh", "#c9b8ff", 13))
+        sync_sl_tp_button.setIconSize(QSize(13, 13))
+        sync_sl_tp_button.setStyleSheet(
+            self.close_both_button.styleSheet().replace("closeBothButton", "manualSyncSlTp"))
+        action_layout.addWidget(sync_sl_tp_button, 1, 4, 1, 1)
         self._sync_sl_tp_button = sync_sl_tp_button
         self.close_both_button.installEventFilter(self)
         tradingview_button = QPushButton("手動繪製 TV")
@@ -2262,7 +3069,15 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         record_layout.addWidget(self.daily_pnl_history_button)
         self.daily_pnl_history_button.hide()
         log_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        record_layout.addWidget(log_box, 0, Qt.AlignTop)
+        from .close_history import CloseHistory, history_widget
+        self.close_history = CloseHistory(self.store.path.parent / "close_history.json")
+        self.record_tabs = QTabWidget(self.records_page)
+        self.record_tabs.setStyleSheet("QTabWidget::pane{border:0;}QTabBar::tab{background:transparent;color:#9f98ad;padding:10px 18px;border-bottom:2px solid transparent;}QTabBar::tab:selected{color:#eeeaf5;border-bottom-color:#9a84e5;}")
+        self.close_history_view = history_widget(self.close_history, app=self)
+        self.record_tabs.addTab(self.close_history_view, "交易紀錄")
+        self.record_tabs.addTab(log_box, "操作紀錄")
+        self.record_tabs.currentChanged.connect(lambda _index: self.close_history_view.refresh())
+        record_layout.addWidget(self.record_tabs)
         self.activity_log_box = log_box
         self.main_pages.addWidget(self.records_page)
         self.records_page.installEventFilter(self)
@@ -2300,14 +3115,18 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         left_layout.addWidget(data_box, 0, Qt.AlignTop)
         # Room under the SL row: 帳號進度 sits level with 目前持倉 on the right.
         # (sized at run time so its top line is level with 目前持倉's).
-        self._ruler_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Fixed)
+        # Start with the space that levelled the two last time: no jump of
+        # 帳號進度 / 目前持倉 right after start-up (_align_live_pnl corrects it).
+        self._ruler_spacer = QSpacerItem(0, self._remembered_spacer("ruler"),
+                                         QSizePolicy.Minimum, QSizePolicy.Fixed)
         left_layout.addItem(self._ruler_spacer)
         # Remaining left-side space is used for a single read-only timeline.
         # Firm limits and point-value conversion are never assumed.
         self.ruler_section = QWidget(left_zone)
         self.ruler_section.setObjectName("accountRulerSection")
         ruler_layout = QVBoxLayout(self.ruler_section)
-        ruler_layout.setContentsMargins(7, 4, 6, 0)
+        # More room between the top line and 「帳號進度」 (line moved up).
+        ruler_layout.setContentsMargins(7, 12, 6, 0)
         ruler_layout.setSpacing(2)
         ruler_heading = QHBoxLayout()
         ruler_heading.setContentsMargins(0, 0, 0, 0)
@@ -2350,8 +3169,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         right_layout = QVBoxLayout(right_zone)
         # Optically align the parameter heading with the custom data heading.
         right_layout.setContentsMargins(0, 8, 0, 0)
-        right_layout.setSpacing(16)
+        # 8 between the rows + 8 extra between the two cards (= 16 as
+        # before); only the line above 目前持倉 comes 8 px closer.
+        right_layout.setSpacing(8)
         right_layout.addWidget(parameter_box, 0, Qt.AlignTop)
+        right_layout.addSpacing(8)
         right_layout.addWidget(actions, 0, Qt.AlignTop)
         right_layout.addWidget(future, 0, Qt.AlignTop)
         # The card only held the sync button (now in the automation row).
@@ -2362,7 +3184,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.live_pnl_section.setObjectName("accountRulerSection")
         self.live_pnl_section.setAttribute(Qt.WA_StyledBackground, True)
         live_layout = QVBoxLayout(self.live_pnl_section)
-        live_layout.setContentsMargins(7, 4, 6, 0)
+        live_layout.setContentsMargins(7, 12, 6, 0)
         live_layout.setSpacing(2)
         live_heading = QHBoxLayout()
         live_title = QLabel("目前持倉", self.live_pnl_section)
@@ -2379,15 +3201,15 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.live_pnl_profile.show_payload(None, self.profiles.active_name)
         except Exception:
             pass
-        live_heading.addWidget(self.live_pnl_profile, 0, Qt.AlignBottom)
-        live_heading.addStretch(1)
+        live_heading.addWidget(self.live_pnl_profile, 1, Qt.AlignLeft | Qt.AlignBottom)
         live_layout.addLayout(live_heading)
         from .live_pnl_view import LivePnlBar
         self.live_pnl_bar = LivePnlBar(self.live_pnl_section)
         self.live_pnl_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         live_layout.addWidget(self.live_pnl_bar, 1)
         # Spacer sized at start-up so both top lines sit at one height.
-        self._live_pnl_spacer = QSpacerItem(0, 0, QSizePolicy.Minimum, QSizePolicy.Fixed)
+        self._live_pnl_spacer = QSpacerItem(0, self._remembered_spacer("live"),
+                                            QSizePolicy.Minimum, QSizePolicy.Fixed)
         right_layout.addItem(self._live_pnl_spacer)
         # Fills down to the bottom (no blank strip under it).
         right_layout.addWidget(self.live_pnl_section, 1)
@@ -2502,6 +3324,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 f"已儲存校準：{done}/{total}；"
                 "僅代表位置已儲存，不代表實際交易欄位驗收。"
             )
+        # Both sides chosen and a broker is not one of them (其他裝置／無):
+        # there is nothing to calibrate for it, so no red dot.
+        sides = (self.internal_platform.currentText(), self.external_platform.currentText())
+        if all(sides):
+            for platform in PLATFORMS:
+                if platform not in sides:
+                    incomplete[platform] = False
         sheet = self.store.data.get("sheet", {})
         sheet_incomplete = (
             not str(sheet.get("spreadsheet_url", "")).strip()
@@ -2512,10 +3341,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         )
         internal_platform = self.internal_platform.currentText()
         external_platform = self.external_platform.currentText()
-        internal_incomplete = not self._window_role_is_bound(
+        # 其他裝置／無 has no window on this computer to bind.
+        internal_incomplete = internal_platform not in (SIDE_OTHER, SIDE_NONE) and not self._window_role_is_bound(
             internal_platform, "internal"
         )
-        external_incomplete = not self._window_role_is_bound(
+        external_incomplete = external_platform not in (SIDE_OTHER, SIDE_NONE) and not self._window_role_is_bound(
             external_platform, "external"
         )
         states = {
@@ -2642,14 +3472,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         panel = getattr(self, 'side_panel', None)
         expanded = panel is not None and panel.isVisible() and not panel.collapsed
         screen = panel.screen() if panel is not None and panel.isVisible() else self.screen()
-        if screen is not None:
+        if expanded:
+            # Beside the panel at its top, never on a notice already there.
+            place_beside_side_panel(dialog, panel)
+            dialog._placed_beside = True
+        elif screen is not None:
             area = screen.availableGeometry()
-            anchor = panel.geometry() if expanded else area
-            edge = panel.popup_left_edge() if expanded else anchor.left()
-            x = edge-dialog.width()-10 if expanded else area.center().x()-dialog.width()//2
-            y = anchor.top() if expanded else area.center().y()-dialog.height()//2
-            dialog.move(max(area.left(), min(x, area.right()-dialog.width()+1)),
-                        max(area.top(), min(y, area.bottom()-dialog.height()+1)))
+            dialog.move(area.center().x()-dialog.width()//2, area.center().y()-dialog.height()//2)
         dialog.show()
         dialog.raise_()
 
@@ -2684,8 +3513,29 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            # The user is back in the main window: its answers appear here.
+            self._side_last_origin = False
         if event.type() == QEvent.WindowStateChange and hasattr(self, "chrome_maximize"):
             self.chrome_maximize.update()
+            if (event.oldState() & Qt.WindowMinimized) and not self.isMinimized():
+                for delay in (0, 200):
+                    QTimer.singleShot(delay, self, self._paint_again)
+
+    def _paint_again(self) -> None:
+        """Back from the taskbar: draw everything once more, so the window is
+        never left blank (使用者 2026-12-10 「點開是白色」)."""
+        if self.isMinimized() or not self.isVisible():
+            return
+        self.update()
+        try:
+            import ctypes
+            from ctypes import wintypes
+            ctypes.windll.user32.RedrawWindow(
+                wintypes.HWND(int(self.winId())), None, None, 0x1 | 0x80)  # INVALIDATE | ALLCHILDREN
+        except Exception:
+            pass
+        self._align_live_pnl()     # not done while minimised
 
     def _dock_top(self) -> None:
         screen = QApplication.primaryScreen()
@@ -2752,6 +3602,16 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if self._fill_waiting_for_sheet is not None:
             self._fill_waiting_for_sheet = None
             self.log("已取消待執行填寫：試算表更新失敗。")
+        kind = self._daily_end_kind(message)
+        if kind:
+            # The matching sheet read already delivered one shared notice.
+            # Keep the ValidationError / entry guard; omit only this duplicate.
+            if getattr(self, "_sheet_end_notice", None) != (self._trade_settings_context(), kind):
+                QMessageBox.information(self, *self._daily_end_copy(self.profiles.active_name, kind))
+            return
+        if (message.startswith("試算表讀取失敗：") and
+                getattr(self, "_sheet_failure_notice", None) == self._trade_settings_context()):
+            return  # Profile-switch failure already used the shared toast.
         if message.startswith(MISSING_SPREADSHEET_URL_MESSAGE):
             QMessageBox.information(self, "請先完成方案設定", message)
             return
@@ -2761,6 +3621,23 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, *self._trade_value_message(reason))
         elif message == str(InvalidInternalTakeProfit()):
             QMessageBox.warning(self, "請調整交易數值", message)
+        elif getattr(self, "_refill_offer", False):
+            # Failed while filling the forms (nothing sent): ask whether to
+            # fill both sides again instead of making the user start over.
+            self._refill_offer = False
+            box = QMessageBox(self)
+            box.setWindowTitle("填入沒有完成")
+            box.setIcon(QMessageBox.Critical)
+            box.setText(summarize_interruption_reason(message)
+                        + "\n\n還沒有送出任何單。要再填入兩邊一次嗎？")
+            again = box.addButton("再填入兩邊", QMessageBox.AcceptRole)
+            box.addButton("關閉", QMessageBox.RejectRole)
+            box.setDefaultButton(again)
+            box.exec()
+            if box.clickedButton() is again:
+                # From 側邊快捷 it is filled again the side-panel way.
+                side = getattr(self, "_side_fill_active", False) is True
+                QTimer.singleShot(0, self.fill_both_from_side_panel if side else self.fill_both)
         else:
             QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message))
 
@@ -2787,6 +3664,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             return
         dialog=QMessageBox(self)
         dialog.setWindowTitle("發現上次進場紀錄")
+        dialog.setProperty("phoneDialog", True)
         dialog.setIcon(QMessageBox.Question)
         dialog.setText("這個方案已有上次進場紀錄。")
         entry = data.get("entry") or {}
@@ -2802,11 +3680,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         else:
             dialog.setInformativeText(
                 record_prefix
-                + "重新核對帳戶、持倉與表單；通過才進場。"
+                + "本次交易參數與已有的進場紀錄相同。\n\n"
+                "要先重新讀取場內餘額、計算今日盈虧，再繼續進場嗎？\n"
+                "確認後會更新所需數值，重新核對帳戶、手數、止盈止損與持倉；通過才送單。"
             )
         adjust=dialog.addButton("取消進場",QMessageBox.RejectRole)
         proceed=dialog.addButton(
-            "核對持倉並繼續" if manual_needed else "核對並進場兩邊",
+            "核對持倉並繼續" if manual_needed else "重新讀取後繼續進場",
             QMessageBox.AcceptRole
         )
         if manual_needed:
@@ -2844,6 +3724,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             str(data["entry"].get("time","")),
             str(data["entry"].get("details","")),
         )
+        if not manual_needed:
+            if self._begin_balance_reentry(data, approved):
+                remote = getattr(self, "remote_controller", None)
+                if (remote is not None and remote.dialog is dialog and remote.active is not None
+                        and remote.active.get("action") == "dialog"):
+                    remote.active["dialog_started_tasks"] = True
+            return
         options={
             "sync_sl_tp":request["sync_sl_tp"],
             "draw_tv":request["draw_tv"],
@@ -2877,6 +3764,106 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             )
         self._start("重新確認進場",task)
 
+    def _balance_context(self):
+        return (self._trade_settings_context(), self._trading_day_now(),
+                self.internal_platform.currentText(), self.external_platform.currentText(),
+                self.stage_selector.currentText(), repr(self.store.data.get("platforms", {})))
+
+    def _balance_reentry_context(self):
+        item = self.instruction
+        sl = self.parameter_inputs["expected_sl_combined"].text().strip()
+        price = self.parameter_inputs["internal_entry_price"].text().strip()
+        try:
+            sl = self._parse_expected_sl_combined(sl)[0] if sl else getattr(item, "expected_sl_points", None)
+            price = Decimal(price.replace(",", "")) if price else getattr(item, "internal_entry_price", None)
+        except (ValueError, InvalidOperation, AutomationError):
+            pass  # changed/invalid text never matches the previously verified values
+        return (self._balance_context(), self.auto_entry_on_fill_both.isChecked(),
+                self.auto_sync_sl_tp_after_entry.isChecked(),
+                self.auto_draw_tv_after_entry.isChecked(), self.tv_draw_internal.isChecked(),
+                self.internal_direction_input.currentData(), sl, price)
+
+    def _cancel_balance_reentry(self):
+        self._balance_reentry_pending = None
+
+    def _begin_balance_reentry(self, data, approved):
+        if (getattr(self, "_balance_read_running", False)
+                or getattr(self, "_balance_reentry_pending", None)
+                or self._parameter_write_active or self._fill_waiting_for_sheet):
+            QMessageBox.information(self, "正在讀取或更新", "請等目前操作完成後再試一次。")
+            return
+        if not self.auto_entry_on_fill_both.isChecked():
+            return
+        if self._manual_cash_today():
+            QMessageBox.information(self, "沒有自動重讀餘額", self.MANUAL_CASH_NOTE
+                                    + "\n請先自己更新餘額與每日盈虧（或按旗子）後再進場。")
+            return
+        self._balance_reentry_pending = dict(data=data, approved=approved,
+                                            context=self._balance_reentry_context(),
+                                            input_texts={key: self.parameter_inputs[key].text()
+                                                         for key in ("expected_sl_combined", "internal_entry_price")})
+        self._pnl_from_start_pending = True
+        origin = "phone" if self._phone_started_fill() else "side" if getattr(self, "_side_fill_active", False) else "main"
+        self.read_internal_balance(origin)
+        return self._balance_reentry_pending is not None
+
+    def _continue_balance_reentry(self):
+        pending = getattr(self, "_balance_reentry_pending", None)
+        if pending is None:
+            return
+        self._balance_reentry_pending = None
+        if (self.emergency.event.is_set() or pending["context"] != self._balance_reentry_context()
+                or self._day_start_record() is None or self._active_tasks
+                or self._parameter_write_active or self._fill_task_lock.locked()):
+            self.log("重新讀取後條件已改變或初始餘額未確認，本次不繼續進場。")
+            return
+        try:
+            candidate = self._instruction_with_parameter_overrides(self._require_instruction())
+        except (AutomationError, InvalidOperation, ValidationError, ValueError) as exc:
+            QMessageBox.warning(self, "本次未繼續進場", str(exc))
+            return
+        request = pending["data"]["request"]
+        self._fill_waiting_for_sheet = dict(
+            roles=("internal", "external"),
+            platforms={"internal": request["internal_platform"], "external": request["external_platform"]},
+            expected=candidate, fields=("internal_balance", "daily_pnl"),
+            sheet_ready=False, balance_reentry=pending)
+        self._confirm_fill_text_inputs()
+        self.update_all_trade_parameters()
+        if not self._parameter_write_active and self._fill_waiting_for_sheet is not None:
+            self._fill_waiting_for_sheet["sheet_ready"] = True
+            QTimer.singleShot(0, self._resume_fill_after_sheet_update)
+
+    def _resume_balance_reentry(self, pending):
+        if (self.emergency.event.is_set()
+                or pending["context"][:-2] != self._balance_reentry_context()[:-2]
+                or any(self.parameter_inputs[key].text().strip()
+                       and self.parameter_inputs[key].text() != value
+                       for key, value in pending.get("input_texts", {}).items())):
+            self.log("重新讀取進場已取消：方案、平台、選項或數值已改變。")
+            return
+        request = pending["data"]["request"]
+        self._start("重新確認進場", lambda: self._fill_both_task(
+            request["internal_platform"], request["external_platform"], True,
+            sync_sl_tp=request["sync_sl_tp"], draw_tv=request["draw_tv"],
+            draw_internal=request["draw_internal"], fast_pair=request.get("fast_pair", False),
+            refreshed_confirmation=pending["approved"]))
+
+    def _store_ctrader_learned(self, data: dict[str, str]) -> None:
+        """GUI thread: keep what a fill confirmed on a cTrader screen (its pip,
+        an index's full name) for the 方案 it was confirmed in, only."""
+        if (
+            self.profiles.active_name != data["profile_name"]
+            or self.store.data["sheet"].get("spreadsheet_url", "").strip()
+                != str(data["sheet_url"]).strip()
+        ):
+            return
+        set_ctrader_learned(
+            self.store.data, data["profile_name"], data["kind"],
+            data["platform"], data["role"], data["symbol"], data["value"],
+        )
+        self.save_config()
+
     def _show_ctrader_decimal_suggestion(self, data: dict[str, str]) -> None:
         """GUI-thread-only user consent to switch THIS exact scheme."""
         name = data["profile_name"]
@@ -2907,7 +3894,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             )
             self.save_config()
             self.log(
-                f"方案「{name}」已改用 cTrader 的 Gooey 點數換算輸入；"
+                f"方案「{name}」已改用「券商版 cTrader 方式」點數換算輸入；"
                 "本次填寫已中止，請重新填入與核對。"
             )
         else:
@@ -2921,10 +3908,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             # A successful write must have generated an authoritative
             # instruction via _show_instruction before any fill can start.
             QTimer.singleShot(0, self._resume_fill_after_sheet_update)
-        for button in self.parameter_locked_buttons:
-            button.setEnabled(not busy)
-        self.parameter_update_button.setEnabled(True)
-        self.preview_sl_tp_button.setEnabled(True)
+        self._refresh_operation_controls()
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -2950,15 +3934,66 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._live_ctx_timer = QTimer(self)
         self._live_ctx_timer.setInterval(500)
         self._live_ctx_timer.timeout.connect(self._refresh_live_context)
-        if QApplication.platformName() == "offscreen":
+        from .single_live import SingleLive
+        offscreen = QApplication.platformName() == "offscreen"
+        self.single_live = SingleLive(None if offscreen else APP_DIR / "single-live.json")
+        # A two-side entry's ticket remembered as 單邊 (before this fix): drop
+        # it at once, before the price watch can ask to close it.
+        hedge = self._hedge_tickets()
+        for name, target in list(self.single_live.targets.items()):
+            if str(target.get("ticket")) in hedge:
+                self.single_live.remove(name)
+        # 方案 -> "tp"/"sl" waiting for the platform check. One told before a
+        # restart and never answered: the next unreadable check asks again
+        # (on the computer, no new phone alert).
+        from .single_live import awaiting_outcomes
+        self._single_pending = awaiting_outcomes(self.single_live.targets)
+        self._single_checking = False
+        if offscreen:
             return  # tests: never touch a real MT5 terminal
+        from .close_inventory import CloseInventory
+        self._close_inventory = CloseInventory(self)
+        self._close_inventory.start()
+        self._single_live_timer = QTimer(self)
+        self._single_live_timer.setInterval(100)
+        self._single_live_timer.timeout.connect(self._single_live_tick)
+        self._single_live_timer.start()
+        self._single_check_timer = QTimer(self)
+        self._single_check_timer.setInterval(3000)
+        self._single_check_timer.timeout.connect(lambda: self._single_live_check())
+        self._single_check_timer.start()
         QTimer.singleShot(0, self._grow_for_live_pnl)
+        QTimer.singleShot(2500, self, self._check_platforms_at_start)
         self._live_ctx_timer.start()
         self._live_pnl_monitor = LivePnlMonitor(
-            lambda: self._live_ctx, self.signals.live_pnl.emit,
+            lambda: self._live_ctx, self.signals.live_pnl_raw.emit,
             closed=self.signals.live_pnl_closed.emit,
             store_path=str(APP_DIR / "live-targets.json"))
         self._live_pnl_monitor.start()
+
+    def _prewarm_profile_sheets(self) -> None:
+        """Background, read only: open every 方案's sheet (and its 運算區 /
+        主要計算區 tabs) once after start, so the first switch to a 方案 does
+        not spend 3-10 s opening it. Nothing is read or written; errors are
+        ignored (the switch then opens it as before)."""
+        if QApplication.platformName() == "offscreen":
+            return   # tests: never open real sheets
+        from .products import INDEX_CALC_TAB
+        tabs = tuple(dict.fromkeys((INDEX_CALC_TAB, *SHEET_RULER_REFERENCES)))
+        configs = []
+        for name in self.profiles.names():
+            try:
+                configs.append(copy.deepcopy(self.profiles.load_profile(name)["sheet"]))
+            except Exception:
+                continue
+
+        def run():
+            for config in configs:
+                try:
+                    self.reader.prewarm(config, tabs)
+                except Exception:
+                    continue
+        threading.Thread(target=run, name="sheet-prewarm", daemon=True).start()
 
     def _prefetch_ctrader_tabs(self) -> None:
         """Background, read only: find the bound cTrader windows' Orders /
@@ -2991,7 +4026,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # As short as the content allows: no blank strip at the bottom.
         remembered = self.store.data.get("ui", {}).get("main_window_height")
         floor = remembered if isinstance(remembered, int) else 660
-        wanted = min(max(floor, 660, self.minimumSizeHint().height()), area.height() - 20)
+        wanted = min(max(floor, 620), area.height() - 20)
         if self.height() != wanted:
             top = max(area.top(), min(self.y(), area.bottom() - wanted))
             self.setGeometry(self.x(), top, self.width(), wanted)
@@ -3001,7 +4036,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         """GUI thread: what the read loop may use (it never touches widgets).
         Every 方案 with exactly one MT5 side takes part: the loop shows the
         active one, or another 方案 that holds a position."""
-        busy = bool(self._active_tasks or self._update_in_progress)
+        busy = bool(getattr(self, "_live_pause_tasks", self._active_tasks) or self._update_in_progress)
         active = self.profiles.active_name
         now = time.monotonic()
         if (now - getattr(self, "_live_configs_at", -1e9) > 30
@@ -3043,8 +4078,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 unresolved.append((key, pattern, account_no))
                 continue
             terminal, account, handle = resolved
+            other_kind = kinds["external" if role == "internal" else "internal"]
             entries.append({"profile": name, "mt5_role": role, "terminal": terminal, "account": account,
-                            "hwnd": handle,
+                            "hwnd": handle, "single": other_kind in (SIDE_OTHER, SIDE_NONE),
+                            "other_none": other_kind == SIDE_NONE,
                             "instruction": self.instruction if name == active else None})
         if unresolved and not busy and (self._live_resolving is None or now > self._live_resolving):
             self._live_resolving = now + 30  # one try per 30 s
@@ -3067,8 +4104,31 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     except Exception:
                         pass  # not open / not readable: that 方案 just takes no part
             threading.Thread(target=resolve, daemon=True).start()
-        self._live_ctx = ({"busy": busy, "active": active, "prefer": getattr(self, "_live_prefer", None),
+        shown = getattr(self, "_live_prefer", None) or (getattr(self, "live_pnl_payload", None) or {}).get("profile")
+        self._live_ctx = ({"busy": busy, "active": active, "prefer": shown,
+                           "extra": list(getattr(self, "_live_extra", ()) or ()),
+                           "names": list(self.profiles.names()),
                            "profiles": entries} if entries else None)
+
+    def _side_live_two_changed(self, checked) -> None:
+        self._set_shared_setting("side_live_two", bool(checked))
+        panel = getattr(self, "side_panel", None)
+        if panel is not None:
+            panel.show_two_changed(bool(checked))
+
+    def _side_live_size_chosen(self, key) -> None:
+        self._set_shared_setting("side_live_size", key)
+        panel = getattr(self, "side_panel", None)
+        if panel is not None:
+            panel.apply_live_size()
+
+    def set_live_extra(self, names) -> None:
+        """方案 shown in the side panel's extra 目前持倉 windows: their amounts
+        are read too."""
+        self._live_extra = list(names)
+        if getattr(self, "_live_ctx", None):
+            self._live_ctx = dict(self._live_ctx, extra=list(names))
+        self._on_live_raw(None, rerun=True)
 
     def set_live_preference(self, name) -> None:
         """Main screen / side panel / phone chose which 方案's position to
@@ -3076,33 +4136,251 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._live_prefer = name or None
         if getattr(self, "_live_ctx", None):
             self._live_ctx = dict(self._live_ctx, prefer=self._live_prefer)
+        # Picking another position must not discard the closed result: the
+        # user can switch back to it until its own countdown expires.
+        self._start_after_close_countdown(self._after_close_cards().get(name))
+        self._on_live_raw(None, rerun=True)
+
+    # Every screen shares a selector containing live and recently closed
+    # profiles. Each closed result has its own 30-second countdown when
+    # another position is open, or after a hand update otherwise. Switching
+    # the selector keeps results; a new position replaces only its own card.
+    def _after_close_cards(self):
+        """One result per profile; after_close_card aliases the latest result."""
+        cards = self.__dict__.setdefault("_closed_cards", {})
+        latest = getattr(self, "after_close_card", None)
+        if latest is not None:
+            cards.setdefault(latest["profile"], latest)
+        return cards
+
+    def _remove_after_close_card(self, card, reason) -> None:
+        if reason in ("偵測到新持倉", "刪除方案"):
+            self.__dict__.setdefault("_close_followups", {}).pop(card["profile"], None)
+        cards = self._after_close_cards()
+        name = card["profile"]
+        if cards.get(name) is not card:
+            return
+        from . import pip_diag
+        pip_diag.note("card_dismissed", profile=name, reason=reason)
+        del cards[name]
+        if getattr(self, "after_close_card", None) is card:
+            self.after_close_card = next(reversed(cards.values()), None)
+        counting = self.__dict__.setdefault("_closed_card_counting", {})
+        if counting.get(name) is card:
+            counting.pop(name)
+
+    def _other_positions_open(self, card=None) -> bool:
+        card = card or getattr(self, "after_close_card", None) or {}
+        choices = (getattr(self, "_live_raw", None) or {}).get("choices") or []
+        return any(name != card.get("profile") for name in choices)
+
+    def _start_after_close_countdown(self, card=None) -> None:
+        if card is None:
+            return
+        counting = self.__dict__.setdefault("_closed_card_counting", {})
+        if counting.get(card["profile"]) is card:
+            return
+        counting[card["profile"]] = card
+        revision = card.get("_countdown_revision", 0) + 1
+        card["_countdown_revision"] = revision
+        from . import pip_diag
+        pip_diag.note("card_countdown_started", profile=card.get("profile"))
+        QTimer.singleShot(int(AFTER_CLOSE_CARD_SECONDS * 1000),
+                          lambda: self._expire_after_close_card(card)
+                          if card.get("_countdown_revision") == revision else None)
+
+    def _after_close_user_action(self) -> None:
+        """The user updated a value / switched 方案 by hand."""
+        card = (self._after_close_cards().get(self.profiles.active_name)
+                or self.shown_after_close_card())
+        self._start_after_close_countdown(card)
+
+    def dismiss_after_close_card(self, reason: str = "手動更新／切換") -> None:
+        card = self.shown_after_close_card()
+        if card is not None:
+            self._remove_after_close_card(card, reason)
+            self._refresh_after_close_card()
+
+    def _expire_after_close_card(self, card) -> None:
+        if self._after_close_cards().get(card["profile"]) is card:
+            self._remove_after_close_card(card, "倒數 30 秒到")
+            self._refresh_after_close_card()
 
     def _refresh_after_close_card(self) -> None:
-        self.signals.live_pnl.emit(getattr(self, "live_pnl_payload", None)
-                                   or {"profile": self.profiles.active_name, "choices": [], "state": None})
+        # Rebuilt from the MT5 read and the one-side positions as they are
+        # now - never from the last payload, which may still list a one-side
+        # position that has just closed (MT5 then sends nothing new).
+        self._on_live_raw({"profile": self.profiles.active_name, "choices": [], "state": None},
+                          rerun=True)
+
+    def _merge_single_live(self, raw):
+        """Add one-side (cTrader) positions to the read loop's payload."""
+        single = getattr(self, "single_live", None)
+        targets = getattr(single, "targets", None)
+        if not targets:
+            return raw
+        from .single_live import target_state
+        raw = dict(raw or {"profile": self.profiles.active_name, "choices": [], "state": None})
+        choices = list(raw.get("choices") or [])
+        choices += [name for name in targets if name not in choices]
+        # The one 目前持倉 is about to show (same rule), so its amounts are
+        # the ones read: one shown but not read would stand still.
+        shown = self._live_shown_name(
+            choices + [name for name in self._after_close_cards() if name not in choices],
+            raw.get("profile"))
+        if shown not in targets and raw.get("state") is None and raw.get("profile") not in targets:
+            # Nothing else has a price (a closed card, MT5 not read yet).
+            raw["profile"] = next(iter(targets))
+            raw["state"] = target_state(targets[raw["profile"]], single.quote())
+        if shown in targets:
+            target = targets[shown]
+            symbol = target.get("symbol") or (
+                str(self.instruction.symbol)
+                if shown == self.profiles.active_name and self.instruction is not None else "")
+            if symbol:
+                self._single_gap_once(shown, target, symbol)
+                single.follow(symbol, str(target.get("mt5_terminal") or ""))
+            if raw.get("profile") != shown and raw.get("state") is not None:
+                # What MT5 read belongs to another 方案: keep it for that one.
+                raw["states"] = dict({raw["profile"]: raw["state"]}, **(raw.get("states") or {}))
+            raw["profile"], raw["state"] = shown, target_state(target, single.quote())
+        # One quote stream: it follows the shown one-side position, else the
+        # first one in an extra 目前持倉 window.
+        extra = [name for name in getattr(self, "_live_extra", None) or () if name in targets and name != shown]
+        if extra and shown not in targets:
+            first = targets[extra[0]]
+            if first.get("symbol"):
+                single.follow(str(first["symbol"]), str(first.get("mt5_terminal") or ""))
+        others = [name for name in targets if name != raw.get("profile")]
+        if others:
+            raw["states"] = dict(raw.get("states") or {},
+                                 **{name: target_state(targets[name], single.quote()) for name in others})
+        raw["choices"] = choices
+        return raw
+
+    def _live_shown_name(self, choices, fallback):
+        """Which 方案 目前持倉 shows: picked by hand / the newest position,
+        else the open 方案, else what it showed, else what MT5 read."""
+        previous = (getattr(self, "live_pnl_payload", None) or {}).get("profile")
+        return next((name for name in (getattr(self, "_live_prefer", None),
+                                       self.profiles.active_name, previous, fallback)
+                     if name in choices), fallback)
+
+    def _single_gap_once(self, profile, target, symbol) -> None:
+        """An index position LAB did not fill itself (found already open, or
+        saved before 2026-12-10): no gap was measured at its fill. Use this
+        方案's latest measured gap of the same product (price_gap_log, within
+        4 hours) and its own 場外 MT5, so 目前持倉 follows the platform's
+        price. Once per position; gold: nothing."""
+        if target.get("gap_checked"):
+            return
+        target["gap_checked"] = True
+        target.setdefault("symbol", str(symbol))
+        from .products import index_product, index_quote_offset
+        from .single_live import product_key
+        if index_product(symbol) is None or target.get("offset"):
+            self.single_live.save()
+            return
+        if profile == self.profiles.active_name and not target.get("mt5_terminal"):
+            terminal = self._other_side_mt5_terminal(target.get("role", "internal"))
+            if terminal:
+                target["mt5_terminal"] = terminal
+        found = None
+        try:
+            import json as _json
+            limit = time.time() - 4 * 3600
+            lines = (APP_DIR / "price_gap_log.jsonl").read_text(encoding="utf-8").splitlines()
+            for line in reversed(lines[-400:]):
+                row = _json.loads(line)
+                if (row.get("profile") != profile or row.get("error") or "gap" not in row
+                        or product_key(row.get("product")) != product_key(symbol)):
+                    continue
+                when = time.mktime(time.strptime(row["time"], "%Y-%m-%d %H:%M:%S"))
+                if when >= limit:
+                    found = row
+                break
+        except (OSError, ValueError, KeyError):
+            found = None
+        offset = (index_quote_offset(symbol, row_gap, found.get("fill"))
+                  if found is not None and target.get("mt5_terminal")
+                  and (row_gap := found.get("gap")) is not None else None)
+        if offset is not None:
+            target["offset"] = float(offset)
+            self.log(f"方案「{profile}」目前持倉：用 {found['time'][11:16]} 量到的兩家價差 "
+                     f"{float(offset):+.2f} 點，換成平台自己的價格。")
+        else:
+            self.log(f"方案「{profile}」目前持倉：沒有 4 小時內量到的兩家價差，"
+                     "金額照 MT5 價格算，可能跟平台差幾十點。")
+        self.single_live.save()
+
+    def _on_live_raw(self, raw, rerun=False) -> None:
+        """Read loop result -> what every screen shows (card rule above)."""
+        if not rerun:
+            self._live_raw_mt5 = raw
+        source = getattr(self, "_live_raw_mt5", None) if rerun else raw
+        raw = self._merge_single_live(source if source is not None else raw) or {}
+        choices = list(raw.get("choices") or [])
+        cards = self._after_close_cards()
+        previous = getattr(self, "_live_prev_choices", None)
+        if rerun and previous is not None:
+            # A position gone on a re-run (a one-side position closed; MT5's
+            # read loop sends nothing then) is forgotten, so the next entry
+            # on that 方案 counts as new and replaces its 「已結束」 card.
+            self._live_prev_choices = [name for name in previous if name in choices]
+        if not rerun:
+            self._live_prev_choices = list(choices)
+            new = [name for name in choices if previous is not None and name not in previous]
+            if new:
+                # A new position supersedes only its own earlier result.
+                for name in new:
+                    self.__dict__.setdefault("_close_followups", {}).pop(name, None)
+                    if name in cards:
+                        self._remove_after_close_card(cards[name], "偵測到新持倉")
+                self._live_prefer = new[0]
+                if getattr(self, "_live_ctx", None):
+                    self._live_ctx = dict(self._live_ctx, prefer=self._live_prefer)
+        self._live_raw = raw
+        models = self.__dict__.setdefault("_live_models", {})
+        for name in list(models):
+            if name not in choices:
+                models.pop(name)
+        for name, other in (raw.get("states") or {}).items():
+            if name in choices:
+                models[name] = other
+        if raw.get("profile") in choices:
+            models[raw["profile"]] = raw.get("state")
+        for card in cards.values():
+            if self._other_positions_open(card):
+                self._start_after_close_countdown(card)
+        choices += [name for name in cards if name not in choices]
+        shown = self._live_shown_name(choices, raw.get("profile"))
+        context = getattr(self, "_live_ctx", None)
+        if context and shown in choices and context.get("prefer") != shown:
+            self._live_ctx = dict(context, prefer=shown)     # MT5 reads the one shown
+        value = {"profile": shown, "choices": choices,
+                 "state": None if shown in cards else models.get(shown)}
+        self.signals.live_pnl.emit(value)
 
     def shown_after_close_card(self, value=None):
         """The 「訂單已結束」 card for the shown 方案 while it has no position."""
-        card = getattr(self, "after_close_card", None)
         value = value if value is not None else getattr(self, "live_pnl_payload", None) or {}
-        if card is None or value.get("state") is not None:
+        if value.get("state") is not None:
             return None
-        return card if card["profile"] == (value.get("profile") or self.profiles.active_name) else None
+        return self._after_close_cards().get(value.get("profile") or self.profiles.active_name)
 
     def _show_live_pnl(self, value) -> None:
-        """value: {"profile", "choices", "state"} from the read loop. Main
+        """value: {"profile", "choices", "state"} after the card rule. Main
         screen, side panel and phone all show the same 方案."""
         self.live_pnl_payload = value
         state = (value or {}).get("state")
-        card = getattr(self, "after_close_card", None)
-        if state is not None and card is not None and card["profile"] == (value or {}).get("profile"):
-            self.after_close_card = None  # a new position: the card has done its job
         self.live_pnl_state = state
         section = getattr(self, "live_pnl_section", None)
         if section is None:
             return
-        # Always shown; without a position it just says so.
+        # Always shown; without a position it just says so (or, after a
+        # TP/SL close, the 「訂單已結束」 card).
         self.live_pnl_bar.set_state(state)
+        self.live_pnl_bar.set_closed(self.shown_after_close_card(value))
         self.live_pnl_profile.show_payload(value, self.profiles.active_name)
 
     def _align_live_pnl(self) -> None:
@@ -3110,24 +4388,32 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         match nothing changes, so it cannot run away)."""
         ruler = getattr(self, "ruler_section", None)
         live = getattr(self, "live_pnl_section", None)
-        if ruler is None or live is None or not ruler.isVisible() or not live.isVisible():
+        if (ruler is None or live is None or not ruler.isVisible() or not live.isVisible()
+                or self.isMinimized()):
             return
         # 帳號進度 must never be cut off at the bottom. While it is squeezed
         # the positions are not real, so first grow the window by exactly
         # what is missing (capped by the screen) and align afterwards.
-        missing = ruler.sizeHint().height() - ruler.height()
+        # A column that cannot fit what it asks for (its spacer included)
+        # squeezes the card above instead of moving the line down - then the
+        # two never meet. Grow first in that case too.
+        missing = max(ruler.sizeHint().height() - ruler.height(),
+                      *(self._zone_short(section) for section in (ruler, live)))
         if missing > 0:
             screen = self.screen()
-            if screen is None or self.isMaximized() or self.isFullScreen():
-                return
-            area = screen.availableGeometry()
-            height = min(self.height() + missing, area.height() - 20)
-            if height > self.height():
-                top = max(area.top(), min(self.y(), area.bottom() - height))
-                self.setGeometry(self.x(), top, self.width(), height)
-                # Remember it: next start opens at this height straight away.
-                self.store.data.setdefault("ui", {})["main_window_height"] = height
-            return
+            if screen is not None and not self.isMaximized() and not self.isFullScreen():
+                area = screen.availableGeometry()
+                height = min(self.height() + missing, area.height() - 20)
+                before = self.height()
+                if height > before:
+                    top = max(area.top(), min(self.y(), area.bottom() - height))
+                    self.setGeometry(self.x(), top, self.width(), height)
+                    if self.height() > before:
+                        # Remember it: next start opens at this height straight away.
+                        self.store.data.setdefault("ui", {})["main_window_height"] = self.height()
+                        return          # the resize runs this again
+            # Could not grow (screen / window refused): still level the two
+            # top lines instead of leaving them apart.
         pairs = ((ruler, self._ruler_spacer), (live, self._live_pnl_spacer))
         # Where each top line would be with no extra space above it.
         # (the spacer's ACTUAL height, consistent with where the section is now)
@@ -3138,76 +4424,1168 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             if spacer.sizeHint().height() != target - top:
                 spacer.changeSize(0, target - top, QSizePolicy.Minimum, QSizePolicy.Fixed)
                 section.parentWidget().layout().invalidate()
+        self.store.data.setdefault("ui", {})["live_align_spacers"] = {
+            "ruler": target - natural[0], "live": target - natural[1]}
+        self._trim_bottom_blank(ruler, live)
+
+    def _remembered_spacer(self, which: str) -> int:
+        saved = (self.store.data.get("ui", {}) or {}).get("live_align_spacers") or {}
+        try:
+            return max(0, min(400, int(saved.get(which, 0))))
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    BOTTOM_GAP = 10       # space left between the lowest section and the status line
+
+    @staticmethod
+    def _zone_short(section) -> int:
+        """How much taller the column holding this section wants to be."""
+        zone = section.parentWidget()
+        layout = zone.layout() if zone is not None else None
+        if layout is None:
+            return 0
+        return layout.sizeHint().height() - zone.height()
+
+    def _trim_bottom_blank(self, ruler, live) -> None:
+        """No blank strip between 帳號進度 / 目前持倉 and the status line at
+        the bottom: the window gets shorter by the extra space (and keeps
+        that height for the next start). Growing is _align_live_pnl's job."""
+        status = getattr(self, "recent_status", None)
+        if status is None or self.isMaximized() or self.isFullScreen():
+            return
+        used = max(section.mapTo(self, QPoint(0, 0)).y() + section.sizeHint().height()
+                   for section in (ruler, live))
+        blank = status.mapTo(self, QPoint(0, 0)).y() - used - self.BOTTOM_GAP
+        # Never take the room a column still needs (e.g. the space that
+        # levels 帳號進度 with 目前持倉 before the layout has placed it).
+        blank = min(blank, *(-self._zone_short(section) for section in (ruler, live)))
+        if blank <= 4:
+            return
+        height = max(600, self.height() - blank)
+        if height < self.height():
+            self.setGeometry(self.x(), self.y(), self.width(), height)
+            self.store.data.setdefault("ui", {})["main_window_height"] = height
+
+    # ---- 目前持倉 for one side priced from MT5 (cTrader) ----------------------
+    def _single_live_tick(self) -> None:
+        single = getattr(self, "single_live", None)
+        if single is None or not single.targets:
+            return
+        from .single_live import hit
+        quote = single.quote()
+        for profile, target in list(single.targets.items()):
+            if target.get("awaiting"):
+                # Already told: wait for the platform read or the user's
+                # answer - never alert again at every touch of the line.
+                continue
+            outcome = hit(target, quote)
+            if outcome and profile not in self._single_pending:
+                self._single_live_hit(profile, outcome)
+        self._on_live_raw(None, rerun=True)
+
+    def _single_side_text(self, target, outcome) -> str:
+        side = "場內" if target.get("role") == "internal" else "場外"
+        return side + ("止盈" if outcome == "tp" else "止損")
+
+    def _single_live_hit(self, profile, outcome) -> None:
+        """The MT5 price reached a line: say so now, then check the platform."""
+        target = self.single_live.targets.get(profile)
+        if target is None:
+            return
+        self._single_pending[profile] = outcome
+        target["awaiting"] = outcome        # told once; a restart keeps that
+        self.single_live._save()
+        text = self._single_side_text(target, outcome)
+        title = f"{text[:2]}好像已經{text[2:]}了"
+        body = (f"方案「{profile}」：從價格看 {target.get('platform', '')} 應該已經平倉，"
+                "稍等一下，正在確認是不是真的平倉了…")
+        self._push_trade_message(title, body)
+        self._single_notice_box(profile, title, body)
+        self._single_live_check(profile)
+
+    def _single_notice_box(self, profile, title, body, *, live=False, buttons=(("確認", None),)):
+        """Computer notice in the middle of the screen (non-blocking). live:
+        the running 目前持倉 bar of this 方案 inside it."""
+        from .live_pnl_view import LivePnlBar
+        boxes = self.__dict__.setdefault("_single_boxes", {})
+        old = boxes.pop(profile, None)
+        if old is not None:
+            old.close()
+        dialog = ThemedDialog()
+        dialog.setWindowTitle(title)
+        dialog.setProperty("phoneDialog", True)
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        layout = QVBoxLayout(dialog)
+        label = QLabel(body, dialog)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        if live:
+            bar = LivePnlBar(dialog)
+            bar.setMinimumSize(420, LivePnlBar.BASE_HEIGHT)
+            layout.addWidget(bar)
+            update = lambda value, b=bar: b.set_state((value or {}).get("state")) \
+                if (value or {}).get("profile") == profile else None
+            update(getattr(self, "live_pnl_payload", None))
+            self.signals.live_pnl.connect(update)
+            dialog.finished.connect(lambda _r: self.signals.live_pnl.disconnect(update))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        for text, action in buttons:
+            button = QPushButton(text, dialog)
+            button.clicked.connect(dialog.accept)
+            if action is not None:
+                button.clicked.connect(action)
+            row.addWidget(button)
+        layout.addLayout(row)
+        dialog.setStyleSheet(DIALOG_THEME)
+        dialog.install_chrome()
+        dialog.setMinimumWidth(520)
+        boxes[profile] = dialog
+        dialog.finished.connect(lambda _r, p=profile, d=dialog: boxes.pop(p, None)
+                                if boxes.get(p) is d else None)
+        dialog.show()
+        dialog.raise_()
+        return dialog
+
+    def _single_live_check(self, profile=None, *, discover=False) -> None:
+        """Worker, read-only: each one-side position on its platform. Only
+        when the Positions list is already showing (never clicks a tab)."""
+        single = getattr(self, "single_live", None)
+        if single is not None and self._single_checking and (discover or profile is not None):
+            # A check asked for (a TP / SL just reached, discovery) waits for
+            # the running one instead of being dropped.
+            QTimer.singleShot(2000, self, lambda: self._single_live_check(profile, discover=discover))
+            return
+        if single is None or self._single_checking:
+            return
+        if self._active_tasks and profile is None:
+            return  # never during a trade operation
+        hedge = self._hedge_tickets()
+        for name, target in list(single.targets.items()):
+            if str(target.get("ticket")) in hedge:
+                # Taken by mistake from another 方案's two-side entry.
+                single.remove(name)
+                self.log(f"方案「{name}」的單邊持倉其實是雙邊進場的單（{target.get('ticket')}），已不再當成單邊追蹤。")
+        names = [profile] if profile else list(single.targets)
+        jobs = []
+        for name in names:
+            target = single.targets.get(name)
+            if target is None:
+                continue
+            try:
+                config = self.store.data if name == self.profiles.active_name \
+                    else self.profiles.load_profile(name)
+            except Exception:
+                continue
+            jobs.append((name, dict(target), config))
+        # A one-side cTrader position already open (e.g. before a restart):
+        # look for it now and then (every ~15 s), read-only.
+        now = time.monotonic()
+        if discover or (profile is None and now - getattr(self, "_single_discover_at", -1e9) >= 15):
+            if not discover:
+                self._single_discover_at = now
+            for name, role, platform, config in self._single_side_profiles():
+                if name not in single.targets and (profile is None or name == profile):
+                    jobs.append((name, {"role": role, "platform": platform, "ticket": None,
+                                        "discover": True}, config))
+        if not jobs:
+            return
+        self._single_checking = True
+        self._single_check_jobs = jobs
+        # Price reached TP / SL and the platform has not confirmed it yet: a
+        # check that must not be skipped, like the close confirmation - a
+        # minimized cTrader is shown without focus, read, minimized again.
+        pending = getattr(self, "_single_pending", None) or {}
+        # Its platform kept minimized (or off the Positions tab), a position
+        # closed by hand was never seen closing: 2026-12-08 a 真金 one stayed
+        # on 目前持倉 for over an hour. After SINGLE_STALE_SECONDS without a
+        # good read, read it like a close confirmation (at most that often).
+        seen = self.__dict__.setdefault("_single_seen_at", {})
+        forced = self.__dict__.setdefault("_single_forced_at", {})
+        stale = set()
+        for name, target, _config in jobs:
+            if target.get("discover") or name in pending:
+                continue
+            seen.setdefault(name, now)
+            if (now - seen[name] >= SINGLE_STALE_SECONDS
+                    and now - forced.get(name, -1e9) >= SINGLE_STALE_SECONDS):
+                forced[name] = now
+                stale.add(name)
+        must = {name for name, target, _config in jobs
+                if not target.get("discover") and (name in pending or name in stale)}
+
+        def work():
+            from types import SimpleNamespace
+            try:
+                for name, target, config in jobs:
+                    result = {"profile": name, "ticket": target["ticket"],
+                              "discover": target.get("discover", False),
+                              "role": target["role"], "platform": target["platform"],
+                              "must": name in must}
+                    port = None
+                    try:
+                        proxy = SimpleNamespace(config=config, windows=self.automation.windows,
+                                                emergency=self.automation.emergency)
+                        port = DemoUiBrokerPort(proxy, lambda _t: None)
+                        port.view_only = True
+                        port.restore_minimized = name in must
+                        result["positions"] = list(port.snapshot_positions(
+                            target["platform"], target["role"]))
+                    except Exception as exc:
+                        result["error"] = str(exc)
+                    finally:
+                        if port is not None:
+                            port.put_back_minimized()
+                    self.signals.single_live_check.emit(result)
+            finally:
+                self._single_checking = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def _hedge_tickets(self) -> set[str]:
+        """Tickets opened by a TWO-side entry (any 方案): never a 單邊 position,
+        even when a one-side 方案 shares that account (e.g. 真金 and 測試)."""
+        try:
+            data = AutoEntryJournal(APP_DIR / "demo_auto_entry_journal.json")._all()
+        except Exception:
+            return set()
+        tickets = set()
+        for entry in (data or {}).values():
+            if isinstance(entry, dict):
+                confirmed = entry.get("confirmed_legs") or {}
+                one_leg = len(confirmed) == 1 and set(confirmed) <= {"internal", "external"}
+                pair_evidence = (entry.get("confirmed_both") or entry.get("rescued_role")
+                                 or entry.get("sl_tp_synchronized"))
+                # run_single used to finish with one confirmed leg and its
+                # exact ticket as details. Pair completion uses "first/second";
+                # incomplete/unknown pair entries must retain their protection.
+                legacy_single = (entry.get("entry_kind") is None
+                                 and entry.get("status") == "complete" and one_leg
+                                 and str(entry.get("details", ""))
+                                 == str(next(iter(confirmed.values()))))
+                if (one_leg and not pair_evidence
+                        and (entry.get("entry_kind") == "single" or legacy_single)):
+                    continue
+                tickets.update(str(t) for t in confirmed.values() if t)
+        return tickets
+
+    def _single_side_profiles(self):
+        """[(方案, role, platform, config)] with one real non-MT5 side and 無 /
+        其他裝置 on the other."""
+        rows = []
+        active = self.profiles.active_name
+        for name in self.profiles.names():
+            try:
+                if name == active:
+                    config = self.store.data
+                    kinds = {r: getattr(self, r + "_platform").currentText()
+                             for r in ("internal", "external")}
+                else:
+                    config = self.profiles.load_profile(name)
+                    ui = config.get("ui", {})
+                    kinds = {r: ui.get(r + "_platform", "") for r in ("internal", "external")}
+            except Exception:
+                continue
+            real = [r for r, k in kinds.items() if k in PLATFORMS and "MT5" not in k.upper()]
+            other = [r for r, k in kinds.items() if k in (SIDE_OTHER, SIDE_NONE)]
+            if len(real) == 1 and len(other) == 1:
+                rows.append((name, real[0], kinds[real[0]], config))
+        return rows
+
+    def _single_live_checked(self, result) -> None:
+        profile = result.get("profile")
+        single = getattr(self, "single_live", None)
+        if result.get("discover"):
+            positions = result.get("positions") or []
+            recheck = self._single_recheck.pop(profile, None)
+            if recheck and positions:
+                card = self._close_followup_card(profile)
+                if card is not None and result.get("role") == "internal" and "error" not in result:
+                    self._apply_closed_internal_check(card, {"open": True})
+                self.__dict__.setdefault("_same_balance_values", {}).pop(profile, None)
+            if recheck and not positions:
+                readable = "error" not in result and isinstance(result.get("positions"), (list, tuple))
+                card = self._close_followup_card(profile)
+                if readable and result.get("role") == "internal" and card is not None:
+                    self._apply_closed_internal_check(card, {"confirmed_at": time.time()})
+                value = self.__dict__.setdefault("_same_balance_values", {}).pop(profile, None)
+                if value is not None:
+                    if card is not None:
+                        self._show_same_balance_notice(profile, value)
+                    elif readable:
+                        self._after_close_notice("場內已平倉 · 餘額尚未更新",
+                            f"方案「{profile}」：已確認沒有持倉，餘額仍與進場前相同，沒有寫回試算表。\n"
+                            + self.CLOSE_BALANCE_RETRY_NOTE)
+                    else:
+                        self._after_close_notice("場內平倉待確認 · 餘額未更新",
+                            f"方案「{profile}」：無法確認持倉，請先查看平台；本次沒有寫回試算表。")
+                else:
+                    self._after_close_notice("場內平倉待確認 · 餘額未更新",
+                                             f"方案「{profile}」：無法確認持倉，請先查看平台。")
+                return
+            hedge = self._hedge_tickets()
+            positions = [p for p in positions if str(getattr(p, "ticket", "")) not in hedge]
+            if single is None or profile in single.targets or not positions:
+                return
+            from .single_live import (DEFAULT_EXTRA, display_contract, sheet_extras,
+                                      target_from_position)
+            item = self.instruction if profile == self.profiles.active_name else None
+            extras = sheet_extras(item) if item is not None else (DEFAULT_EXTRA, DEFAULT_EXTRA)
+            position = positions[0]
+            contract = display_contract(getattr(position, "symbol", ""), item, result["role"])
+            target = target_from_position(profile=profile, role=result["role"],
+                                          platform=result["platform"], position=position,
+                                          contract=contract,
+                                          extras=extras) if contract is not None else None
+            if target is not None:
+                symbol = str(getattr(position, "symbol", "") or "GOLD")
+                single.add(target, symbol)
+                self._single_gap_once(profile, target, symbol)
+                single.follow(symbol, str(target.get("mt5_terminal") or ""))
+                self.log(f"方案「{profile}」找到已開著的 {result['platform']} 單邊持倉，目前持倉開始顯示。")
+                self._on_live_raw(getattr(self, "_live_raw_mt5", None))
+                if recheck:
+                    # Balance unchanged and the position is still there: it did
+                    # not close. Show it again and ask, as for a missed TP/SL.
+                    side = self._single_side_text(target, recheck)[:2]
+                    title = f"價格到了，但{side}還沒平倉"
+                    body = (f"方案「{profile}」：餘額沒有變，{target.get('platform', '')} 的持倉還在，"
+                            f"要平掉{side}嗎？")
+                    self._push_trade_message(title, body)
+                    self._single_notice_box(profile, title, body, live=True, buttons=(
+                        (f"平掉{side}", self.close_both_sides), ("先不要", None)))
+            return
+        if self._active_tasks and getattr(self, "_active_task_name", "") == "兩邊平倉":
+            # A read started just before closing can finish during the close.
+            # Let that operation establish ownership before applying its result.
+            QTimer.singleShot(250, self, lambda: self._single_live_checked(result))
+            return
+        target = single.targets.get(profile) if single is not None else None
+        if target is None or str(target.get("ticket")) != str(result.get("ticket")):
+            return
+        pending = self._single_pending.get(profile)
+        text = self._single_side_text(target, pending) if pending else ""
+        positions = result.get("positions")
+        unreadable = (not isinstance(positions, (list, tuple))
+                      or any(not getattr(p, "ticket", None) for p in positions))
+        if "error" in result or unreadable:
+            if pending and result.get("must") is False:
+                # An ordinary read (e.g. cTrader minimized) that started before
+                # the TP / SL: the must-not-skip read for it comes next.
+                return
+            if pending:
+                self._single_pending.pop(profile, None)
+                platform = target.get("platform", "")
+                ticket = target.get("ticket")
+                # The user looks at the platform and answers: 已平倉 ends
+                # this 目前持倉 like a platform-confirmed close; 還沒平倉
+                # keeps following it (asked again at the next TP / SL).
+                self._single_notice_box(
+                    profile, f"{text}：請確認有沒有平倉",
+                    f"方案「{profile}」：價格已經到{text[2:]}線，但讀不到 {platform} 的持倉"
+                    f"（{platform} 縮小中或不在持倉分頁）。\n"
+                    f"請到 {platform} 看一下：\n"
+                    "・已平倉：結束目前持倉，讀取場內餘額並更新試算表\n"
+                    "・還沒平倉：繼續顯示目前持倉，碰到止盈／止損再提醒",
+                    buttons=(("已平倉，更新餘額",
+                              lambda p=profile, t=ticket, o=pending: self._single_user_closed(p, t, o)),
+                             ("還沒平倉",
+                              lambda p=profile, t=ticket: self._single_user_still_open(p, t))))
+            return
+        # A good read of this 方案's platform (open or not): the position's
+        # state is known now.
+        self.__dict__.setdefault("_single_seen_at", {})[profile] = time.monotonic()
+        positions = [p for p in positions if str(p.ticket) == str(target["ticket"])]
+        if not positions:
+            # Closed on the platform (TP / SL, or by hand). Absence was
+            # confirmed by the platform, independently of the quote sampler.
+            # A missed quote must not skip the close lifecycle.
+            self._single_live_closed(profile, pending)
+            return
+        # Still open: follow SL / TP moved on the platform.
+        position = positions[0]
+        sign = 1 if target["long"] else -1
+        moved = False
+        # A moved SL / TP takes its money along (目前持倉's amounts, the
+        # close estimate): this side's own price distance x lot x contract.
+        # Signed, so a SL moved past the entry shows a locked-in gain.
+        if position.sl is not None and abs(float(position.sl) - target["sl_price"]) > 1e-9:
+            extra = (target["sl_price"] - target["sl_line"]) * sign
+            target["sl_price"] = float(position.sl)
+            target["sl_line"] = target["sl_price"] - sign * extra
+            target["sl_money"] = (target["sl_price"] - target["entry"]) * sign * target["size"]
+            moved = True
+        if position.tp is not None and abs(float(position.tp) - target["tp_price"]) > 1e-9:
+            extra = (target["tp_line"] - target["tp_price"]) * sign
+            target["tp_price"] = float(position.tp)
+            target["tp_line"] = target["tp_price"] + sign * extra
+            target["tp_money"] = (target["tp_price"] - target["entry"]) * sign * target["size"]
+            moved = True
+        if target.pop("awaiting", None) is not None:
+            moved = True        # the platform shows it still open: TP / SL may tell again
+        if moved:
+            single._save()      # a restart keeps the moved lines and amounts
+        if pending:
+            self._single_pending.pop(profile, None)
+            side = text[:2]
+            title = f"價格到了，但{side}還沒平倉"
+            body = (f"方案「{profile}」：{target.get('platform', '')} 讀到持倉還在，"
+                    f"要平掉{side}嗎？")
+            self._push_trade_message(title, body)
+            self._single_notice_box(profile, title, body, live=True, buttons=(
+                (f"平掉{side}", self.close_both_sides), ("先不要", None)))
+
+    def _single_live_closed(self, profile, outcome) -> None:
+        """End one 單邊 目前持倉 that has closed: the same close lifecycle
+        (結束圖卡, 餘額讀取與寫回, 交易紀錄) whoever established it."""
+        single = getattr(self, "single_live", None)
+        target = single.targets.get(profile) if single is not None else None
+        if target is None:
+            return
+        single.remove(profile)
+        self._single_pending.pop(profile, None)
+        for key in ("_single_seen_at", "_single_forced_at"):
+            self.__dict__.get(key, {}).pop(profile, None)
+        boxes = getattr(self, "_single_boxes", {})
+        if profile in boxes:
+            boxes.pop(profile).close()
+        info = {"ticket": target["ticket"], "profile": profile,
+                "outcome": outcome or "closed", "side": target.get("role")}
+        if outcome in ("tp", "sl") and target.get("role") in ("internal", "external"):
+            # Display only: this side's sheet amount (「約」); a 場內
+            # balance read back later replaces it with the real change.
+            info["pnl"] = {target["role"]: (target.get("tp_money" if outcome == "tp" else "sl_money"), True)}
+        self._live_pnl_closed(info)
+
+    def _single_user_still_open(self, profile, ticket) -> None:
+        """「還沒平倉」: keep following it; TP / SL may tell again."""
+        single = getattr(self, "single_live", None)
+        target = single.targets.get(profile) if single is not None else None
+        if target is None or str(target.get("ticket")) != str(ticket):
+            return
+        if target.pop("awaiting", None) is not None:
+            single._save()
+
+    def _single_user_closed(self, profile, ticket, outcome) -> None:
+        """「已平倉，更新餘額」: only for the position that was asked about."""
+        single = getattr(self, "single_live", None)
+        target = single.targets.get(profile) if single is not None else None
+        if target is None or str(target.get("ticket")) != str(ticket):
+            return
+        self.log(f"方案「{profile}」：使用者確認單邊持倉已平倉（{ticket}），結束目前持倉並讀取餘額。")
+        self._single_live_closed(profile, outcome)
+
+    def _close_followup_context(self, name, config=None):
+        from .close_followup import binding_context
+        if config is None:
+            config = self.store.data if name == self.profiles.active_name else self.profiles.load_profile(name)
+        # Active selectors may not have been saved yet.
+        config = copy.deepcopy(config)
+        if name == self.profiles.active_name:
+            config.setdefault("ui", {}).update(internal_platform=self.internal_platform.currentText(),
+                                                external_platform=self.external_platform.currentText())
+        return binding_context(config, self._trading_day_now())
+
+    def _close_followup_card(self, name=None, config=None):
+        name = name or self.profiles.active_name
+        card = self.__dict__.setdefault("_close_followups", {}).get(name)
+        if card is None:
+            return None
+        try:
+            if card.get("followup_context") != self._close_followup_context(name, config):
+                return None
+        except Exception:
+            return None
+        return card
+
+    def _closed_result_card(self, *, restore=False):
+        card = self.shown_after_close_card()
+        return card if card and card["profile"] == self.profiles.active_name else None
+
+    def _close_counter_side(self, name=None):
+        name = name or self.profiles.active_name
+        try:
+            external = (self.external_platform.currentText() if name == self.profiles.active_name else
+                        self.profiles.load_profile(name).get("ui", {}).get("external_platform"))
+        except Exception:
+            external = None
+        return "internal" if external == SIDE_NONE else "external"
+
+    def _apply_internal_pnl(self, card, after) -> None:
+        """場內本筆盈虧 = balance read back - balance before (display only).
+        Unchanged / unknown balances keep what the close event gave."""
+        if not card:
+            return
+        from .trade_pnl import balance_change, amount_text
+        before = card.get("balance_before_retry")
+        if before is None:
+            history = getattr(self, "close_history", None)
+            before = (history.row(card.get("close_id")) or {}).get("balance_before") if history else None
+        change = balance_change(before, after)
+        if change is not None:
+            card["pnl_internal"] = amount_text(change)
+
+    def _update_visible_closed_card(self, card, **values):
+        if card is None or self.shown_after_close_card() is not card:
+            return False
+        restart = card.get("balance_recovery_pending") or card.get("expected_recovery_balance") is not None
+        card.update(values, balance_recovery_pending=False)
+        card.pop("balance_status", None)
+        if restart:
+            card["_countdown_revision"] = card.get("_countdown_revision", 0) + 1
+            self.__dict__.setdefault("_closed_card_counting", {}).pop(card["profile"], None)
+            self._start_after_close_countdown(card)
+        self._refresh_after_close_card()
+        return True
+
+    def _apply_closed_internal_check(self, card, result, *, requeue=True):
+        if self._close_followup_card(card["profile"]) is not card:
+            return
+        if card.get("internal_closed_confirmed_at"):
+            return
+        at = result.get("confirmed_at")
+        if isinstance(at, (int, float)) and math.isfinite(at) and at > 0:
+            card["internal_closed_confirmed_at"] = at
+            card["internal_close_state"] = "closed"
+            card.pop("closure_note", None)
+            stamp = datetime.fromtimestamp(at, timezone(timedelta(hours=8)))
+            self.log(f"場內平倉確認｜方案：{card['profile']}｜確認時間：{stamp:%Y/%m/%d %H:%M:%S}")
+        else:
+            card["internal_close_state"] = "open" if result.get("open") else "unknown"
+            card["closure_note"] = ("場內平倉尚待確認 · 仍有持倉" if result.get("open") else
+                                    "場內平倉尚待確認 · 請確認平台持倉分頁")
+            if result.get("open") and card.get("balance_recovery_pending"):
+                card["balance_status"] = "open"
+        self._record_close_card(card)
+        self._refresh_after_close_card()
+        if requeue and card.get("balance_verified"):
+            self._queue_next_sl(card, lambda: self._send_after_close_summary() if card["profile"] == self.profiles.active_name else None)
+
+    CLOSE_PNL_KEEP_SECONDS = 120
+
+    def _keep_close_pnl(self, name, info) -> None:
+        """本筆盈虧 read from MT5 for a close the helper made: onto that 方案's
+        manual close card now, or kept until the close result makes it."""
+        card = self._close_followup_card(name)
+        ticket = str(info.get("ticket"))
+        if (card is not None and card.get("manual_operation")
+                and (str(card.get("ticket")) == ticket or str(card.get("ticket", "")).startswith("manual-"))
+                and time.time() - card.get("observed_at", 0) < self.CLOSE_PNL_KEEP_SECONDS):
+            from .trade_pnl import apply_event
+            apply_event(card, info["pnl"])
+            self._record_close_card(card)
+            self._refresh_after_close_card()
+            return
+        self.__dict__.setdefault("_pending_close_pnl", {})[name] = (time.time(), ticket, info["pnl"])
+
+    def _take_pending_close_pnl(self, name, card) -> None:
+        """A close result's card picks up the P/L MT5 reported just before."""
+        kept = self.__dict__.get("_pending_close_pnl", {}).pop(name, None)
+        if not kept or time.time() - kept[0] >= self.CLOSE_PNL_KEEP_SECONDS:
+            return
+        if str(card.get("ticket")) not in (kept[1],) and not str(card.get("ticket", "")).startswith("manual-"):
+            return
+        from .trade_pnl import apply_event
+        apply_event(card, kept[2])
 
     def _live_pnl_closed(self, _info) -> None:
         """TP/SL hit: read the new balance with 「~」 (P/L follows), press
         更新, and once the sheet is re-read tell the phone how many trades
         are left - the same words as on 帳號進度."""
         opened_in = str((_info or {}).get("profile") or "")
-        self._after_close_switched = ""
-        # Side panel / phone PiP: 「訂單已結束」 card until the next position.
-        # Only after a TP / SL close; any other close just shows 目前沒有持倉.
         outcome = (_info or {}).get("outcome")
-        self.after_close_card = ({"profile": opened_in or self.profiles.active_name,
-                                  "ticket": (_info or {}).get("ticket"), "outcome": outcome,
-                                  "balance": "", "tp": "", "sl": ""}
-                                 if outcome in ("tp", "sl") else None)
+        name = opened_in or self.profiles.active_name
+        profiles = getattr(self, "_close_both_result_profiles", None)
+        tickets = getattr(self, "_close_both_closed_tickets", None)
+        same_ticket = tickets is not None and (name, str((_info or {}).get("ticket"))) in tickets
+        owned_card = self._close_followup_card(name)
+        manual_owned = bool(owned_card and owned_card.get("manual_operation")
+                            and (_info or {}).get("side", "external") in owned_card.get("manual_closed_sides", ())
+                            and time.time() - owned_card.get("observed_at", 0) < 120)
+        helper_close = ((same_ticket or manual_owned or outcome is None or (outcome == "closed" and tickets is None))
+                        and time.monotonic() - getattr(self, "_close_both_at", -1e9) < 120
+                        and (profiles is None or name in profiles)
+                        )
+        if outcome is None and (_info or {}).get("pnl"):
+            # MT5's own deals of a close the helper made (一鍵／休市前平倉):
+            # kept for the 本筆盈虧 of that close's card.
+            self._keep_close_pnl(name, _info)
+        if helper_close and outcome is None:
+            self.log("持倉是一鍵平倉關掉的：平倉結果後再讀場內餘額。")
+            return
+        self._after_close_switched = ""
+        # Every screen: 「訂單已結束」 card (rules at dismiss_after_close_card).
+        # A confirmed single-side close also gets a neutral result when the
+        # quote sampler did not observe a TP / SL hit.
+        outcome = (_info or {}).get("outcome")
+        if outcome in ("tp", "sl", "closed"):
+            cards = self._after_close_cards()
+            previous = cards.get(opened_in or self.profiles.active_name)
+            same_result = previous is not None and (previous.get("ticket") == (_info or {}).get("ticket")
+                or (helper_close and previous.get("manual_operation") and time.time() - previous.get("observed_at", 0) < 120))
+            self.after_close_card = {"profile": opened_in or self.profiles.active_name,
+                                     "ticket": (_info or {}).get("ticket"), "outcome": outcome,
+                                     "side": (_info or {}).get("side", "external"),
+                                     "balance": "", "tp": "", "sl": ""}
+            if same_result:
+                self.after_close_card.update({k: v for k, v in previous.items()
+                                              if k not in ("profile", "ticket", "outcome", "side")})
+                if outcome == "closed" and previous.get("outcome") in ("tp", "sl"):
+                    self.after_close_card["outcome"] = previous["outcome"]
+            confirmed = (_info or {}).get("internal_closed_confirmed_at")
+            if (_info or {}).get("side") == "internal":
+                confirmed = time.time()
+            if previous and previous.get("ticket") == self.after_close_card["ticket"]:
+                confirmed = previous.get("internal_closed_confirmed_at") or confirmed
+            if isinstance(confirmed, (int, float)) and math.isfinite(confirmed) and confirmed > 0:
+                self.after_close_card["internal_closed_confirmed_at"] = confirmed
+                if (not previous or previous.get("ticket") != self.after_close_card["ticket"]
+                        or not previous.get("internal_closed_confirmed_at")):
+                    stamp = datetime.fromtimestamp(confirmed, timezone(timedelta(hours=8)))
+                    self.log(f"場內平倉確認｜方案：{self.after_close_card['profile']}"
+                             f"｜確認時間：{stamp:%Y/%m/%d %H:%M:%S}")
+            cards[self.after_close_card["profile"]] = self.after_close_card
+            card = self.after_close_card
+            card["counter_side"] = self._close_counter_side(card["profile"])
+            from .trade_pnl import apply_event
+            apply_event(card, (_info or {}).get("pnl"))
+            # The close joins the 交易紀錄 row written at entry (same 方案).
+            history = getattr(self, "close_history", None)
+            entry = history.open_entry(card["profile"]) if history is not None else None
+            card.setdefault("close_id", entry or str(time.time_ns()))
+            card.setdefault("observed_at", time.time())
+            self._record_close_card(card)
+            try:
+                card["followup_context"] = self._close_followup_context(card["profile"])
+            except Exception:
+                pass  # A removed profile may still have a queued closing event.
+            if not card.get("internal_closed_confirmed_at"):
+                try:
+                    internal = (self.internal_platform.currentText() if card["profile"] == self.profiles.active_name
+                                else self.profiles.load_profile(card["profile"]).get("ui", {}).get("internal_platform"))
+                except Exception:
+                    internal = None
+                if internal in ("cTrader", "MT5"):
+                    card["closure_note"] = "場內平倉尚待確認"
+                elif internal == SIDE_OTHER:
+                    card["closure_note"] = "場內在其他裝置，請確認是否已平倉"
+            self.__dict__.setdefault("_close_followups", {})[card["profile"]] = card
+            from . import pip_diag
+            pip_diag.note("card_shown", profile=self.after_close_card["profile"], outcome=outcome,
+                          other_positions=self._other_positions_open())
+            # Another 方案 has a position: gone after a while. With none, it
+            # waits for the user's next hand update to start counting.
+            if self._other_positions_open():
+                self._start_after_close_countdown(self.after_close_card)
         self._refresh_after_close_card()
+        if helper_close:
+            self.log("本筆一鍵平倉已有餘額更新流程，保留結束圖卡，不重複更新。")
+            return
+        if (outcome in ("tp", "sl", "closed") and same_result
+                and previous.get("balance") and not previous.get("balance_recovery_pending")):
+            self.log("本筆平倉結果已更新，保留圖卡資料，不重複讀取餘額。")
+            return
         if opened_in and opened_in != self.profiles.active_name:
-            # The balance belongs to the 方案 that opened the trade: switch
-            # back to it first (never write into another 方案's sheet).
-            current = self.profiles.active_name
-            if opened_in not in self.profiles.names() or not self.can_update():
-                self._push_trade_message(
-                    "目前持倉已結束",
-                    f"開單的方案是「{opened_in}」，目前是「{current}」，"
-                    "正在忙或找不到該方案，沒有自動更新餘額。")
+            # The balance belongs to the 方案 that opened the trade: update it
+            # in the background with that 方案's own binding and sheet - the
+            # open 方案 and its screens stay as they are.
+            if opened_in not in self.profiles.names():
+                self._after_close_notice("目前持倉已結束",
+                                         f"找不到開單的方案「{opened_in}」，沒有自動更新餘額。")
                 return
-            self.log(f"目前持倉已結束：自動切回開單的方案「{opened_in}」再更新餘額。")
-            self.switch_profile(opened_in)
-            if self.profiles.active_name != opened_in:
-                self._push_trade_message("目前持倉已結束", f"切回方案「{opened_in}」失敗，沒有自動更新餘額。")
-                return
-            self._after_close_switched = f"已從「{current}」切回開單的方案「{opened_in}」。"
-            self._after_close_wait = (opened_in, time.monotonic() + 30)
-            QTimer.singleShot(500, self._after_close_when_ready)
+            self._after_close_background(opened_in, outcome)
             return
+        self._after_close_outcome = outcome
         self._after_close_update()
 
-    def _after_close_when_ready(self) -> None:
-        """Wait for the switched 方案's sheet read to finish, then update."""
-        name, deadline = getattr(self, "_after_close_wait", ("", 0))
-        if self.profiles.active_name != name:
-            return
-        if not self.can_update():
-            if time.monotonic() < deadline:
-                QTimer.singleShot(500, self._after_close_when_ready)
-            else:
-                self._push_trade_message("目前持倉已結束", self._after_close_switched + "等待逾時，沒有自動更新餘額。")
-            return
-        self._after_close_update()
+    # ---- after a TP / SL close ---------------------------------------------
+    SAME_BALANCE_RETRIES = 5      # 5 more reads, 3 s apart: about 15 s
+    SAME_BALANCE_GAP_MS = 3000
+    CLOSE_BALANCE_RETRY_NOTE = ("請先到平台確認。之後按「讀取餘額」，讀到更新後的數值時，"
+                               "會自動寫回並讀回確認，同步結束圖卡與紀錄。")
 
-    def _after_close_update(self) -> None:
-        self.log("目前持倉已結束（碰到止盈或止損），自動讀取場內餘額並更新。")
-        if self.internal_platform.currentText() not in ("cTrader", "MT5") or not self.can_update():
-            self._push_trade_message("目前持倉已結束", getattr(self, "_after_close_switched", "") + "可以準備下一單。")
+    @staticmethod
+    def _other_device_line(internal: str, external: str) -> str:
+        if SIDE_OTHER not in (internal, external):
+            return ""
+        side = "場內" if internal == SIDE_OTHER else "場外"
+        return f"\n請確認其他裝置那一邊（{side}）是不是也平倉了；沒平倉的話請視情況處理。"
+
+    def _after_close_update(self, reason: str = "目前持倉已結束（碰到止盈或止損）") -> None:
+        self.log(f"{reason}，自動讀取場內餘額並更新。")
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        if manager is not None:
+            manager.invalidate()   # the balance changed: the next phone open re-syncs
+        internal = self.internal_platform.currentText()
+        if internal == SIDE_OTHER:
+            # 場內 is on another device: its balance cannot be read here.
+            self._after_close_manual_until = time.monotonic() + 1800
+            self._balance_before_close = None
+            self._after_close_notice(
+                "目前持倉已結束",
+                "場外已經平倉。\n場內在其他裝置上，請確認那邊也平倉了，"
+                "再輸入場內餘額並按更新；更新後會告訴你止盈／止損還剩幾單。", result=self._close_followup_card())
             return
-        if self.profiles.active_name == TEST_PROFILE_NAME:
-            # 「測試」: ask before the automatic balance read every time.
-            answer = QMessageBox.question(
-                self, "目前持倉已結束",
-                "要自動讀取場內餘額（加上「~」）並按更新嗎？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                yes_text="讀取並更新", no_text="先不要",
-            )
-            if answer != QMessageBox.Yes:
-                # Nothing is loaded: no 「~」, no number left in the field.
-                self.parameter_inputs["internal_balance"].clear()
-                self.log("測試方案：未自動讀取場內餘額。")
+        # 手動模式 (typed today) still updates after a close: the update is
+        # relative (new balance; 每日盈虧 = typed value + this change), so the
+        # typed numbers stay the base. Only 「目前 − 初始」 is not re-done.
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        if manager is not None and manager.busy:
+            manager.drop_held()  # 平倉 reads the sheet again and tells its own
+            manager.finish()  # the close lifecycle owns the next balance read
+        card = self._close_followup_card()
+        if internal in ("cTrader", "MT5") and card is not None:
+            before = self._sheet_internal_balance()
+            if before is not None:
+                card.setdefault("balance_before_retry", str(before))
+            if not self.can_update() or getattr(self, "_balance_read_running", False):
+                pending = getattr(self, "_deferred_close_balance", None)
+                if pending is None or pending[0] is not card:
+                    pending = (card, time.monotonic() + 120, reason)
+                    self._deferred_close_balance = pending
+                    self._resume_deferred_close_balance(pending)
                 return
+        if internal not in ("cTrader", "MT5") or not self.can_update():
+            self._after_close_notice("目前持倉已結束", "可以準備下一單。"
+                                     + self._other_device_line(internal, self.external_platform.currentText()))
+            return
+        if is_test_profile(self.profiles.active_name):
+            # 「測試」: its sheet is never updated by itself - no question.
+            self.parameter_inputs["internal_balance"].clear()
+            self.log("測試方案：平倉後不自動讀取場內餘額。")
+            return
+        # The sheet still holds the balance from before this trade: if the
+        # new read is the same, the platform may not have updated yet.
+        self._balance_before_close = (decimal_value(card.get("balance_before_retry"))
+                                     if card is not None else None)
+        if self._balance_before_close is None:
+            self._balance_before_close = self._sheet_internal_balance()
+        if card is not None and self._balance_before_close is not None:
+            card["balance_before_retry"] = str(self._balance_before_close)
+        self._same_balance_retries = self.SAME_BALANCE_RETRIES
         entry = self.parameter_inputs["internal_balance"]
         entry.setText("~")
         self.read_internal_balance("auto")
+
+    def _resume_deferred_close_balance(self, pending) -> None:
+        if getattr(self, "_deferred_close_balance", None) is not pending:
+            return
+        card, deadline, reason = pending
+        if self._close_followup_card(card["profile"]) is not card:
+            self._deferred_close_balance = None
+            return
+        if time.monotonic() >= deadline:
+            self._deferred_close_balance = None
+            card.update(balance_recovery_pending=True, balance_status="error")
+            self._refresh_after_close_card()
+            self._after_close_notice("平倉後餘額尚未更新", "目前操作尚未結束，請稍後重新讀取餘額。", result=card)
+        elif not self.can_update() or getattr(self, "_balance_read_running", False):
+            QTimer.singleShot(250, self, lambda: self._resume_deferred_close_balance(pending))
+        else:
+            self._deferred_close_balance = None
+            if card["profile"] == self.profiles.active_name:
+                self._after_close_update(reason)
+            else:
+                self._after_close_background(card["profile"], card.get("outcome"))
+
+    def _after_close_same_balance(self, profile: str, value) -> None:
+        """Still the pre-trade balance after ~15 s: nothing written. Say so,
+        then (one-side 方案) look at the position once more."""
+        self.log(f"方案「{profile}」平倉後讀到的場內餘額 {value} 跟進場前一樣，沒有寫回試算表。")
+        card = self._close_followup_card(profile)
+        if card is not None:
+            card.update(balance_recovery_pending=True, balance_before_retry=str(value),
+                        balance_status="open" if card.get("internal_close_state") == "open" else "same")
+            self._refresh_after_close_card()
+            self._watch_close_balance(profile, card, value)
+        single = [row for row in self._single_side_profiles() if row[0] == profile]
+        if single and not (card and card.get("internal_closed_confirmed_at")):
+            self.__dict__.setdefault("_same_balance_values", {})[profile] = value
+            self._single_recheck[profile] = getattr(self, "_after_close_outcome", None) or "tp"
+            self._publish_balance_note("phone", f"方案「{profile}」：餘額尚未更新，正在確認場內持倉。")
+            self._single_live_check(profile, discover=True)
+            return
+        self._record_close_card(card)
+        self._show_same_balance_notice(profile, value)
+
+    # Still the pre-trade balance: the 場內 may be closed by hand later.
+    CLOSE_BALANCE_WATCH_SECONDS = 1800   # keep looking for 30 minutes
+    CLOSE_BALANCE_WATCH_GAP_MS = 10000
+
+    def _watch_close_balance(self, profile, card, value) -> None:
+        """Look at that 方案's 場內 Balance again every 10 s (read-only:
+        nothing is clicked or brought forward). Once it differs from the
+        pre-trade balance, run the normal after-close update - the same as
+        pressing 「讀取餘額」. Stops when the card goes (new position,
+        dismissed), the balance was updated another way, or after 30 min."""
+        watches = self.__dict__.setdefault("_close_balance_watches", {})
+        if (watches.get(profile) or {}).get("card") is card:
+            return  # already watching this close
+        watch = {"card": card, "value": Decimal(str(value)).quantize(Decimal("0.01")),
+                 "until": time.monotonic() + self.CLOSE_BALANCE_WATCH_SECONDS}
+        watches[profile] = watch
+        self.log(f"方案「{profile}」：之後每 {self.CLOSE_BALANCE_WATCH_GAP_MS // 1000} 秒唯讀再看一次場內餘額"
+                 f"（最多 {self.CLOSE_BALANCE_WATCH_SECONDS // 60} 分鐘），場內一平倉就自動更新。")
+        QTimer.singleShot(self.CLOSE_BALANCE_WATCH_GAP_MS, self,
+                          lambda: self._close_balance_watch_tick(profile, watch))
+
+    def _close_balance_watch_live(self, profile, watch) -> bool:
+        watches = self.__dict__.get("_close_balance_watches", {})
+        card = watch["card"]
+        live = (watches.get(profile) is watch
+                and self._close_followup_card(profile) is card
+                and card.get("balance_recovery_pending")
+                and time.monotonic() <= watch["until"])
+        if not live and watches.get(profile) is watch:
+            watches.pop(profile, None)
+        return bool(live)
+
+    def _close_balance_watch_tick(self, profile, watch) -> None:
+        if not self._close_balance_watch_live(profile, watch):
+            return
+        from .operation_state import busy
+        if busy(self) or getattr(self, "_deferred_close_balance", None) is not None:
+            # Another read / update / entry is running: look next time.
+            QTimer.singleShot(self.CLOSE_BALANCE_WATCH_GAP_MS, self,
+                              lambda: self._close_balance_watch_tick(profile, watch))
+            return
+        active = profile == self.profiles.active_name
+        try:
+            if active:
+                config = self.store.data
+                platform = self.internal_platform.currentText()
+            else:
+                config = self.profiles.load_profile(profile)
+                platform = str(config.get("ui", {}).get("internal_platform", ""))
+        except Exception:
+            self.__dict__.get("_close_balance_watches", {}).pop(profile, None)
+            return
+        if platform not in ("cTrader", "MT5"):
+            self.__dict__.get("_close_balance_watches", {}).pop(profile, None)
+            return
+
+        def task() -> None:
+            result = {"profile": profile, "watch": watch}
+            try:
+                value = (self._read_internal_balance_value(platform) if active
+                         else self._read_profile_balance(profile, config, platform))
+                result["value"] = str(value)
+            except Exception as exc:
+                result["error"] = str(exc)[:200]
+            self.signals.close_balance_watch.emit(result)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _close_balance_watch_read(self, result) -> None:
+        profile, watch = result.get("profile"), result.get("watch")
+        if watch is None or not self._close_balance_watch_live(profile, watch):
+            return
+        value = decimal_value(result.get("value"))
+        if value is None or abs(value.quantize(Decimal("0.01")) - watch["value"]) < Decimal("0.01"):
+            # Unreadable now, or still the same: look again later.
+            QTimer.singleShot(self.CLOSE_BALANCE_WATCH_GAP_MS, self,
+                              lambda: self._close_balance_watch_tick(profile, watch))
+            return
+        self.__dict__.get("_close_balance_watches", {}).pop(profile, None)
+        card = watch["card"]
+        self.log(f"方案「{profile}」場內餘額變了（{watch['value']} → {value}），"
+                 "場內應該已經平倉：自動讀取並更新餘額。")
+        if profile == self.profiles.active_name:
+            self._after_close_update("場內餘額已變動（場內已平倉）")
+        else:
+            self._after_close_background(profile, card.get("outcome"))
+
+    def _show_same_balance_notice(self, profile, value):
+        card = self._close_followup_card(profile)
+        if card and card.get("internal_closed_confirmed_at"):
+            title, detail = "場內已平倉 · 餘額尚未更新", "已確認場內無持倉。"
+        elif card and card.get("internal_close_state") == "open":
+            title, detail = "場內尚未平倉 · 餘額未更新", "已確認場內持倉仍在。"
+        else:
+            title, detail = "場內平倉待確認 · 餘額未更新", "目前無法確認場內持倉，請到平台查看。"
+        self._after_close_notice(title, f"方案「{profile}」：{detail}\n"
+                                f"重讀約 15 秒，場內餘額仍為 {money(Decimal(str(value)))}，"
+                                "與進場前相同，沒有寫回試算表。\n" + self.CLOSE_BALANCE_RETRY_NOTE,
+                                result=card)
+
+    def _after_close_background(self, name: str, outcome) -> None:
+        """Another 方案 opened the trade: read its 場內 balance with ITS
+        binding, write ITS sheet, read back - stop and only notify on any
+        doubt. Read-only on the platform."""
+        try:
+            config = self.profiles.load_profile(name)
+        except Exception as exc:
+            self._after_close_notice("目前持倉已結束", f"讀不到方案「{name}」的設定，沒有自動更新餘額：{exc}")
+            return
+        ui = config.get("ui", {})
+        internal, external = str(ui.get("internal_platform", "")), str(ui.get("external_platform", ""))
+        other_line = self._other_device_line(internal, external)
+        if internal == SIDE_OTHER:
+            self._after_close_notice(
+                "目前持倉已結束",
+                f"方案「{name}」：場外已經平倉。\n場內在其他裝置上，請確認那邊也平倉了，"
+                "再切到這個方案輸入場內餘額並按更新。")
+            return
+        if internal not in ("cTrader", "MT5"):
+            self._after_close_notice("目前持倉已結束", f"方案「{name}」：可以準備下一單。" + other_line)
+            return
+        if is_test_profile(name):
+            self.log(f"測試方案「{name}」：平倉後不自動讀取場內餘額。")
+            return
+        self.log(f"方案「{name}」平倉：在背景用它自己的綁定讀取場內餘額並更新它的試算表。")
+        self._after_close_outcome = outcome
+        close_card = self._close_followup_card(name, config)
+        from .balance_audit import audit, profile_context, context_key
+        audit_context = profile_context(self,name,config)
+        audit(self)[0].begin(context_key(audit_context))
+        threading.Thread(target=self._after_close_background_task,
+                         args=(name, config, internal, other_line, close_card, audit_context), daemon=True).start()
+
+    def _read_profile_balance(self, name: str, config: dict, platform: str) -> Decimal:
+        """Read-only 場內 balance of another 方案 through its own binding."""
+        from types import SimpleNamespace
+        from .balance_reader import read_ctrader_balance, read_mt5_balance
+        context = SimpleNamespace(store=SimpleNamespace(data=config), windows=self.windows,
+                                  profiles=SimpleNamespace(active_name=name))
+        main = _bound_broker_main(context, platform, "internal", display_only=True)
+        if platform == "cTrader":
+            return read_ctrader_balance(main)
+        from .demo_broker_port import DemoAccount
+        from .mt5_native_readonly import terminal_path_for_window
+        match = re.search(r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)", str(main.title or ""), re.IGNORECASE)
+        expected = config["platforms"]["MT5"].get("account_number", {}).get("internal", "")
+        if not match or (expected and match.group(1) != str(expected)):
+            raise AutomationError("MT5 場內視窗的帳號和綁定的不一樣，沒有讀取餘額。")
+        account = DemoAccount("MT5", match.group(1), match.group(2).strip(), None, True)
+        return read_mt5_balance(account, terminal_path=terminal_path_for_window(main))
+
+    def _after_close_background_task(self, name, config, platform, other_line, card=None, audit_context=None) -> None:
+        result = {"profile": name, "other_line": other_line, "audit_context": audit_context}
+        if card is not None:
+            result["close_card"] = card
+        try:
+            sheet = copy.deepcopy(config["sheet"])
+            row, old_balance, old_pnl = self._profile_sheet_cash(sheet)
+            old_pnl = old_pnl or Decimal("0")
+            if old_balance is not None:
+                result["balance_before_retry"] = str(old_balance)
+            value = None
+            for attempt in range(self.SAME_BALANCE_RETRIES + 1):
+                value = Decimal(str(self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
+                if old_balance is None or abs(value - Decimal(str(old_balance))) >= Decimal("0.01"):
+                    break
+                if attempt < self.SAME_BALANCE_RETRIES:
+                    time.sleep(self.SAME_BALANCE_GAP_MS / 1000)
+            else:
+                result.update(kind="same", value=str(value))
+                if card is not None:
+                    from .close_followup import read_internal_closure
+                    result["close_check"] = read_internal_closure(config, platform, self.windows, self.automation.emergency)
+                self.signals.after_close_background.emit(result)
+                return
+            pnl = old_pnl + (value - Decimal(str(old_balance or 0)))
+            values = {"internal_balance": format(value, "f"), "daily_pnl": format(pnl, "f")}
+            targets = self.reader.write_field_values(sheet, values, source_row=row)
+            readback = self.reader.read_field_values(sheet, list(values), source_row=row)
+            for field, expected in values.items():
+                actual = str(readback.get(targets[field], "")).strip()
+                if decimal_value(actual) != decimal_value(expected):
+                    raise ValidationError(f"{field} 寫回後讀到「{actual}」，跟預期 {expected} 不一樣")
+            warnings = self.reader.read_a1_values(sheet, ["A20", "E12"])
+            ruler_values = {}
+            for tab_name, cells in SHEET_RULER_REFERENCES.items():
+                cells = tuple(cells) + SHEET_NORMAL_TRADE_REFERENCES.get(tab_name, ())
+                ruler_values[tab_name] = self.reader.read_a1_values(
+                    {**sheet, "worksheet": tab_name, "_worksheet_name_override": True}, list(cells))
+            state, _reason = calculate_ruler_from_sheet(ruler_values, balance=value, daily_pnl=pnl)
+            result.update(kind="done", value=str(value), pnl=str(pnl), state=state,
+                          warnings="；".join(str(v).strip() for v in warnings.values() if str(v).strip()))
+        except Exception as exc:
+            result.update(kind="error", error=str(exc)[:300])
+        if card is not None:
+            from .close_followup import read_internal_closure
+            result["close_check"] = read_internal_closure(config, platform, self.windows, self.automation.emergency)
+        self.signals.after_close_background.emit(result)
+
+    def _after_close_background_done(self, result) -> None:
+        name = result.get("profile", "")
+        captured = result.get('audit_context')
+        if captured is not None:
+            from .balance_audit import audit, context_key, profile_context
+            store, _ = audit(self)
+            key = context_key(captured)
+            current = context_key(profile_context(self,name,self._profile_config(name)))
+            if current == key and result.get('kind') == 'done':
+                store.sample(key,result['value'],result['pnl'],True)
+                store.verify(key,result['value'],result['pnl'])
+            else:
+                store.fail(key)
+        if result.get("close_card") is not None:
+            if self._close_followup_card(name) is not result["close_card"]:
+                return
+            self._apply_closed_internal_check(result["close_card"], result.get("close_check", {}))
+            if result.get("balance_before_retry") is not None:
+                result["close_card"]["balance_before_retry"] = result["balance_before_retry"]
+        kind = result.get("kind")
+        if kind == "same":
+            self._after_close_same_balance(name, result["value"])
+            return
+        if kind == "error":
+            card = self._close_followup_card(name)
+            if card is not None:
+                card.update(balance_recovery_pending=True, balance_status="error")
+                self._refresh_after_close_card()
+            self._after_close_notice(
+                "目前持倉已結束",
+                f"方案「{name}」自動更新餘額沒有完成，已停止：{result.get('error', '')}\n"
+                "請切到這個方案手動讀取並更新。", result=card)
+            return
+        card = self._close_followup_card(name) or self._after_close_cards().get(name)
+        if card is not None:
+            card["balance_verified"] = True
+            if (not self._daily_end_kind(result.get("warnings", ""))
+                    and self._queue_next_sl(card, lambda: self._after_close_background_done(result))):
+                return
+        try:
+            self._mark_day("pnl_changed_day", name)
+        except Exception:
+            pass
+        state = result.get("state")
+        card = self._close_followup_card(name) or self._after_close_cards().get(name)
+        side = card.get("counter_side", self._close_counter_side(name)) if card else self._close_counter_side(name)
+        lines = [f"方案「{name}」：場內餘額 {money(Decimal(result['value']))}"]
+        tp = sl = ""
+        if state is not None:
+            from .trade_notice import count_lines
+            tp_line, sl_line = count_lines(state, side)
+            lines += [tp_line, sl_line]
+            tp, sl = tp_line.split(" · ", 1)[-1], sl_line.split(" · ", 1)[-1]
+        if result.get("warnings"):
+            lines.append("表格有警示：" + result["warnings"])
+        if card is not None:
+            self._apply_internal_pnl(card, result["value"])
+            self._update_visible_closed_card(card, balance=money(Decimal(result["value"])), tp=tp, sl=sl)
+            card["balance_recovery_pending"] = False
+            if card.get("closure_note"):
+                lines.append(card["closure_note"])
+        self._record_close_card(card, balance=money(Decimal(result["value"])), tp=tp, sl=sl, daily_pnl=result.get("pnl", "—"))
+        self.log(f"方案「{name}」的場內餘額已在背景更新並讀回確認：{result['value']}。")
+        kind = self._daily_end_kind(result.get("warnings", ""))
+        if kind:
+            title, body = self._daily_end_copy(name, kind)
+            if card and card.get("internal_closed_confirmed_at"):
+                body += "\n最後一筆持倉已結束，場內餘額與每日獲利／虧損已更新。"
+            else:
+                body += "\n場內餘額與每日獲利／虧損已更新；場內平倉尚待確認。"
+            self._after_close_notice(title, body + result.get("other_line", ""), result=card)
+            return
+        self._after_close_notice("目前持倉已結束 · 餘額已更新", "\n".join(lines) + result.get("other_line", ""),
+            passive=self._passive_close_success(card, needs_attention=bool(
+                result.get("warnings") or result.get("other_line") or state is None)), result=card)
+
+    @staticmethod
+    def _passive_close_success(card, *, needs_attention=False) -> bool:
+        at = (card or {}).get("internal_closed_confirmed_at")
+        return (not needs_attention and (card or {}).get("next_sl_status") not in ("error", "waiting", "unavailable")
+                and isinstance(at, (int, float))
+                and math.isfinite(at) and at > 0)
+
+    def _after_close_notice(self, title, body, *, passive=False, result=None) -> None:
+        """TP/SL close: phone push AND a computer notice (same words)."""
+        from .trade_notice import result_presentation, decorate_notice
+        from .trade_pnl import notice_line
+        pnl_line = notice_line(result)
+        if pnl_line and not body.startswith("本筆盈虧"):
+            # First line: the phone push only shows the top of the text.
+            body = pnl_line + "\n" + body
+        if result is not None and result.get("next_sl_status") == "updated":
+            body += f"\n下一筆預期 SL：{result.get('next_sl_previous', '')} → {result['next_sl_value']}（已寫回、讀回確認）。"
+        if (result is not None and result.get("next_sl_status") in ("error", "waiting", "unavailable")
+                and self.auto_adjust_repeat_sl.isChecked()):
+            body += "\n下一筆預期 SL 尚未準備完成，請重新讀取餘額，或手動設定 SL 並更新。"
+        card = result
+        batch = self.__dict__.get('_close_result_batch')
+        if (card and batch and card.get('close_id') in batch['ids']
+                and card.get('close_reason') in ('手動平倉','休市前平倉')):
+            daily_end = title in (self._daily_end_copy('', 'profit')[0], self._daily_end_copy('', 'loss')[0])
+            self._update_close_result_batch(card, body, attention=title if daily_end else '', confirm=daily_end)
+            return
+        if card is not None:
+            # A retried next-SL preparation re-runs the summary; the same
+            # close must not pop (and push) the identical notice twice.
+            shown = f"{title}\n{body}"
+            if card.get("shown_notice") == shown:
+                return
+            card["shown_notice"] = shown
+        presentation = result_presentation(result)
+        self._push_trade_message(title, (presentation["label"] + "\n" if presentation else "") + body)
+        box = QMessageBox(None)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle(title)
+        box.setProperty("phoneDialog", True)
+        box.setText(body)
+        if presentation:
+            decorate_notice(box, body, presentation)
+        box.addButton("確認", QMessageBox.AcceptRole).setProperty("phoneDismiss", True)
+        notices = self.__dict__.setdefault("_after_close_notices", [])
+        notices.append(box)
+        box.finished.connect(lambda _r, b=box: notices.remove(b) if b in notices else None)
+        # TP/SL may happen while the user is away; retain until acknowledged.
+        # Non-modal keeps the balance/readback pipeline running meanwhile.
+        box.setWindowModality(Qt.NonModal)
+        box.show()
+
+    def _show_close_result_box(self, batch, body):
+        box = QMessageBox(None)
+        box.setWindowTitle(batch['title'])
+        box.setIcon(QMessageBox.Information)
+        box.setProperty('phoneDialog', True)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        box.setWindowModality(Qt.NonModal)
+        box.setText(body)
+        box.addButton('確認', QMessageBox.AcceptRole).setProperty('phoneDismiss', True)
+        batch['box'] = box
+        box.finished.connect(lambda *_: batch.pop('box', None))
+        notices = self.__dict__.setdefault('_after_close_notices', [])
+        notices.append(box)
+        box.finished.connect(lambda *_: notices.remove(box) if box in notices else None)
+        box.show()
+
+    def _show_close_result_toast(self, batch, body):
+        host = getattr(self,'side_panel',None) if batch['side'] else self
+        previous = getattr(self,'_side_action_active',False)
+        self._side_action_active = batch['side']
+        try:
+            flash_toast(host or self, body, 6000, floating=True)
+        finally:
+            self._side_action_active = previous
+
+    def _update_close_result_batch(self, card, detail, *, attention='', confirm=False):
+        batch = self._close_result_batch
+        self._push_trade_message(batch['title'], detail)
+        if card.get('balance_verified') and not card.get('balance_recovery_pending'):
+            state = '餘額與每日盈虧已更新、讀回確認'
+        elif card.get('balance_status') == 'open':
+            state = '場內尚未平倉，未更新餘額'
+        else:
+            state = '餘額尚未更新，請重新讀取'
+        if card.get('next_sl_status') in ('error','waiting','unavailable'):
+            state += '；下一筆 SL 尚待處理'
+        if card.get('closure_note'):
+            state += '；'+card['closure_note']
+        if attention:
+            state += '；'+attention+'，今日不再進場'
+        batch['updates'][card['profile']] = state
+        body = batch['body']+'\n\n'+'\n'.join(
+            name+'｜'+batch['updates'].get(name,'餘額與每日盈虧更新中…') for name in batch['profiles'])
+        box = batch.get('box')
+        if box is not None and shiboken6.isValid(box):
+            box.setText(body)
+        elif confirm:
+            self._show_close_result_box(batch, body)
+        elif not batch['rest']:
+            self._publish_balance_note('phone', body, duration=6000)
+            self._show_close_result_toast(batch, body)
 
     def _push_trade_message(self, title, body) -> None:
         self.log(f"{title}：{body}".replace("\n", "；"))
@@ -3221,31 +5599,121 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self.log(f"手機通知沒送出：{exc}")
 
     def _send_after_close_summary(self) -> None:
+        reason = self._balance_range_warning_detail()
+        kind = self._daily_end_kind(reason)
+        card = self._close_followup_card() or self._closed_result_card()
+        if card is not None:
+            card["balance_verified"] = True
+            if self._queue_next_sl(card, lambda: self._send_after_close_summary()
+                    if card["profile"] == self.profiles.active_name else self._after_close_background(card["profile"], card.get("outcome"))):
+                return
+        if card is not None:
+            balance_value, pnl_value = self._cash_reference_values()
+            self._apply_internal_pnl(card, balance_value)
+            self._record_close_card(card, balance=money(balance_value) if balance_value is not None else "", daily_pnl=str(pnl_value) if pnl_value is not None else "—")
+            card["balance_recovery_pending"] = False
+            if card.get("expected_recovery_balance") is not None:
+                self._balance_read_message = "平倉後餘額與每日盈虧已更新並讀回確認。"
+                if self.shown_after_close_card() is card:
+                    self._balance_read_message += "結束圖卡已同步。"
+                if card.get("internal_closed_confirmed_at"):
+                    self._balance_read_message += "\n場內平倉確認時間已同步至紀錄。"
+                if card.get("closure_note"):
+                    self._balance_read_message += "\n" + card["closure_note"]
+        if kind:
+            confirmed = bool(card and card.get("internal_closed_confirmed_at"))
+            other_line = self._other_device_line(self.internal_platform.currentText(),
+                                                 self.external_platform.currentText())
+            title, body = self._daily_end_copy(self.profiles.active_name, kind)
+            if confirmed and not other_line:
+                body += "\n最後一筆持倉已結束，場內餘額與每日獲利／虧損已更新。"
+            elif confirmed:
+                body += "\n場內持倉已結束，場內餘額與每日獲利／虧損已更新。"
+            else:
+                body = (f"方案：{self.profiles.active_name}\n" +
+                        ("今日獲利目標已達成，請勿繼續進場。" if kind == "profit" else
+                         "已達每日最大虧損限制，請於下一交易日再繼續。") +
+                        "\n場內平倉尚待確認；場內餘額與每日獲利／虧損已更新。")
+            balance = self._cash_reference_values()[0]
+            if card is not None and balance is not None:
+                self._update_visible_closed_card(card, balance=money(Decimal(str(balance))), tp="", sl="")
+            self._after_close_notice(title, body + other_line, result=card)
+            return
         state = self.account_ruler.state
         if state is None:
-            self._push_trade_message("目前持倉已結束 · 餘額已更新", "可以準備下一單。")
+            if card is not None:
+                balance = self._cash_reference_values()[0]
+                self._update_visible_closed_card(card, balance=money(balance) if balance is not None else "", tp="", sl="")
+            self._after_close_notice("餘額已更新 · 交易資料待確認", "場內餘額已讀回，交易數值尚待確認；請查看表格提示。", result=card)
             return
-        win = self.account_ruler._segment_text(state.win_hint, win=True)
-        loss = self.account_ruler._segment_text(state.loss_hint, win=False)
-        card = getattr(self, "after_close_card", None)
+        from .trade_notice import count_lines
+        tp_line, sl_line = count_lines(state, self._close_counter_side())
+        self._record_close_card(card, balance=money(state.balance) if state.balance is not None else "", daily_pnl=str(self._cash_reference_values()[1] or Decimal("0")), tp=tp_line.split(" · ",1)[-1], sl=sl_line.split(" · ",1)[-1])
         if card is not None:
-            card.update(balance=money(state.balance) if state.balance is not None else "",
-                        tp=loss.split(" · ", 1)[-1], sl=win.split(" · ", 1)[-1])
-            self._refresh_after_close_card()
-        self._push_trade_message(
+            self._update_visible_closed_card(card, balance=money(state.balance) if state.balance is not None else "",
+                                            tp=tp_line.split(" · ", 1)[-1], sl=sl_line.split(" · ", 1)[-1])
+        before = getattr(self, "_balance_before_close", None)
+        same = (before is not None and state.balance is not None
+                and abs(Decimal(str(state.balance)) - Decimal(str(before))) < Decimal("0.01"))
+        balance = ""
+        if state.balance is not None:
+            # First lines: the phone notice only shows the top of the text.
+            balance = f"場內餘額 {money(state.balance)}" + ("（與進場前相同）" if same else "") + "\n"
+            if same:
+                balance += "讀取後餘額跟進場前一致，場內有可能沒有同時平倉，請注意。\n"
+        if same:
+            self.log("提醒：平倉後讀到的場內餘額與進場前相同，場內可能沒有同時平倉。")
+        self._after_close_notice(
             "目前持倉已結束 · 餘額已更新",
-            (getattr(self, "_after_close_switched", "") and self._after_close_switched + "\n")
-            + (f"場內餘額 {money(state.balance)}\n" if state.balance is not None else "")
-            + loss + "\n" + win)  # 場外止盈 first, then 場外止損
+            balance + tp_line + "\n" + sl_line
+            + ("\n" + card["closure_note"] if card and card.get("closure_note") else "")
+            + (getattr(self, "_after_close_switched", "") and "\n" + self._after_close_switched)
+            + ("\n請確認「其他裝置」那一邊是不是也平倉了；沒平倉的話請視情況處理。"
+               if SIDE_OTHER in (self.internal_platform.currentText(),
+                                 self.external_platform.currentText()) else ""),
+            passive=self._passive_close_success(card, needs_attention=bool(reason or same
+                         or SIDE_OTHER in (self.internal_platform.currentText(),
+                                           self.external_platform.currentText()))), result=card)
+
+    @staticmethod
+    def _daily_end_kind(reason: str) -> str:
+        """Use only explicit sheet verdicts, never infer completion from TP/SL."""
+        text = str(reason or "")
+        if "今日已達到每日最大虧損" in text:
+            return "loss"
+        if "已達到獲利目標" in text:
+            return "profit"
+        return ""
+
+    @staticmethod
+    def _daily_end_copy(profile: str, kind: str) -> tuple[str, str]:
+        title = "今日獲利目標已達成" if kind == "profit" else "已達每日最大虧損限制"
+        body = ("本方案今日交易已完成，無須繼續進場。" if kind == "profit" else
+                "本方案今日交易已結束，請於下一交易日再繼續。")
+        return title, (f"方案：{profile}\n" if profile else "") + body
 
     def eventFilter(self, watched, event) -> bool:
+        import shiboken6
+        popup = getattr(self, "_balance_intro_popup", None)
+        if (popup is not None and shiboken6.isValid(popup) and popup.isVisible()
+                and event.type() == QEvent.MouseButtonPress):
+            point = event.globalPosition().toPoint()
+            if not QRect(popup.mapToGlobal(QPoint()), popup.size()).contains(point):
+                popup.hide()
         if (watched in (getattr(self, "ruler_section", None), getattr(self, "live_pnl_section", None))
                 and event.type() in (QEvent.Move, QEvent.Show, QEvent.Resize)):
             QTimer.singleShot(0, self._align_live_pnl)
+        if (watched is getattr(self, "balance_intro_badge", None)
+                and event.type() == QEvent.MouseButtonRelease
+                and event.button() == Qt.LeftButton):
+            self._show_balance_intro()
+            return True
         if (watched is getattr(self, "close_both_button", None)
                 and event.type() in (QEvent.Resize, QEvent.Show)
                 and getattr(self, "_sync_sl_tp_button", None) is not None):
-            self._sync_sl_tp_button.setFixedWidth(watched.width())
+            # At least as wide as 「兩邊平倉」, wider when its text needs it.
+            sync = self._sync_sl_tp_button
+            sync.setFixedWidth(max(watched.width(), sync.sizeHint().width()))
         if (watched is getattr(self, 'page_nav', {}).get('消息')
                 and hasattr(self, 'news_badge') and event.type() in (QEvent.Resize, QEvent.Show)):
             self.news_badge.move(max(0, watched.width()-8), 2)
@@ -3298,6 +5766,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
     def _queue_auto_entry_result(self, report: dict) -> None:
         """Qt thread: wait for operation_minimized, then show the receipt."""
+        self._remember_successful_expected_sl(report)
         QTimer.singleShot(
             450, lambda payload=dict(report): self._show_auto_entry_result(payload)
         )
@@ -3306,12 +5775,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
     def _expected_sl_repeat_signature(
         profile_name: str, sheet_url: str, instruction: TradeInstruction,
     ) -> str:
-        identity = json.dumps(
-            [str(profile_name), str(sheet_url).strip(),
-             int(instruction.source_row), str(instruction.symbol).upper()],
-            ensure_ascii=False, separators=(",", ":"),
-        )
-        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        from .post_close_sl import repeat_context
+        return repeat_context(profile_name, sheet_url, instruction)
 
     def _toggle_auto_adjust_repeat_sl(self, checked: bool) -> None:
         ui = self.store.data.setdefault("ui", {})
@@ -3320,8 +5785,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle("自動調 SL")
             box.setIcon(QMessageBox.Question)
-            box.setText("勾選後，預期 SL 和上次一樣時不再詢問，會直接換成建議數值並繼續進場。")
-            box.setInformativeText("新數值照原本規則隨機取（原始 SL 至上次減 1）；可能增加手數與保證金占用。")
+            box.setText("確認平倉且餘額更新後，若預期 SL 與上次相同，會自動準備下一筆並寫回、讀回確認。單邊與雙邊都適用。")
+            box.setInformativeText("原始 SL 至上次減 1 隨機取兩位小數，排除上次 ±0.15，最遠原始 SL −2.5（指數按點數倍數放大）；可能增加手數與保證金占用。")
             keep = box.addButton("先不要", QMessageBox.RejectRole)
             enable = box.addButton("開啟自動調 SL", QMessageBox.AcceptRole)
             box.setDefaultButton(keep)
@@ -3330,6 +5795,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self.auto_adjust_repeat_sl.blockSignals(True)
                 self.auto_adjust_repeat_sl.setChecked(old)
                 self.auto_adjust_repeat_sl.blockSignals(False)
+                self._auto_adjust_value = bool(old)
                 return
         ui["auto_adjust_repeat_sl"] = bool(checked)
         try:
@@ -3340,6 +5806,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.auto_adjust_repeat_sl.blockSignals(True)
             self.auto_adjust_repeat_sl.setChecked(old)
             self.auto_adjust_repeat_sl.blockSignals(False)
+            self._auto_adjust_value = bool(old)
             QMessageBox.warning(self, "儲存失敗", "自動調 SL 設定未儲存，請重試。")
 
     def _maybe_adjust_repeated_expected_sl(
@@ -3349,8 +5816,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         """Ask before repeating an unchanged expected stop before filling."""
         auto_entry = getattr(self, "auto_entry_on_fill_both", None)
         if (
-            roles != ("internal", "external")
-            or "expected_sl_combined" in dirty
+            "expected_sl_combined" in dirty
             or auto_entry is None or not auto_entry.isChecked()
             or instruction.expected_sl_points is None
             or instruction.original_sl_points is None
@@ -3371,27 +5837,32 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if previous != instruction.expected_sl_points:
             return instruction, False
 
+        auto = getattr(self, "auto_adjust_repeat_sl", None)
+        if auto is not None and auto.isChecked():
+            card = self._close_followup_card()
+            if card is not None and card.get("next_sl_status") in ("updated", "unchanged"):
+                return instruction, False  # prepared after the close: no question
+            # Not prepared (helper was closed at the close, cancelled, …):
+            # the same SL would repeat - ask as without 自動調 SL.
+        scale = instruction.point_multiplier
         bounds = random_repeat_adjustment_range(
-            instruction.original_sl_points, previous
+            instruction.original_sl_points, previous, scale=scale
         )
         if bounds is None:
             return instruction, False
         proposed = choose_repeat_adjustment(
-            instruction.original_sl_points, previous
+            instruction.original_sl_points, previous, scale=scale
         )
         if proposed is None:
             return instruction, False
+        step, radius, widen = rule_numbers(scale)
 
-        auto = getattr(self, "auto_adjust_repeat_sl", None)
-        if auto is not None and auto.isChecked():
-            self.log(f"自動調 SL：預期 SL 與上次相同（{previous}），已改為 {proposed} 並繼續。")
-            return replace(instruction, expected_sl_points=proposed), True
         answer = QMessageBox.question(
             self,
             "預期 SL 與上次相同",
             f"這次仍是 {previous} 點，建議改為 {proposed} 點。\n"
-            f"規則：原始 {instruction.original_sl_points} 至上次減 1，"
-            f"在 {bounds[0]}～{bounds[1]} 隨機取小數兩位。\n"
+            f"規則：原始 {instruction.original_sl_points} 至上次減 {step}，"
+            f"在 {bounds[0]}～{bounds[1]} 隨機取小數兩位，排除上次 ±{radius}，最遠原始 SL −{widen}。\n"
             "調整可能增加手數與保證金占用。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
@@ -3403,40 +5874,72 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         return replace(instruction, expected_sl_points=proposed), True
 
     def _remember_successful_expected_sl(self, report: dict) -> None:
-        saved = report.get("_repeat_expected_sl")
-        if not report.get("success") or not isinstance(saved, dict):
-            return
-        item = getattr(self, "instruction", None)
-        if item is None:
-            return
-        current_context = self._expected_sl_repeat_signature(
-            self.profiles.active_name,
-            str(self.store.data["sheet"].get("spreadsheet_url", "")),
-            item,
-        )
-        if saved.get("context") != current_context:
-            return
-        ui = self.store.data.setdefault("ui", {})
-        ui["last_auto_entry_sl_context"] = current_context
-        ui["last_auto_entry_sl_points"] = str(saved.get("points", ""))
+        saved=report.get("_repeat_expected_sl")
+        if not report.get("success") or not isinstance(saved,dict):return
+        name=saved.get("profile") or self.profiles.active_name
         try:
-            self.save_config()
-        except Exception as exc:
-            self.log(f"未能記錄上次止損點數：{exc}")
+            config=self._profile_config(name)
+            if saved.get("sheet_url") is not None and str(config["sheet"].get("spreadsheet_url","")).strip()!=saved["sheet_url"]:return
+            if name==self.profiles.active_name:
+                item=getattr(self,"instruction",None)
+                if item is None or saved.get("context")!=self._expected_sl_repeat_signature(name,str(config["sheet"].get("spreadsheet_url","")),item):return
+            elif not saved.get("profile"):
+                return
+            ui=config.setdefault("ui",{})
+            ui["last_auto_entry_sl_context"]=saved["context"]
+            ui["last_auto_entry_sl_points"]=str(saved.get("points",""))
+            from .post_close_sl import preparation_scope
+            ui["last_auto_entry_sl_scope"]=preparation_scope(config)
+            if name==self.profiles.active_name:
+                self.store.data.setdefault("ui",{}).update({key:ui[key] for key in ("last_auto_entry_sl_context","last_auto_entry_sl_points","last_auto_entry_sl_scope")})
+                self.save_config()
+            else:self.profiles.update_other_profile(name,config)
+        except Exception as exc:self.log(f"未能記錄上次止損點數：{exc}")
+
+    def _record_trade_entry(self, entry) -> None:
+        history = getattr(self, "close_history", None)
+        if history is None or not isinstance(entry, dict):
+            return
+        try:
+            history.record_entry(entry["profile"], internal_dir=entry.get("internal_dir"),
+                                 external_dir=entry.get("external_dir"),
+                                 balance_before=entry.get("balance_before") or "",
+                                 spread=entry.get("spread") or "")
+            view = getattr(self, "close_history_view", None)
+            if view is not None and view.isVisible():
+                view.refresh()
+        except (ValueError, OSError, KeyError) as exc:
+            self.log(f"交易紀錄沒有寫入：{exc}")
 
     def _show_auto_entry_result(self, report: dict) -> None:
         """Show a topmost entry result and any explicitly approved next action."""
         self._remember_successful_expected_sl(report)
+        if report.get("success"):
+            self._record_trade_entry(report.get("_trade_entry"))
         earlier = getattr(self, "_auto_entry_receipt", None)
         if earlier is not None:
             earlier.close()
+        # A confirmed entry with nothing left to do (two sides, one side with
+        # 無, a missing side added) is a 3-second 快訊 on the computer AND the
+        # phone. Everything else stays as a box on both until 關閉: never a
+        # box on one and a flash on the other (使用者 2026-12-08).
+        if (report.get("success") and "test_followup" not in report
+                and not isinstance(report.get("reentry_request"), dict)
+                and not isinstance(report.get("incident_action_request"), dict)
+                and report.get("single_confirmed_role") not in ("internal", "external")):
+            text = str(report['title']) + "\n" + str(report.get('message') or '已完成。')
+            self._auto_entry_receipt = None
+            # 只是瞄一眼第一行的點差，不用停太久（使用者 2026-12-07）。
+            flash_toast(self, text, ENTRY_DONE_TOAST_MS, floating=True)
+            self._publish_balance_note("phone", text, duration=ENTRY_DONE_TOAST_MS)
+            return
         # An independent window remains visible when the main LAB window
         # is automatically minimized after fill-both.
         dialog = ThemedDialog()
         dialog.setObjectName("autoEntryResultDialog")
+        dialog.setProperty("phoneDialog", True)
         dialog.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
         dialog.setWindowTitle(str(report.get("title") or "開倉結果待確認"))
-        dialog.resize(520, 285)
         layout = QVBoxLayout(dialog)
         details = QTextBrowser(dialog)
         details.setObjectName("autoEntryResultBody")
@@ -3505,6 +6008,35 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         layout.addLayout(actions)
         dialog.setStyleSheet(DIALOG_THEME)
         dialog.install_chrome()
+        # Every 開倉結果 notice: the box wraps its lines exactly - each line
+        # on one row, no empty space below (very long text still wraps).
+        details.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        details.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        details.ensurePolished()
+        document = details.document()
+        document.setTextWidth(-1)
+        pad = 2 * details.frameWidth() + 2 * int(document.documentMargin()) + 6
+        width = int(document.idealWidth()) + pad
+        if width <= 860:
+            details.setLineWrapMode(QTextBrowser.NoWrap)
+        else:  # very long text: wrap at a sensible width instead
+            width = 860
+            details.setLineWrapMode(QTextBrowser.FixedPixelWidth)
+            details.setLineWrapColumnOrWidth(width - pad)
+            document.setTextWidth(width - pad)
+        details.setMinimumWidth(width)   # grows with the (wide) window
+        details.setFixedHeight(int(document.size().height()) + 2 * details.frameWidth() + 6)
+        dialog.setMinimumSize(0, 0)
+        dialog.adjustSize()
+        size = dialog.sizeHint()
+        # Always a wide rectangle like the original (at least 520 wide).
+        size.setWidth(max(size.width(), 520))
+        title = getattr(dialog, "_chrome_title_label", None)
+        if title is not None:   # the whole title fits too, with room for ✕
+            title.ensurePolished()
+            size.setWidth(max(size.width(),
+                              QFontMetrics(title.font()).horizontalAdvance(title.text()) + 96))
+        dialog.setFixedSize(size)
         self._auto_entry_receipt = dialog
         dialog.show()
         dialog.raise_()
@@ -3669,6 +6201,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
     def _show_external_price_result(self, result: dict[str, str]) -> None:
         dialog = ThemedDialog(self)
         dialog.setWindowTitle("場外止盈止損")
+        dialog.setProperty("phoneDialog", True)
+        dialog.setProperty("noticeText", "場外手數不符，未開單。\n" + "\n".join(label+"："+result.get(key, "") for label,key in (("場內進場價","entry"),("場外止損價","sl"),("場外止盈價","tp"))))
         layout = QGridLayout(dialog)
         lot_text = result.get("detected_lot") or "無法辨識"
         message = (
@@ -3685,6 +6219,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             value_input = QLineEdit(value)
             value_input.setReadOnly(True)
             copy_button = QPushButton("複製")
+            copy_button.setProperty("phoneCopyText", str(value))
+            copy_button.setProperty("phoneCopyLabel", label)
             copy_button.clicked.connect(
                 lambda checked=False, text=value: QApplication.clipboard().setText(text)
             )
@@ -3692,6 +6228,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             layout.addWidget(value_input, row, 1)
             layout.addWidget(copy_button, row, 2)
         close_button = QPushButton("關閉")
+        close_button.setProperty("phoneDismiss", True)
         close_button.clicked.connect(dialog.accept)
         layout.addWidget(close_button, len(rows) + 1, 2)
         dialog.setStyleSheet(DIALOG_THEME)
@@ -3713,6 +6250,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.activateWindow()
 
     def _emergency_callback(self) -> None:
+        self._fill_waiting_for_sheet = None
+        self._balance_reentry_pending = None
+        self._fill_confirmed_text.clear()
         self.signals.status.emit("已停止")
         self.log("緊急停止：已取消所有待執行的滑鼠與鍵盤操作。")
 
@@ -3720,7 +6260,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         with self._update_lock:
             return (not self._update_in_progress and self._active_tasks == 0
                     and self._fill_waiting_for_sheet is None
-                    and not self._parameter_write_active and not self._parameter_write_pending)
+                    and not self._parameter_write_active and not self._parameter_write_pending
+                    and not getattr(getattr(self, "_sheet_balance_sync_manager", None), "active", False)
+                    and not self._next_sl_busy())
 
     def begin_update(self) -> bool:
         with self._update_lock:
@@ -3759,26 +6301,39 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         *,
         hide_during: bool = True,
         restore_after: bool = True,
+        pause_live: bool = True,
+        read_only: bool = False,
     ) -> None:
+        if read_only:
+            # Same concurrency as the live display: no action lock, status
+            # completion, foreground changes or emergency reset for a UI read.
+            threading.Thread(target=task, name="close-selection-read", daemon=True).start()
+            return
         is_fill = name in (
             "填入場內", "填入場外", "填入兩邊", "重新確認進場",
             "重新進場",
             "異常後平倉", "異常後補進",
             "測試場內重新進場", "測試場外重新進場",
             "測試場內關單", "測試場外關單",
+            "倒數進場（場內）", "倒數進場（場外）",
         )
         broker_operation = is_fill or name in (
             "繪製 TradingView", "同步場外止盈止損", "同步到場外", "假日測試"
         )
+        pause_live = pause_live or broker_operation  # platform operations always pause
         if broker_operation and self._balance_warning_active():
             self._show_balance_warning()
             return
         if broker_operation and getattr(self, "_trade_settings_busy", False):
             QMessageBox.warning(self, "正在更新設定", "設定讀回完成後，請再操作。")
             return
+        # Only the side this task touches must be a real platform; the other
+        # side may be 其他裝置 / 無 (traded by hand elsewhere, or absent).
         platform_attrs = (
-            ("internal_platform",) if name in ("填入場內", "繪製 TradingView")
-            else ("external_platform",) if name == "填入場外"
+            ("internal_platform",)
+            if name in ("填入場內", "繪製 TradingView", "倒數進場（場內）")
+            else ("external_platform",)
+            if name in ("填入場外", "倒數進場（場外）", "同步到場外")
             else ("internal_platform", "external_platform")
         )
         if broker_operation and any(
@@ -3797,6 +6352,17 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     self._fill_task_lock.release()
                 return
             self._active_tasks += 1
+            if pause_live:
+                self._live_pause_tasks = getattr(self, "_live_pause_tasks", 0) + 1
+            self._active_task_name = name
+        # A fill / close may need to bring a platform window to the front.
+        inventory = getattr(self, '_close_inventory', None)
+        if inventory is not None and (broker_operation or name == '兩邊平倉'):
+            inventory.invalidate()
+        sync = getattr(self, "_sheet_balance_sync_manager", None)
+        if sync is not None and (broker_operation or name == '兩邊平倉'):
+            sync.invalidate()   # a trade may change the balance: re-sync next time
+        platform_launch.keep_foreground(False)
         task_profile_name = self.profiles.active_name
         task_sheet_url = str(
             self.store.data["sheet"].get("spreadsheet_url", "")
@@ -3809,6 +6375,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         def worker() -> None:
             suggestion = None
             duplicate_data = None
+            converted = None
             outcome = "completed"
             if hide_during:
                 self.signals.operation_started.emit()
@@ -3824,7 +6391,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 # 方案「測試」: weekend/rest tests on ETHUSD/BTCUSD use the same
                 # flow, only the instrument-name check is relaxed (LAB test mode).
                 symbol = (self._test_profile_symbol()
-                          if broker_operation and task_profile_name == TEST_PROFILE_NAME else "")
+                          if broker_operation and is_test_profile(task_profile_name) else "")
                 if symbol:
                     from .test_mode import test_symbol_scope
                     with test_symbol_scope(symbol):
@@ -3866,6 +6433,20 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self.log(
                     "發現已存在的自動進場紀錄，等待使用者決定是否調整數值。"
                 )
+            except ContractConverted as exc:
+                # Nothing was sent: the lots are remade for this platform's
+                # own contract and the same fill starts again by itself.
+                outcome = "waiting"
+                self.signals.status.emit("換算手數")
+                self.log(str(exc))
+                converted = {
+                    "profile_name": task_profile_name,
+                    "sheet_url": task_sheet_url,
+                    "message": str(exc),
+                    "request": exc.fill_request,
+                    "role": exc.role,
+                    "lot": exc.lot,
+                }
             except CTraderDecimalInputSuggestion as exc:
                 outcome = "waiting"
                 self.signals.status.emit("待確認")
@@ -3884,20 +6465,32 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self.signals.status.emit("請確認每日獲利/虧損" if self._pnl_warning(reason) else "請修改場內餘額")
                 self.log("試算表已讀取，交易數值需調整。")
                 # The sheet's own reason (A20) when it has one; else the generic note.
-                self.signals.error.emit("交易數值需調整：" + reason if reason else str(exc))
+                if not getattr(exc, "_stale_sheet_read", False):
+                    self._emit_task_error(exc, "交易數值需調整：" + reason if reason else str(exc))
             except Exception as exc:
                 outcome = "failed"
                 self.signals.status.emit("錯誤")
                 self.log(f"錯誤：{exc}")
                 # An entry receipt already contains the uncertainty and
                 # next steps; avoid showing two competing error popups.
-                if not getattr(exc, "_auto_entry_result_emitted", False):
-                    self.signals.error.emit(str(exc))
+                if not (getattr(exc, "_auto_entry_result_emitted", False)
+                        or getattr(exc, "_stale_sheet_read", False)):
+                    self._emit_task_error(exc, ("試算表讀取失敗：" if getattr(exc, "_sheet_switch_failure", False) else "") + str(exc))
             finally:
+                if is_fill or name == "兩邊平倉":
+                    self.emergency.release()     # entry / close over: stopping works again
                 if self.emergency.event.is_set() and outcome == "completed":
                     outcome = "stopped"
                 with self._update_lock:
                     self._active_tasks -= 1
+                    if pause_live:
+                        self._live_pause_tasks -= 1
+                    waiting_platforms = None
+                    if not self._active_tasks:
+                        waiting_platforms = getattr(self, "_platform_after_task", None)
+                        self._platform_after_task = None
+                if waiting_platforms:
+                    self.signals.platform_launch_queued.emit(waiting_platforms)
                 if is_fill:
                     self._fill_task_lock.release()
                 result_signal = getattr(self.signals, "remote_task_result", None)
@@ -3914,17 +6507,31 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     self.signals.ctrader_decimal_suggestion.emit(suggestion)
                 if duplicate_data is not None and not self.emergency.event.is_set():
                     self.signals.duplicate_entry_decision.emit(duplicate_data)
+                if converted is not None and not self.emergency.event.is_set():
+                    self.signals.contract_converted.emit(converted)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _platform_selection_changed(self) -> None:
+    def _platform_selection_changed(self, changed=None) -> None:
+        previous = self.__dict__.setdefault("_platform_previous", {})
+        non_platform = (SIDE_OTHER, SIDE_NONE)
+        if (changed is not None
+                and self.internal_platform.currentText() in non_platform
+                and self.external_platform.currentText() in non_platform):
+            # Both 其他裝置／無: nothing for this computer to do. Put it back.
+            with QSignalBlocker(changed):
+                changed.setCurrentIndex(platform_index(changed, previous.get(id(changed), "")))
+            QMessageBox.warning(self, "請選擇平台", "至少要有一邊是 cTrader 或 MT5。")
+        for combo in (self.internal_platform, self.external_platform):
+            previous[id(combo)] = combo.currentText()
         self._refresh_calibration_badges()
         self.save_ui_state()
 
     def _trade_settings_context(self) -> tuple:
         sheet = self.store.data["sheet"]
         return (self.profiles.active_name, sheet.get("spreadsheet_url", ""),
-                sheet.get("gid", ""), sheet.get("worksheet", ""))
+                sheet.get("gid", ""), sheet.get("worksheet", ""),
+                getattr(self, "_sheet_generation", 0))
 
     def _show_trade_sheet_settings(self, payload: tuple) -> None:
         context, settings, error = payload
@@ -3940,6 +6547,19 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         selector.setPlaceholderText("尚未讀取")
         selector.blockSignals(False)
         selector.setToolTip(error or "切換階段會寫回 A4，並重新讀取計算結果。")
+        products = settings.product_options if settings is not None else ()
+        product = self.product_selector
+        with QSignalBlocker(product):
+            # Shown as GOLD / NAS100 …; each item keeps its exact D2 text.
+            if products != tuple(product.itemData(i) for i in range(product.count())):
+                product.clear()
+                for name in products:
+                    product.addItem(product_label(name), name)
+            product.setCurrentIndex(product.findData(settings.product) if products else -1)
+        product.setToolTip(error or "切換商品會寫回 D2，預期止損在該商品的適合範圍隨機改一次，再重新讀取計算結果。")
+        # No D2 list (old sheet / CSV): the product stays read-only text.
+        product.setVisible(bool(products))
+        self.data_labels["symbol"].setVisible(not products)
         for cell, checkbox in self.trade_rule_checkboxes.items():
             checkbox.blockSignals(True)
             checkbox.setChecked(bool(settings and settings.rules[cell]))
@@ -3949,12 +6569,21 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
     def _refresh_trade_settings_enabled(self) -> None:
         ready = self._trade_settings is not None and not self._trade_settings_busy
         self.stage_selector.setEnabled(ready)
+        self.product_selector.setEnabled(ready and bool(self._trade_settings.product_options))
         for checkbox in self.trade_rule_checkboxes.values():
             checkbox.setEnabled(ready)
 
     def _stage_selection_changed(self, value: str) -> None:
         if self._trade_settings is not None and value != self._trade_settings.stage:
+            self._after_close_user_action()
             self._confirm_trade_setting("A4", value)
+
+    def _product_selection_changed(self, index: int) -> None:
+        settings = self._trade_settings
+        value = self.product_selector.itemData(index) if index >= 0 else None
+        if settings is not None and value and value != settings.product:
+            self._after_close_user_action()
+            self._confirm_trade_setting(PRODUCT_SETTING, value)
 
     def _confirm_trade_rule(self, cell: str, checked: bool) -> None:
         self._confirm_trade_setting(cell, checked)
@@ -3973,7 +6602,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # 固定場內止盈 / 最小交易日目標 override 來回打: never leave both on.
         turn_off_first = [c for c in ("E14", "B6") if rules.get(c)] if cell == "C2" and value else []
         also_off_c2 = cell in ("E14", "B6") and bool(value) and bool(rules.get("C2"))
-        if cell != "A4":
+        if cell not in ("A4", PRODUCT_SETTING):
             label, detail, off_detail = TRADE_RULES[cell]
             action = "啟用" if value else "關閉"
             title = "調整交易規則"
@@ -3994,7 +6623,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             if answer != QMessageBox.Yes:
                 return
         sheet = copy.deepcopy(self.store.data["sheet"])
+        sides = {"internal": self.internal_platform.currentText(),
+                 "external": self.external_platform.currentText()}
         self._trade_settings_busy = True
+        self._sheet_balance_sync().drop_held()   # this read tells its own
         self._refresh_trade_settings_enabled()
         self._set_parameter_write_busy(True)
         self.internal_platform.setEnabled(False)
@@ -4008,24 +6640,85 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 for other in turn_off_first:
                     fresh = write_trade_setting(self.reader, sheet, fresh or expected, other, False)
                 fresh = write_trade_setting(self.reader, sheet, fresh or expected, cell, value)
+                if cell == PRODUCT_SETTING:
+                    self._redraw_expected_sl_after_product(sheet, value, sides)
                 if also_off_c2:
                     fresh = write_trade_setting(self.reader, sheet, fresh, "C2", False)
                 # A verified setting survives a later invalid trade calculation.
                 self.signals.trade_sheet_settings.emit((context, fresh, ""))
-                self._read_sheet_task(retries=2)
+                self._read_sheet_task(retries=2, recheck=context)
                 self.log(f"已更新並讀回交易設定：{cell}。")
             except InvalidInternalTakeProfit:
                 raise
             except Exception as exc:
+                if self._daily_end_kind(getattr(exc, "sheet_reason", "")):
+                    raise
                 self.instruction = None
                 message = ("設定已更新，交易數值尚未確認；請重新讀取試算表。"
                            if fresh is not None else "交易設定更新未確認，請重新讀取試算表後再操作。")
                 self.signals.trade_sheet_settings.emit((context, fresh, message))
                 self.log(f"{message} 原因：{exc}")
-                raise ValidationError(message) from exc
+                failure = ValidationError(message)
+                failure._recheck = getattr(exc, "_recheck", None)
+                raise failure from exc
             finally:
                 self.signals.trade_settings_finished.emit()
         self._start("更新交易設定", task, hide_during=False)
+
+    def _redraw_expected_sl_after_product(self, sheet: dict, product: str,
+                                          sides: dict | None = None) -> None:
+        """(Task thread) A new 商品 never keeps the old 商品's 預期止損: draw a
+        new one from that 商品's own range (the 「!」 suggestion range)."""
+        label = product_label(product)
+        chart_note = self._mt5_chart_note(product, label, sides or {})
+        try:
+            drawn = redraw_expected_sl(self.reader, sheet, product)
+        except Exception as exc:
+            self.log(f"已換成 {label}，但預期止損沒有改到：{exc}")
+            self.signals.error.emit(f"已換成 {label}，但預期止損（E6）沒有改到，請確認後再進場。\n{exc}")
+            return
+        if drawn is None:
+            self.log(f"已換成 {label}；試算表沒有可用的原始止損，預期止損未改。")
+            if chart_note:
+                self.signals.product_sl_note.emit(f"已換成 {label}；{chart_note}")
+            return
+        value, (low, high) = drawn
+        self.signals.product_sl_note.emit(
+            f"已換成 {label}，預期止損隨機改為 {value} 點（範圍 {low}～{high}）"
+            + (f"；{chart_note}" if chart_note else ""))
+
+    def _mt5_chart_note(self, product: str, label: str, sides: dict) -> str:
+        """(Task thread, read only) MT5 opens a new order on a chart of the
+        product: when an MT5 side has no chart of the new 商品, say so now,
+        not at 填入兩邊. Only window titles are read; nothing is clicked."""
+        from .demo_broker_port import DemoUiBrokerPort
+        from .products import index_from_sheet
+        index = index_from_sheet(product)
+        code = index.code if index is not None else (
+            "XAUUSD" if product in ("黃金", "GOLD", "XAUUSD") else "")
+        windows = getattr(self, "windows", None)
+        if not code or not hasattr(windows, "mt5_charts"):
+            return ""
+        matches = DemoUiBrokerPort.mt5_symbol_matcher(code)
+        missing = []
+        for role, side in (("internal", "場內"), ("external", "場外")):
+            platform = str(sides.get(role) or "")
+            if "MT5" not in platform.upper():
+                continue
+            try:
+                profile = self.store.data["platforms"][platform]
+                window = windows.find_broker_main_for_display(
+                    profile["window_title"][role], platform=platform,
+                    expected_account=profile.get("account_number", {}).get(role, ""))
+                charts = windows.mt5_charts(window)
+            except Exception:
+                continue          # MT5 not open: nothing to say yet
+            if charts and not any(matches(symbol) for _, symbol in charts):
+                missing.append(side)
+        if not missing:
+            return ""
+        return (f"{'、'.join(missing)} MT5 還沒有 {label} 的圖表，"
+                "進場前請先在 MT5 開一個（任何週期都可以）")
 
     def _finish_trade_settings_write(self) -> None:
         self._trade_settings_busy = False
@@ -4033,19 +6726,86 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._set_parameter_write_busy(self._parameter_write_active)
         self.internal_platform.setEnabled(True)
         self.external_platform.setEnabled(True)
+        manager = self._sheet_balance_sync()
+        if manager.held and not manager.busy:
+            manager.show_held()     # no 餘額 check followed this setting
+
+    def _emit_task_error(self, exc, message: str) -> None:
+        """(Any thread) 交易數值 of a plain sheet read may only be wrong until
+        today's 餘額／盈虧 are written: see _sheet_value_error."""
+        context = getattr(exc, "_recheck", None)
+        if context is None:
+            self.signals.error.emit(message)
+        else:
+            self.signals.sheet_value_error.emit((context, message))
+
+    def _sheet_value_error(self, payload: tuple) -> None:
+        """Read 場內餘額 and 今日盈虧 first, ask for a fix only if the values
+        are still wrong afterwards (yesterday's 盈虧 is often the reason)."""
+        context, message = payload
+        manager = self._sheet_balance_sync()
+        if not manager.will_check(context):
+            self.signals.error.emit(message)
+            return
+        self._primary_entry_price_pending = None      # as _show_error does
+        summary = message.split("\n", 1)[0]
+        self.log(f"試算表數值尚待確認（{summary}），先核對場內餘額與今日盈虧。")
+        manager.hold("error", context, lambda: self.signals.error.emit(message))
+
+    def request_full_refresh(self, source="main") -> None:
+        self._sheet_balance_sync().request(source)
+
+    def _sheet_balance_sync(self):
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        if manager is None:
+            from .sheet_balance_sync import SheetBalanceSync
+            manager = self._sheet_balance_sync_manager = SheetBalanceSync(self)
+        return manager
 
     def read_sheet(self) -> None:
         if getattr(self, "_trade_settings_busy", False):
             return
+        manager = self._sheet_balance_sync()
+        if (manager.busy and manager.context == self._trade_settings_context()
+                and manager.phase != "starting"):
+            return
+        switching = getattr(self, "_profile_sheet_notice", None) is not None
+        self._sheet_generation = getattr(self, "_sheet_generation", 0) + 1
+        context = self._trade_settings_context()
+        config = copy.deepcopy(self.store.data["sheet"])
+        manager.begin_sheet(context)
+        manager.drop_held()
+        self._sheet_read_pending = True
+        self.instruction = None
+        if switching:
+            self._profile_sheet_notice = context
+            self._publish_balance_note(self._note_origin(), f"{context[0]}：正在讀取方案資料…")
         self._show_trade_sheet_settings((self._trade_settings_context(), None, "正在讀取試算表。"))
         self.ruler_sheet_values = None
         self.ruler_sheet_status = "正在讀取兩個試算表分頁"
         self._refresh_ruler()
-        self._start("讀取中", lambda: self._read_sheet_task(include_trade_settings=True), hide_during=False)
+        # Google Sheets reads do not touch platform windows or the MT5 SDK.
+        def task():
+            try:
+                self._read_sheet_task(include_trade_settings=True, recheck=context,
+                                      settings_context=context, settings_config=config)
+            except Exception as exc:
+                if context != self._trade_settings_context():
+                    exc._stale_sheet_read = True
+                if not getattr(exc, "_sheet_values_reported", False):
+                    exc._sheet_switch_failure = switching
+                    self.signals.ruler_sheet.emit((None, "試算表讀取失敗，請重新讀取。",
+                        context[0], config.get("spreadsheet_url", ""), (context, None),
+                        {"failed": True}))
+                raise
+        self._start("讀取中", task, hide_during=False, pause_live=False)
 
-    def _read_sheet_task(self, retries: int = 0, *, include_trade_settings: bool = False) -> None:
-        settings_context = self._trade_settings_context()
-        settings_config = copy.deepcopy(self.store.data["sheet"])
+    def _read_sheet_task(self, retries: int = 0, *, include_trade_settings: bool = False,
+                         settings_context=None, settings_config=None, recheck=None) -> None:
+        # recheck: the 方案 context whose 餘額／今日盈虧 are checked after this
+        # read; a value it rejects is told after that check, not before.
+        settings_context = settings_context or self._trade_settings_context()
+        settings_config = copy.deepcopy(settings_config or self.store.data["sheet"])
         # Stage/rules and calculated trading values have independent validity.
         if include_trade_settings:
             try:
@@ -4058,23 +6818,31 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         item = None
         for attempt in range(retries + 1):
             try:
-                item = self.reader.read(self.store.data["sheet"])
+                item = self.reader.read(settings_config)
                 break
             except ValidationError as exc:
                 if attempt >= retries:
+                    if settings_context != self._trade_settings_context():
+                        exc._stale_sheet_read = True
+                        raise
                     if hasattr(exc, "display_values"):
                         self.instruction = None
                         reason = "" if isinstance(exc, InvalidInternalTakeProfit) else str(exc)
-                        if isinstance(exc, InvalidInternalTakeProfit):
-                            try:
-                                reason = str(self.reader.read_a1_values(
-                                    self.store.data["sheet"], ["A20"]).get("A20", "")).strip()
-                            except Exception:
-                                reason = ""
-                            exc.sheet_reason = reason
+                        try:
+                            notes = self.reader.read_a1_values(settings_config, ["A20", "E12"])
+                            sheet_reason = "；".join(str(notes.get(c, "")).strip()
+                                                    for c in ("A20", "E12") if str(notes.get(c, "")).strip())
+                            reason = sheet_reason or reason
+                        except Exception:
+                            sheet_reason = ""
+                        exc.sheet_reason = sheet_reason
+                        if self._daily_end_kind(sheet_reason):
+                            exc.args = ("交易數值需調整：" + sheet_reason,)
                         self.signals.balance_warning.emit(settings_context)
                         self.signals.trade_values_preview.emit((settings_context, exc.display_values, reason))
-                        self._read_ruler_sheet(settings_config, settings_context)
+                        self._read_ruler_sheet(settings_config, settings_context, reason=reason)
+                        exc._sheet_values_reported = True
+                        exc._recheck = recheck
                     raise
                 self.log("試算表公式尚未更新完成，稍後重讀。")
                 time.sleep(0.7)
@@ -4083,22 +6851,43 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if settings_context != self._trade_settings_context():
             return
         self.signals.balance_warning_cleared.emit(settings_context)
-        self.instruction = item
         try:
-            note_values = self.reader.read_a1_values(self.store.data["sheet"], ["A12", "A20", "E12"])
+            # Same rows read() just fetched: one request less, same moment.
+            note_reader = getattr(self.reader, "read_a1_values_after_read", self.reader.read_a1_values)
+            note_values = note_reader(settings_config, ["A12", "A20", "E12"])
             self.signals.sheet_note.emit(note_values.get("A12", ""))
             warnings = [str(note_values.get(cell, "")).strip() for cell in ("A20", "E12")]
             reason = "；".join(message for message in warnings if message)
             self.signals.sheet_validation.emit((settings_context, reason))
-            if reason:
-                self.signals.error.emit("交易數值需調整："+reason+"\n數值已保留，請調整並更新後再操作。")
+            if reason and not self._daily_end_kind(reason):
+                message = "交易數值需調整："+reason+"\n數值已保留，請調整並更新後再操作。"
+                if recheck is None:
+                    self.signals.error.emit(message)
+                else:
+                    self.signals.sheet_value_error.emit((recheck, message))
         except ValidationError as exc:
             self.signals.sheet_note.emit("")
-            self.log(f"未讀取 A12 備註：{exc}")
+            if settings_context != self._trade_settings_context():
+                exc._stale_sheet_read = True
+                raise
+            self.instruction = None
+            self.signals.balance_warning.emit(settings_context)
+            self.log(f"試算表警示未確認：{exc}")
+            raise
+        if settings_context != self._trade_settings_context():
+            return
+        # A task that runs before _show_instruction already gets the drawn TP/SL.
+        self.instruction = self._random_preview(item)
+        self._random_preview_of = (item, self.instruction)
         self.manual_entry_price = None
         self.signals.entry_price_reset.emit()
         self.signals.instruction.emit(item)
-        self._read_ruler_sheet(settings_config, settings_context, verified_instruction=item)
+        try:                                   # hover text of 「打開試算表」
+            title = self.reader.spreadsheet_title(copy.deepcopy(self.store.data["sheet"]))
+            self.signals.sheet_title.emit((self.profiles.active_name, title))
+        except Exception:
+            pass
+        self._read_ruler_sheet(settings_config, settings_context, verified_instruction=item, reason=reason)
         self.log(
             f"已讀取第 {item.source_row} 列：{item.symbol}，"
             f"場內{direction_text(item.internal_direction)}／"
@@ -4106,22 +6895,29 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         )
 
     def _read_ruler_sheet(self, sheet_config: dict, context: tuple,
-                         *, verified_instruction: TradeInstruction | None = None) -> None:
+                         *, verified_instruction: TradeInstruction | None = None,
+                         reason: str = "") -> None:
         # Read-only supplementary cells from two tabs in the SAME workbook.
         # Failure here never prevents normal trading information from loading.
         ruler_values: dict[str, dict[str, str]] = {}
         ruler_error = ""
         try:
-            for tab_name, cells in SHEET_RULER_REFERENCES.items():
-                cells = tuple(cells) + SHEET_NORMAL_TRADE_REFERENCES.get(tab_name, ())
-                separate_tab = {
-                    **sheet_config,
-                    "worksheet": tab_name,
-                    "_worksheet_name_override": True,
-                }
-                ruler_values[tab_name] = self.reader.read_a1_values(
-                    separate_tab, list(cells)
-                )
+            tabs = {
+                tab_name: tuple(dict.fromkeys(
+                    tuple(cells) + SHEET_NORMAL_TRADE_REFERENCES.get(tab_name, ())
+                    + MARGIN_SHEET_REFERENCES.get(tab_name, ())))
+                for tab_name, cells in SHEET_RULER_REFERENCES.items()
+            }
+            # Both tabs in ONE request: 槓桿 (運算區 B31) and 手數 (主要計算區 E8)
+            # are then the same moment of the sheet.
+            together = getattr(self.reader, "read_tabs_a1_values", None)
+            if together is not None:
+                ruler_values = together(sheet_config, tabs)
+            else:
+                for tab_name, cells in tabs.items():
+                    ruler_values[tab_name] = self.reader.read_a1_values(
+                        {**sheet_config, "worksheet": tab_name,
+                         "_worksheet_name_override": True}, list(cells))
         except Exception as exc:
             ruler_error = f"進度尺資料無法讀取：{str(exc)[:180]}"
         self.signals.ruler_sheet.emit((
@@ -4130,10 +6926,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             context[0],
             sheet_config.get("spreadsheet_url", ""),
             (context, verified_instruction),
+            {"reason": reason},
         ))
 
     def _show_instruction(self, item: TradeInstruction) -> None:
         self._display_trade_values = None
+        self._watch_margin_quote(item)
         values = {
             "symbol": item.symbol,
             "sheet_direction": direction_text(item.sheet_direction),
@@ -4151,10 +6949,23 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         }
         for key, value in values.items():
             self.data_labels[key].setText(value)
+        # 隨機 TP/SL 點數: trading uses the drawn values from here on.
+        self.sheet_instruction = item
+        used = self._randomize_instruction(item)
+        preview = getattr(self, "_random_preview_of", None)
+        if self.instruction is item or (preview and preview[0] is item and self.instruction is preview[1]):
+            self.instruction = used
+            self._random_used = used
+        self._show_trade_targets(item, used)
+        self._refresh_random_tpsl_dot()
         self.internal_direction_input.blockSignals(True)
         self.internal_direction_input.setCurrentIndex(
             0 if item.internal_direction == "BUY" else 1
         )
+        pending = getattr(self, "_pending_direction", None)
+        if pending is not None and pending[0] == self._trade_settings_context():
+            # Keep showing the 方向 picked during the read; it is written next.
+            self.internal_direction_input.setCurrentIndex(0 if pending[1] == "BUY" else 1)
         self.internal_direction_input.blockSignals(False)
         parameter_values = {
             "daily_pnl": item.daily_pnl,
@@ -4186,17 +6997,90 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             return
         if verified and verified[0][0] != self._trade_settings_context():
             return
+        meta = verified[1] if len(verified) > 1 else {}
+        if verified:
+            self._sheet_read_pending = False
         self.ruler_sheet_values = values
         self.ruler_sheet_status = error or ""
         if verified and verified[0][1] is not None:
             self._clear_verified_input_warnings(verified[0][1])
             self._refresh_expected_sl_warning()
         self._refresh_ruler()
+        context = self._trade_settings_context()
+        switching = getattr(self, "_profile_sheet_notice", None) == context
+        if switching:
+            self._profile_sheet_notice = None
+        kind = self._daily_end_kind(meta.get("reason", ""))
+        self._sheet_end_notice = (context, kind) if kind else None
+        sync = self._sheet_balance_sync()
+        # 今日盈虧 in the sheet may still be yesterday's: 場內餘額 is read next.
+        checking = bool(verified and not meta.get("failed") and sync.will_check(context))
+        if verified and not meta.get("failed") and not meta.get("reason"):
+            sync.drop_held()        # this read is fine (a rejected value follows as its own signal)
+        if switching:
+            if meta.get("failed"):
+                self._sheet_failure_notice = context
+                text = f"{profile_name}：試算表讀取失敗，暫停進場，請重新讀取。"
+            elif kind:
+                title, body = self._daily_end_copy("", kind)
+                text = f"{profile_name}：試算表已重新讀取。{title}，{body}"
+            else:
+                text = f"{profile_name}：試算表已重新讀取。" + ("交易資料尚待確認，暫停進場。" if meta.get("reason") else "")
+            if checking and meta.get("reason"):
+                if kind:
+                    origin, told = self._note_origin(), text
+                    sync.hold("notice", context, lambda: self._publish_balance_note(origin, told, duration=6000))
+                text = f"{profile_name}：試算表已重新讀取，正在核對場內餘額與今日盈虧。"
+            self._publish_balance_note(self._note_origin(), text, duration=6000)
         pending = getattr(self, "_after_close_notify_at", None)
-        if pending is not None and verified:
+        card = self._close_followup_card() or self._closed_result_card()
+        expected = decimal_value(card.get("expected_recovery_balance")) if card else None
+        actual_balance, actual_pnl = self._cash_reference_values()
+        recovery_ready = (expected is None or
+                          (actual_balance == expected and actual_pnl ==
+                           decimal_value(card.get("expected_recovery_pnl"))))
+        # 等待餘額更新 also ends when the balance was updated some other way
+        # (the check pressed, typed 更新, the sheet itself): no expected
+        # values were set, so the verified sheet read back is the result.
+        # An automatic recovery (expected set) still needs both to match.
+        before_close = decimal_value(card.get("balance_before_retry")) if card else None
+        moved = (expected is None and actual_balance is not None and before_close is not None
+                 and abs(actual_balance - before_close) >= Decimal("0.01"))
+        if (verified and not meta.get("failed") and card and card.get("balance_recovery_pending")
+                and ((expected is not None and recovery_ready) or moved)):
             self._after_close_notify_at = None
-            if time.monotonic() - pending < 120:
+            self._send_after_close_summary()
+        elif pending is not None and verified:
+            self._after_close_notify_at = None
+            pending_context = getattr(self, "_after_close_notify_context", context)
+            if (time.monotonic() - pending < 120 and pending_context == context
+                    and not meta.get("failed")
+                    and recovery_ready
+                    and (kind or self.account_ruler.state is not None or not meta.get("reason"))):
                 self._send_after_close_summary()
+        elif (verified and not meta.get("failed") and getattr(self, "_after_close_manual_armed", False)
+              and time.monotonic() < getattr(self, "_after_close_manual_until", 0)):
+            # 場內 on another device: the user typed its balance and pressed 更新.
+            self._after_close_manual_until = 0
+            self._after_close_manual_armed = False
+            self._send_after_close_summary()
+        elif kind and not switching:
+            def tell_day_end():
+                shown = self.__dict__.setdefault("_daily_end_shown", set())
+                key = (profile_name, self._trading_day_now(), kind)
+                if key not in shown:          # every sheet read checks: tell once
+                    shown.add(key)
+                    self._after_close_notice(*self._daily_end_copy(profile_name, kind))
+            if checking:
+                sync.hold("notice", context, tell_day_end)
+            else:
+                tell_day_end()
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        if verified and not meta.get("failed") and self._trade_settings_busy:
+            manager = self._sheet_balance_sync()
+            manager.begin_sheet(context)
+        if verified and manager is not None:
+            manager.sheet_read(context, failed=bool(meta.get("failed")))
 
     def _confirm_ruler_field(self, key: str, *, repaint: bool = True) -> None:
         """Accept an individual balance/P&L draft only on Enter.
@@ -4263,25 +7147,28 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 )
         except (ValueError, InvalidOperation, AutomationError):
             state, reason = None, "交易參數正在編輯，請輸入有效數字"
+        self.account_ruler.counter_side = self._close_counter_side()
         self.account_ruler.set_state(state, reason)
         if state is None:
             self.ruler_win_label.setText("再止盈幾單結束　—")
             self.ruler_loss_label.setText("再止損幾單結束　—")
         else:
             self.ruler_win_label.setText(
-                self.account_ruler._segment_text(state.win_hint, win=True)
+                self.account_ruler._segment_text(state.win_hint, win=True, side=self.account_ruler.counter_side)
             )
             self.ruler_loss_label.setText(
-                self.account_ruler._segment_text(state.loss_hint, win=False)
+                self.account_ruler._segment_text(state.loss_hint, win=False, side=self.account_ruler.counter_side)
             )
             self.ruler_win_label.setToolTip(
                 f"以一般一單 TP 約 +{money(state.tp_cash)} 計算；"
-                f"場外反向視為止損；實際累加碰到有效獲利目標需 {state.win_crossing} 單。"
+                + ("場外反向視為止損；" if self.account_ruler.counter_side == "external" else "")
+                + f"實際累加碰到有效獲利目標需 {state.win_crossing} 單。"
                 "近似值只供判斷，未計手續費／滑點。"
             )
             self.ruler_loss_label.setToolTip(
                 f"以一般一單 SL 約 -{money(state.sl_cash)} 計算（試算表一般一單，不是快到上限時縮小的這一單）；"
-                f"場外反向視為止盈；實際累加觸及有效虧損線需 {state.loss_crossing} 單。"
+                + ("場外反向視為止盈；" if self.account_ruler.counter_side == "external" else "")
+                + f"實際累加觸及有效虧損線需 {state.loss_crossing} 單。"
                 "近似值不是可安全交易次數，未計手續費／滑點。"
             )
 
@@ -4348,11 +7235,63 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 # holds a read button to its right).
                 entry = container.findChild(QLineEdit)
                 right = entry.geometry().right() + 1 if entry is not None else container.width()
-                reader = getattr(self, "read_balance_button", None)
-                if reader is not None and entry is not None and reader.parentWidget() is entry:
-                    right -= reader.width()  # badge sits left of the flush-right read button
                 badge.move(max(0, right - 14), 1)
                 badge.raise_()
+        intro = getattr(self, "balance_intro_badge", None)
+        if intro is not None:
+            intro.move(max(0, self.balance_warning_container.width() - 14), 1)
+            intro.setVisible(not self._shared_setting("balance_intro_seen", False)
+                             and not self.balance_warning_badge.isVisible())
+            intro.raise_()
+
+    def _offer_balance_intro(self) -> None:
+        self._refresh_balance_read_state()
+        if (QApplication.platformName() != "offscreen" and self.isActiveWindow()
+                and QApplication.activeModalWidget() is None
+                and not self._shared_setting("balance_intro_seen", False)):
+            self._show_balance_intro()
+
+    def _refresh_balance_read_state(self):
+        if getattr(self, "_balance_button_state", "idle") == "idle":
+            self._set_balance_button_state("idle")
+        self._position_parameter_warnings()
+
+    def _show_balance_intro(self, origin: str = "main") -> None:
+        from .balance_help import TITLE, INTRO
+        host = self._toast_host(origin)
+        old = getattr(self, "_balance_intro_popup", None)
+        if old is not None:
+            old.hide()
+            old.deleteLater()
+        popup = QFrame(host)
+        popup.setObjectName("balanceIntroPopup")
+        popup.setStyleSheet("QFrame#balanceIntroPopup {background:#15131b;"
+                           "border:1px solid #443b52;border-radius:8px;}"
+                           "QLabel {background:transparent;border:0;color:#ece8f4;}")
+        layout = QVBoxLayout(popup)
+        layout.setContentsMargins(14, 12, 14, 12)
+        label = QLabel(f'<b>{TITLE}</b><br><br><a href="balance_pnl" '
+                       f'style="color:#ece8f4;text-decoration:none">{INTRO}<br><br>'
+                       '<span style="color:#af9aff">點此閱讀 HELP 完整說明 →</span></a>')
+        label.setWordWrap(True)
+        label.setFixedWidth(min(285, max(180, host.width() - 40)))
+        label.linkActivated.connect(lambda _: (popup.hide(), self.open_help("balance_pnl")))
+        layout.addWidget(label)
+        popup.adjustSize()
+        badge = getattr(host, "balance_intro_badge", self.balance_intro_badge)
+        point = badge.mapTo(host, QPoint(0, badge.height() + 8))
+        popup.move(max(0, min(point.x(), host.width() - popup.width() - 8)),
+                   max(0, min(point.y(), host.height() - popup.height() - 8)))
+        popup.show()
+        popup.raise_()
+        self._balance_intro_popup = popup
+
+    def _mark_balance_intro_read(self) -> None:
+        self._set_shared_setting("balance_intro_seen", True)
+        self._position_parameter_warnings()
+        panel = getattr(self, "side_panel", None)
+        if panel is not None:
+            panel.sync_from_main()
 
     def _balance_warning_active(self) -> bool:
         context = getattr(self, "_balance_warning_context", None)
@@ -4412,12 +7351,15 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # 「已達到獲利目標」 means today's profit already reached the day's
         # target (the 每日獲利/虧損 cell), so the "!" belongs on that field.
         text = str(detail or "")
-        return "每日獲利/虧損" in text or "已達到獲利目標" in text
+        return "每日獲利/虧損" in text or bool(TradingHelperApp._daily_end_kind(text))
 
     @classmethod
     def _trade_value_message(cls, reason: str) -> tuple[str, str]:
         """(title, text) shared by the automatic pop-up and the "!" click."""
         reason = str(reason or "").strip().rstrip("。")
+        kind = cls._daily_end_kind(reason)
+        if kind:
+            return cls._daily_end_copy("", kind)
         if cls._pnl_warning(reason):
             return ("請確認每日獲利/虧損",
                     reason + "。\n請確認平台實際數值後修改並更新，再操作。")
@@ -4462,6 +7404,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             return
         self._sheet_validation_warning = (context, reason) if reason else None
         if reason:
+            if str(reason).startswith('更新結果尚未確認'):
+                from .balance_audit import fail
+                fail(self)
             self._fill_waiting_for_sheet = None
             self._fill_confirmed_text.clear()
             self._parameter_write_last_signature = None
@@ -4533,28 +7478,31 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.ruler_sheet_status = "請確認並修改場內餘額。"
         self._refresh_ruler()
 
+    @staticmethod
+    def _expected_sl_message(original, adjusted, proposed) -> str:
+        """Same short text for the 「!」 and for 填入兩邊."""
+        text = (f"原始 SL：{original}；預期 SL：{adjusted}。\n"
+                "手數可能增加。請先確認保證金比例相關規則。\n"
+                "程式無法確認即時保證金限額；請在平台核對手數、可用保證金及考試商規則。")
+        if proposed is not None:
+            text += f"\n\n建議改為 {proposed} 點。"
+        return text
+
     def _show_expected_sl_warning(self) -> None:
         values = self._expected_sl_warning_values()
         if values is None:
             self.expected_sl_warning_badge.hide()
             return
         original, adjusted = values
-        reduction = (Decimal("1") - abs(adjusted) / abs(original)) * Decimal("100")
-        detail = (
-            f"原始 SL：{original} 點\n"
-            f"預期 SL：{adjusted} 點\n"
-            f"止損距離縮短 {reduction:.1f}%，手數與保證金可能增加。\n"
-            "程式無法確認即時保證金限額；請在平台核對手數、可用保證金及考試商規則。"
-        )
-        bounds = widened_sl_range(original)
-        proposed = choose_widened_sl(original)
-        if bounds is None or proposed is None:
-            QMessageBox.warning(self, "預期止損與保證金提醒", detail)
+        scale = getattr(getattr(self, "instruction", None), "point_multiplier", None)
+        proposed = (choose_widened_sl(original, scale=scale)
+                    if widened_sl_range(original, scale=scale) else None)
+        detail = self._expected_sl_message(original, adjusted, proposed)
+        if proposed is None:
+            QMessageBox.warning(self, "確認止損與保證金", detail)
             return
-        far = bounds[0]
         answer = QMessageBox.question(
-            self, "預期止損與保證金提醒",
-            detail + f"\n\n建議改為 {proposed} 點（原始 {original} ～ {far} 之間隨機，小數兩位）。",
+            self, "確認止損與保證金", detail,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             yes_text=f"改為 {proposed} 並更新", no_text="維持原值",
         )
@@ -4638,10 +7586,39 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
 
 
-    def _launch_fill(self, roles: tuple[str, ...]) -> None:
+    def _fill_after_sl(self, side: bool, roles: tuple[str, ...], **kw) -> None:
+        """填入 going on by itself once the next SL is prepared: one pressed
+        in 側邊快捷 is still a side-panel fill (the main window stays away)."""
+        if not side:
+            self._launch_fill(roles, **kw)
+            return
+        self._side_fill_active = True
+        try:
+            self._launch_fill(roles, **kw)
+        finally:
+            if not self._active_tasks and not self._fill_waiting_for_sheet:
+                self._side_fill_active = False
+
+    def _launch_fill(self, roles: tuple[str, ...], *, sl_retried: bool = False) -> None:
         """Perform UI preflight before starting any broker-window clicks."""
+        if not self._entry_sl_ready():
+            side = getattr(self, "_side_fill_active", False) is True
+            if not sl_retried and self._prepare_sl_then(
+                    lambda: self._fill_after_sl(side, roles, sl_retried=True),
+                    lambda: self._fill_after_sl(side, roles)):
+                self._flash_with_phone("正在準備下一筆 SL，好了會自動繼續填入。", 4000, floating=True)
+                return
+            QMessageBox.information(self, "下一筆 SL 尚未準備完成", self._next_sl_block_text())
+            return
+        if (getattr(self, "_balance_read_running", False)
+                or getattr(self, "_balance_reentry_pending", None)):
+            QMessageBox.information(self, "正在讀取餘額", "請等餘額讀取與盈虧計算完成後再填入。")
+            return
         if self._balance_warning_active():
             self._show_balance_warning()
+            return
+        if getattr(getattr(self, "_sheet_balance_sync_manager", None), "busy", False):
+            QMessageBox.information(self, "正在同步資料", "請等試算表、餘額與每日盈虧同步完成後再填入。")
             return
         if self._fill_task_lock.locked():
             self.log("填寫操作仍在執行，已拒絕重複點擊。")
@@ -4655,10 +7632,30 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if self.instruction is None:
             QMessageBox.warning(self, "填入前檢查", "請先讀取 Google 試算表。")
             return
+        if self._random_tpsl_unconfirmed():
+            self._ask_random_tpsl_range()
+            return
+        self._refresh_random_tpsl()        # a close since the draw: this trade's own draw
         platforms = {
             "internal": self.internal_platform.currentText(),
             "external": self.external_platform.currentText(),
         }
+        # 「填入兩邊」 - from the main window, the side panel or the phone, and
+        # also when one side is 其他裝置／無 - asks the same questions below.
+        fill_both_press = roles == ("internal", "external")
+        if roles == ("internal", "external"):
+            # 其他裝置 / 無 on one side: this computer works only the real side.
+            real = [role for role in roles if platforms[role] in PLATFORMS]
+            if not real:
+                QMessageBox.warning(self, "請選擇平台", "至少要有一邊是 cTrader 或 MT5。")
+                return
+            if len(real) == 1:
+                other = "external" if real[0] == "internal" else "internal"
+                if platforms[other] not in (SIDE_OTHER, SIDE_NONE):
+                    QMessageBox.warning(self, "請選擇平台", "請先選擇場內及場外交易平台。")
+                    return
+                roles = (real[0],)
+                platforms["single_mode"] = "other" if platforms[other] == SIDE_OTHER else "none"
         dirty = self._unconfirmed_fill_fields()
         if dirty:
             labels = {
@@ -4702,7 +7699,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 QMessageBox.warning(self, "止損點數錯誤", str(exc))
                 return
 
-        if roles == ("internal", "external"):
+        if fill_both_press:
             warning_values = self._current_expected_sl_warning_values(candidate) or self._expected_sl_warning_values()
             if warning_values is not None:
                 original, adjusted = warning_values
@@ -4710,15 +7707,37 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     "進場" if self.auto_entry_on_fill_both.isChecked()
                     else "填入"
                 )
-                answer = QMessageBox.question(
-                    self, "確認止損與保證金",
-                    f"原始 SL：{original}；預期 SL：{adjusted}。\n"
-                    f"手數可能增加。請先確認保證金比例相關規則，仍要{action}嗎？",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                    yes_text=f"繼續{action}", no_text="取消",
-                )
-                if answer != QMessageBox.Yes:
+                # Same choice as the 「!」: take the suggested SL (written back
+                # to the sheet before filling) or keep the original.
+                scale = getattr(candidate if candidate is not None
+                                else getattr(self, "instruction", None), "point_multiplier", None)
+                proposed = (choose_widened_sl(original, scale=scale)
+                            if widened_sl_range(original, scale=scale) else None)
+                box = QMessageBox(self)
+                box.setWindowTitle("確認止損與保證金")
+                box.setIcon(QMessageBox.Question)
+                box.setText(self._expected_sl_message(original, adjusted, proposed))
+                replace = (box.addButton(f"改為 {proposed} 並{action}", QMessageBox.AcceptRole)
+                           if proposed is not None else None)
+                keep = box.addButton(("維持原值並" if proposed is not None else "繼續") + action,
+                                     QMessageBox.ActionRole)
+                cancel = box.addButton("取消", QMessageBox.RejectRole)
+                box.setDefaultButton(replace or cancel)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is None or clicked is cancel:
                     return
+                if clicked is replace:
+                    entry = self.parameter_inputs["expected_sl_combined"]
+                    self._fill_confirmed_text.pop("expected_sl_combined", None)
+                    entry.setText(format(proposed, "f"))
+                    self.log(f"預期止損：改為 {proposed} 點，寫回試算表後{action}（原始 {original}）。")
+                    dirty = list(dict.fromkeys((*dirty, "expected_sl_combined")))
+                    try:
+                        candidate = self._instruction_with_parameter_overrides(self.instruction)
+                    except (AutomationError, InvalidOperation, ValidationError, ValueError) as exc:
+                        QMessageBox.warning(self, "止損點數錯誤", str(exc))
+                        return
 
         if dirty:
             # Check calibration before writing the approved value to Sheets.
@@ -4756,6 +7775,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._start_fill_worker(roles, platforms)
 
     def _resume_fill_after_sheet_update(self) -> None:
+        if self.emergency.event.is_set():
+            self._fill_waiting_for_sheet = None
+            return
         pending = self._fill_waiting_for_sheet
         if not pending or self._parameter_write_active:
             return
@@ -4781,12 +7803,236 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             )
             return
         self._fill_waiting_for_sheet = None
-        self._start_fill_worker(pending["roles"], pending["platforms"])
+        if "balance_reentry" in pending:
+            self._resume_balance_reentry(pending["balance_reentry"])
+        else:
+            self._start_fill_worker(pending["roles"], pending["platforms"])
+
+    def _resume_margin_wait(self, token, context, roles, platforms, started) -> None:
+        if self.__dict__.get("_margin_wait_token") is not token:
+            return
+        if self.emergency.event.is_set() or context != self._trade_settings_context():
+            self._margin_wait_token = None
+            self.log("已取消這次填入：等待期間方案或設定變了。")
+            return
+        self._start_fill_worker(roles, platforms, _wait_started=started)
+
+    def _margin_check_for_fill(self, roles: tuple[str, ...], *, price=None, price_source=""):
+        """保證金用量（只看場內）。None = 這次不檢查。
+        price: 已讀到的價格（cTrader 當日最高價）；None ＝ 用 MT5 即時價。"""
+        from .test_mode import active_test_symbol_override
+        from .random_targets import contract_size
+        from .products import index_product
+        from .margin_check import _number
+        item = self.instruction
+        if "internal" not in roles or item is None or active_test_symbol_override():
+            return None
+        symbol = str(item.symbol)
+        index = index_product(symbol)
+        if contract_size(symbol) is None and index is None:
+            return None        # 黃金、指數以外的商品不檢查（跟改之前一樣）
+        label = index.code if index is not None else "黃金"
+        ruler = getattr(self, "ruler_sheet_values", None) or {}
+        calc = ruler.get("運算區", {})
+        # 運算區 B31 與 主要計算區 E8／C6 是同一次讀到的；LAB 要填的手數跟它不同
+        # ＝試算表剛變過（槓桿級距可能也變了）→ 先擋下，重新讀取後再按。
+        main = ruler.get("主要計算區", {})
+        sheet_lot, lot = _number(main.get("E8")), item.internal.lot
+        # Lots made for the platform's own contract: compare the sheet's own.
+        lot_from_sheet = getattr(item, "internal_sheet_lot", None) or lot
+        if (str(calc.get("A31", "")).strip().startswith("目前槓桿") and sheet_lot is not None
+                and Decimal(str(lot_from_sheet)) != sheet_lot):
+            from .margin_check import MarginCheck
+            return MarginCheck("changed", reason=format(sheet_lot.normalize(), "f"),
+                               label=label, lot=Decimal(str(lot_from_sheet)))
+        balance = _number(main.get("C6"))
+        if balance is None:
+            balance = item.internal_balance
+        # 每點每手金額：試算表 運算區 B43；舊表沒有就用內建（黃金 100、指數 1）。
+        per_point = _number(calc.get("B43"))
+        if per_point is None or per_point <= 0:
+            per_point = contract_size(symbol)
+        if index is not None and index.currency != "USD":
+            # GER40／JPN225：只用核對過的換匯值；沒有＝這筆填單本來就會被擋。
+            from .products import usd_per_point
+            per_point = usd_per_point(item, "internal")
+            if per_point is None:
+                return None
+        platform_usd = getattr(item, "internal_platform_usd", None)
+        if platform_usd:
+            # 平台每點金額跟試算表不同（手數已換算）：用平台自己的。
+            per_point = platform_usd
+        # 按下去的當下讀 MT5 即時價（只讀）；不用表上的 D6。
+        if price is None:
+            check = check_margin(calc, label=label, per_point=per_point, lot=lot,
+                                 price=self._margin_live_quote().price(symbol), balance=balance)
+        else:
+            check = check_margin(calc, label=label, per_point=per_point, lot=lot,
+                                 price=price, balance=balance, price_source=price_source)
+        # noprice / changed are logged once the short wait is over.
+        if check.state == "skip":
+            self.log(f"保證金檢查略過：{check.reason}。")
+        elif check.state in ("ok", "near"):
+            source = (f"用 {check.price_source} {check.price}；"
+                      if check.price_source == DAY_HIGH_PRICE else "")
+            self.log(f"保證金用量 {percent_text(check.usage)}（{source}提醒線 {percent_text(check.line)}、"
+                     f"上限 {percent_text(check.limit)}）。")
+        return check
+
+    def _show_margin_notice(self, title: str, text: str, info: str):
+        """Stays until 知道了 (computer and phone); never a 快訊."""
+        self._push_trade_message(title, f"{text}\n{info}")
+        box = QMessageBox(None)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(title)
+        box.setProperty("phoneDialog", True)
+        box.setText(text)
+        box.setInformativeText(info)
+        box.addButton("知道了", QMessageBox.AcceptRole).setProperty("phoneDismiss", True)
+        notices = self.__dict__.setdefault("_after_close_notices", [])
+        notices.append(box)
+        box.finished.connect(lambda _r, b=box: notices.remove(b) if b in notices else None)
+        box.setWindowModality(Qt.NonModal)
+        box.show()
+        return box
+
+    def _margin_live_quote(self) -> LiveQuote:
+        quote = self.__dict__.get("_margin_quote")
+        if quote is None:
+            factory = None if QApplication.platformName() == "offscreen" else mt5_quote_factory
+            quote = self._margin_quote = LiveQuote(factory)
+        return quote
+
+    def _watch_margin_quote(self, item) -> None:
+        """Keep the MT5 quote of this product warm, so the click needs no wait."""
+        from .random_targets import contract_size
+        from .products import index_product
+        from .test_mode import active_test_symbol_override
+        if (item is None or active_test_symbol_override()
+                or (contract_size(str(item.symbol)) is None and index_product(str(item.symbol)) is None)):
+            return
+        try:
+            self._margin_live_quote().watch(str(item.symbol))
+        except Exception as exc:   # display aid only: never stops loading
+            self.log(f"即時價格讀取沒有啟動：{str(exc)[:120]}")
+
+    def _show_margin_reminder(self, check) -> None:
+        message = after_entry_message(check)
+        if message is not None:
+            self._show_margin_notice(*message)
+
+    def _with_margin_reminder(self, task, check):
+        """After the fill / entry finished without an error, remind once
+        (過提醒線, or this one was not checked because no live price)."""
+        if after_entry_message(check) is None:
+            return task
+
+        def run():
+            result = task()
+            self.signals.margin_reminder.emit(check)
+            return result
+        return run
+
+    MARGIN_WAIT_SECONDS = 2.0
+    DAY_HIGH_WAIT_SECONDS = 8.0   # cTrader UIA read ≈ 3 s, plus finding the window
+
+    def _margin_day_high_reader(self):
+        """Read-only cTrader day High reader; None offscreen (tests inject one)."""
+        if "_margin_day_high_read" in self.__dict__:
+            return self._margin_day_high_read
+        return None if QApplication.platformName() == "offscreen" else read_ctrader_day_high
+
+    def _margin_day_high(self, key, platform: str):
+        """場內 cTrader 當日最高價 for this click, read once in the background:
+        {"pending": True} while reading, then {"price": Decimal | None,
+        "note": str}. None when it cannot be used (not cTrader / offscreen)."""
+        reader = self._margin_day_high_reader()
+        if reader is None or platform not in ("cTrader", "GooeyTrade") or self.instruction is None:
+            return None
+        state = self.__dict__.get("_margin_day_high_state")
+        if state is not None and state.get("key") == key:
+            return state
+        state = self._margin_day_high_state = {"key": key, "pending": True}
+        symbol = str(self.instruction.symbol)
+        self.log("MT5 讀不到即時價，改讀場內 cTrader 當日最高價（只讀，約 3 秒）。")
+
+        def work():
+            try:
+                main = _bound_broker_main(self, platform, "internal", display_only=True)
+                price, note = reader(main.handle, symbol)
+            except Exception as exc:   # not open / unreadable: not checked
+                price, note = None, str(exc)[:120]
+            state.update(price=price, note=note, pending=False)
+        threading.Thread(target=work, daemon=True, name="margin-day-high").start()
+        return state
 
     def _start_fill_worker(self, roles: tuple[str, ...],
-                           platforms: dict[str, str]) -> None:
+                           platforms: dict[str, str], *, _wait_started=None) -> None:
+        if _wait_started is None:
+            if self.__dict__.get("_margin_wait_token") is not None:
+                return          # this click is already waiting for the price
+        margin = self._margin_check_for_fill(roles)
+        if margin is not None and margin.state in ("noprice", "changed"):
+            # 準備好才開始：MT5 即時價剛連上（約 1 秒）、或 槓桿／手數 那次讀取
+            # 還沒回來 → 最多等 2 秒，到齊就自動開始，不用再按一次。
+            now = time.monotonic()
+            started = now if _wait_started is None else _wait_started
+            waiting = margin.state == "changed" or self._margin_live_quote().warming()
+            limit = self.MARGIN_WAIT_SECONDS
+            reading = (self.__dict__.get("_margin_day_high_state") or {}).get("key") == started
+            if margin.state == "noprice" and (not waiting or reading):
+                # MT5 讀不到：改用場內 cTrader 當日最高價（偏保守），超過上限照樣擋。
+                high = self._margin_day_high(started, platforms.get("internal", ""))
+                if high is not None and high.get("pending"):
+                    waiting, limit = True, self.DAY_HIGH_WAIT_SECONDS
+                elif high is not None and high.get("price") is not None:
+                    waiting = False
+                    margin = self._margin_check_for_fill(
+                        roles, price=high["price"], price_source=DAY_HIGH_PRICE)
+                elif high is not None:
+                    waiting = False
+                    self.log(f"cTrader 當日最高價也讀不到：{high.get('note') or '原因不明'}。")
+            if waiting and now - started < limit:
+                token = object()
+                self._margin_wait_token = token
+                context = self._trade_settings_context()
+                if _wait_started is None:
+                    self.log("等即時價格／試算表讀完，準備好就開始。")
+                QTimer.singleShot(150, self, lambda: self._resume_margin_wait(
+                    token, context, roles, platforms, started))
+                return
+        self._margin_wait_token = None
+        if margin is not None and margin.state == "changed":
+            self.log(f"保證金檢查：試算表手數 {margin.reason} 跟 LAB 要填的 "
+                     f"{margin.lot} 不同，先擋下。")
+        elif margin is not None and margin.state == "noprice":
+            reason = self._margin_live_quote().error()
+            self.log(f"保證金沒有檢查：讀不到 {margin.label} 即時價格"
+                     + (f"（{reason}）" if reason else "") + "，進場後會提醒。")
+        blocked = block_message(margin) if margin is not None else None
+        if blocked is not None:
+            # 超過上限／槓桿留空：不能填入、不能進場。
+            self._show_margin_notice(*blocked)
+            return
         auto_entry = self.auto_entry_on_fill_both.isChecked()
         fast_pair = bool(auto_entry)
+        # Starting the next trade counts as a hand update for the card.
+        self._after_close_user_action()
+        fill_request = (roles, platforms)
+        plain_start = self._start
+
+        def _start(name, task, **options):
+            # A platform whose money per point per lot differs from the sheet's
+            # stops the fill before anything is sent (ContractConverted); tag
+            # it with this click so the same fill runs once more by itself.
+            def run():
+                try:
+                    return task()
+                except ContractConverted as exc:
+                    exc.fill_request = fill_request
+                    raise
+            plain_start(name, run, **options)
         sync_control = getattr(self, "auto_sync_sl_tp_after_entry", None)
         auto_sync = bool(
             auto_entry
@@ -4803,9 +8049,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         )
         # Read Qt options on GUI thread, not inside the worker.
         if roles == ("internal", "external"):
-            self._start(
+            _start(
                 "填入兩邊",
-                lambda: self._fill_both_task(
+                self._with_margin_reminder(lambda: self._fill_both_task(
                     platforms["internal"], platforms["external"], auto_entry,
                     **(
                         dict(
@@ -4813,23 +8059,93 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                             draw_internal=draw_internal, fast_pair=fast_pair,
                         ) if auto_sync or auto_draw or draw_internal or fast_pair else {}
                     ),
-                ),
+                ), margin),
                 restore_after=False,
             )
         else:
             role = roles[0]
+            # The other side is 其他裝置 and auto entry is on: check, fill this
+            # side, count down at the top of the screen, enter at zero.
+            countdown = platforms.get("single_mode") == "other" and auto_entry
+            # 無 on the other side: no one to wait for, enter right after filling.
+            enter_now = platforms.get("single_mode") == "none" and auto_entry
+            if countdown or enter_now:
+                request = dict(role=role, platform=platforms[role],
+                               seconds=self.entry_countdown_seconds() if countdown else 0,
+                               phone=self._phone_started_fill(),
+                               other_device=bool(countdown))
+                _start("倒數進場（場內）" if role == "internal" else "倒數進場（場外）",
+                       self._with_margin_reminder(lambda: self._single_entry_task(request), margin),
+                       restore_after=True)
+                return
+
             def task() -> None:
                 item = self._require_instruction()
                 self.automation.fill(platforms[role], role, item)
-            self._start("填入場內" if role == "internal" else "填入場外",
-                        task, restore_after=False)
+                fill_progress.notify("form_" + role)
+            _start("填入場內" if role == "internal" else "填入場外",
+                   self._with_margin_reminder(task, margin), restore_after=False)
+
+    def _after_contract_converted(self, data: dict) -> None:
+        """GUI thread: a platform's money per point per lot differed from the
+        sheet's (remembered by the fill, nothing sent). Remake the lots and
+        start the same fill once more by itself; a second time in a row, or
+        another kind of operation, stops with the reason instead."""
+        same = (self.profiles.active_name == data.get("profile_name")
+                and str(self.store.data["sheet"].get("spreadsheet_url", "")).strip()
+                == str(data.get("sheet_url", "")).strip())
+        if same:
+            self._refresh_random_tpsl()          # applies the remembered contract
+        request = data.get("request")
+        role = data.get("role", "")
+        # One automatic start again per side of the same click (both sides
+        # may differ); the relaunch passes the same platforms dict on.
+        previous = self.__dict__.get("_contract_retry")
+        done = (set(previous[1]) if previous is not None and request is not None
+                and previous[0] is request[1] else set())
+        self._contract_retry = None
+        message = str(data.get("message", ""))
+        side = getattr(self.instruction, role, None) if role else None
+        ready = (side is not None and data.get("lot") is not None
+                 and side.lot == data.get("lot"))       # lots now made for it
+        if same and request is not None and role not in done and ready:
+            self._contract_retry = (request[1], done | {role})
+            self._flash_with_phone(message + "自動重新填入。", 6000, floating=True)
+            QTimer.singleShot(0, self, lambda: self._start_fill_worker(*request))
+            return
+        self.signals.error.emit(
+            message + "沒有送單；請確認後再操作一次。")
+
+    def _with_platform_contracts(self, item):
+        """The lots each side's platform needs when its money per point per
+        lot - checked on that platform before, for this 方案 and bound account -
+        differs from the sheet's. Money at SL / TP stays the sheet's."""
+        if item is None:
+            return item
+        from .products import learned_contract, with_platform_contracts
+        data = self.store.data
+        contracts = {}
+        for role, attr in (("internal", "internal_platform"),
+                           ("external", "external_platform")):
+            combo = getattr(self, attr, None)
+            platform = combo.currentText() if combo is not None else ""
+            if platform not in PLATFORMS:
+                continue                       # 其他裝置／無: not on this computer
+            account = str(data.get("platforms", {}).get(platform, {})
+                          .get("account_number", {}).get(role, "") or "")
+            value = learned_contract(ctrader_learned(
+                data, self.profiles.active_name, "contract", platform, role,
+                str(item.symbol)), account)
+            if value is not None:
+                contracts[role] = value
+        return with_platform_contracts(item, contracts) if contracts else item
 
 
     def fill_role(self, role: str) -> None:
         self._side_fill_active = False
         self._launch_fill((role,))
 
-    def _close_both_sides_plan(self, *, rest_scope: bool = False, config=None):
+    def _close_both_sides_plan(self, *, rest_scope: bool = False, config=None, close_roles=None):
         """[(role, side label, platform, points)] and the reasons it cannot run.
         config: another 方案's saved settings (default: the open 方案)."""
         from .close_both import missing_calibration
@@ -4838,8 +8154,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         # 休市平倉 closes all positions on BOTH sides, like 「兩邊平倉」.
         for role, label, attr in (("internal", "場內", "internal_platform"),
                                   ("external", "場外", "external_platform")):
+            if close_roles is not None and role not in close_roles:
+                continue
             platform = (getattr(self, attr).currentText() if config is None
                         else str(data.get("ui", {}).get(attr, "")))
+            if platform in (SIDE_OTHER, SIDE_NONE):
+                continue  # nothing on this computer to close on that side
             points = data["platforms"].get(platform, {}).get("points", {})
             problem = missing_calibration(platform, points)
             if problem:
@@ -4848,46 +8168,35 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         return plan, problems
 
     def close_both_sides(self, *, confirmed: bool = False) -> None:
-        """「兩邊平倉」: close all positions on both accounts after two
-        confirmations (rest-close passes confirmed=True after its countdown)."""
+        """「兩邊平倉」: close all positions on both accounts after one
+        confirmation (rest-close passes confirmed=True after its countdown)."""
         if not self.can_update():
             QMessageBox.warning(self, "兩邊平倉", "目前正在執行其他操作，請等它完成後再平倉。")
             return
+        if not confirmed:
+            from .close_selection import begin_selection
+            begin_selection(self)
+            return
+        self._close_account_aliases = {}
         plan, problems = self._close_both_sides_plan(rest_scope=confirmed)
         if problems or not plan:
             QMessageBox.warning(self, "兩邊平倉", ("\n".join(problems) or "沒有要平倉的一邊。")
                                 + "\n這次沒有平倉。")
             return
-        if not confirmed:
-            sides = "\n".join(f"{label} {platform}" for _r, label, platform, _p in plan)
-            first = QMessageBox(self)
-            first.setWindowTitle("兩邊平倉")
-            first.setIcon(QMessageBox.Warning)
-            first.setText("會平掉這兩個帳戶的「全部持倉」：")
-            first.setInformativeText(sides + "\n包含同一帳戶裡的其他交易。")
-            cancel = first.addButton("取消", QMessageBox.RejectRole)
-            go_on = first.addButton("下一步", QMessageBox.AcceptRole)
-            first.setDefaultButton(go_on)  # step 1 leads on; the final step still asks
-            first.exec()
-            if first.clickedButton() is not go_on:  # ✕/Esc = cancel
-                return
-            final = QMessageBox(self)
-            final.setWindowTitle("兩邊平倉：最後確認")
-            final.setIcon(QMessageBox.Critical)
-            final.setText("按下後立即平倉，無法復原。")
-            final.setInformativeText("請再確認一次。")
-            cancel = final.addButton("取消", QMessageBox.RejectRole)
-            execute = final.addButton("立即兩邊平倉", QMessageBox.AcceptRole)
-            execute.setProperty("danger", True)
-            execute.setStyleSheet(
-                "QPushButton { background: #8f2f3f; border: 1px solid #c25466; color: #ffffff; }"
-                "QPushButton:hover { background: #a3384a; }")
-            final.setDefaultButton(cancel)
-            final.exec()
-            if final.clickedButton() is not execute:
-                return
-        self.log("兩邊平倉：開始。")
-        self._start("兩邊平倉", lambda: self._run_close_both(plan))
+        # The other side is 其他裝置: count down like 倒數進場 and close this
+        # side at zero (with 無 there is no one to wait for: close at once).
+        others = [label for label, attr in (("場內", "internal_platform"),
+                                            ("場外", "external_platform"))
+                  if getattr(self, attr).currentText() == SIDE_OTHER]
+        seconds = self.entry_countdown_seconds() if (others and not confirmed) else 0
+        # Pressed in 側邊快捷: like 側邊「填入兩邊」 the main window is not
+        # brought back afterwards, and every notice appears beside the panel.
+        self._close_both_from_side = getattr(self, "_side_action_active", False) is True
+        self._side_fill_active = self._close_both_from_side
+        self.log("兩邊平倉：開始。" + (f"（倒數 {seconds} 秒）" if seconds else ""))
+        phone = self._phone_started_action("close_both")
+        self._close_both_at = time.monotonic()   # its own close is handled after the result
+        self._start("兩邊平倉", lambda: self._run_close_both(plan, countdown=seconds, phone=phone))
 
     def _shared_setting(self, key, fallback=None):
         shared = getattr(getattr(self, "profiles", None), "data", {}).get("shared", {})
@@ -4926,6 +8235,228 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 rows.append((when, name, rest_close_minutes(config)))
         return sorted(rows, key=lambda row: (row[0], row[1]))
 
+    def _special_day_items(self, now):
+        """[(key, Announcement)] for holidays that matter now: an early close
+        within a day, a whole day without gold trading, a bank holiday."""
+        from .calendar_events import Announcement, format_event_time, holiday_events
+        from .rest_reminders import normal_rest_start
+        rows = []
+        for item in holiday_events(now):
+            if item.title.startswith("黃金提早休市"):
+                if not now < item.when <= now + timedelta(hours=24):
+                    continue
+                normal = normal_rest_start(item.when)
+                text = f"{item.title}，平常 {format_event_time(normal)}"
+                due = next_rest_close_time(self.store.data, now)
+                if (self.store.data.get("ui", {}).get("rest_close_enabled") is True and due is not None
+                        and due < item.when):
+                    text += f"；休市平倉改在 {format_event_time(due)} 執行"
+                rows.append(("early", Announcement(item.when, "休市提醒",
+                             f"提早休市 · {format_event_time(item.when)} · {text}",
+                             item.details, True, "before")))
+            elif item.when - timedelta(hours=18) <= now <= item.when + timedelta(hours=12):
+                rows.append(("closed", Announcement(item.when, "休市提醒",
+                             f"整天休市 · {format_event_time(item.when)} · {item.title}",
+                             item.details, True, "before")))
+        calendar = getattr(self, "_event_calendar", None)
+        for event in getattr(calendar, "events", []) or []:
+            if event.source == "銀行假日" and now - timedelta(hours=12) <= event.when <= now + timedelta(hours=24):
+                rows.append(("bank", Announcement(event.when, "銀行假日",
+                             f"流動性低 · {format_event_time(event.when)} · {event.currency} {event.title}",
+                             event.details, True, "before")))
+        return [(kind + "@" + a.when.isoformat() + "@" + a.title, kind, a) for kind, a in rows]
+
+    SPECIAL_DAY_KEEP_SECONDS = 4 * 86400
+
+    def _special_day_store(self):
+        """Where told holidays are kept (none in offscreen tests)."""
+        if QApplication.platformName() == "offscreen":
+            return None
+        return APP_DIR / "special-day-notified.json"
+
+    def _special_day_told(self) -> dict:
+        path = self._special_day_store()
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8")) if path else {}
+        except Exception:
+            data = {}
+        cutoff = time.time() - self.SPECIAL_DAY_KEEP_SECONDS
+        return {str(k): float(t) for k, t in (data.items() if isinstance(data, dict) else ())
+                if isinstance(t, (int, float)) and t >= cutoff}
+
+    def _load_special_day_notified(self) -> set[str]:
+        return set(self._special_day_told())
+
+    def _save_special_day_notified(self, keys) -> None:
+        path = self._special_day_store()
+        if not path:
+            return
+        told = self._special_day_told()
+        told.update({key: time.time() for key in keys})
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(json.dumps(told, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _check_special_days(self, now=None) -> None:
+        now = now or datetime.now(timezone.utc)
+        fresh = [(key, kind, item) for key, kind, item in self._special_day_items(now)
+                 if key not in self._special_day_notified]
+        if not fresh:
+            return
+        for key, _kind, _item in fresh:
+            self._special_day_notified.add(key)
+        self._save_special_day_notified([key for key, _kind, _item in fresh])
+        for key, kind, item in fresh:
+            self.log("假日提醒：" + item.title)
+            self._push_trade_message(item.title.split(" · ", 1)[0], item.title.split(" · ", 2)[-1])
+            if kind in ("early", "closed"):
+                self._show_rest_settings_dot(True)
+        # Same template, red dot and 「查看消息」 as 重大消息提醒.
+        self._queue_news_alerts([item for _key, _kind, item in fresh])
+
+    # ---- 隨機 TP/SL 點數 -------------------------------------------------
+    def _random_tpsl_config(self, create: bool = False) -> dict:
+        """This 方案's 隨機 settings; only written ones are kept in the config."""
+        ui = self.store.data.setdefault("ui", {})
+        cfg = ui.get(random_targets.KEY)
+        if not isinstance(cfg, dict):
+            cfg = {}
+            if create:
+                ui[random_targets.KEY] = cfg
+        return cfg
+
+    def _random_tpsl_on(self) -> bool:
+        box = getattr(self, "random_tpsl_checkbox", None)
+        return box is not None and box.isChecked()
+
+    def _random_tpsl_unconfirmed(self) -> bool:
+        return self._random_tpsl_on() and random_targets.ranges(self._random_tpsl_config()) is None
+
+    def _last_close_at(self):
+        card = self.__dict__.get("_close_followups", {}).get(self.profiles.active_name)
+        try:
+            return float(card.get("observed_at")) if isinstance(card, dict) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _random_preview(self, raw):
+        """Worker thread, read only: the saved draw on freshly read sheet
+        values. A new draw (and saving it) stays on the GUI thread."""
+        try:
+            cfg = random_targets.config(self.store.data.get("ui", {}))
+            draw = cfg.get("draw")
+            if (cfg.get("enabled") is not True or random_targets.ranges(cfg) is None
+                    or random_targets.needs_new_draw(draw, raw, self._last_close_at())):
+                return raw
+            return random_targets.apply(raw, draw)
+        except Exception:
+            return raw
+
+    def _randomize_instruction(self, raw):
+        """GUI thread: what trading uses - the drawn TP/SL when 隨機 is on and
+        the range is confirmed, else the sheet's own values; lots made for
+        each platform's own contract when it differs (see
+        _with_platform_contracts)."""
+        return self._with_platform_contracts(self._randomize_sheet_values(raw))
+
+    def _randomize_sheet_values(self, raw):
+        """The drawn TP/SL on the sheet's values. A new draw only
+        after a close, a change of the sheet's TP/SL points or turning it on."""
+        if raw is None or not self._random_tpsl_on():
+            return raw
+        cfg = self._random_tpsl_config(create=True)
+        found = random_targets.ranges(cfg)
+        if found is None:
+            return raw
+        draw = cfg.get("draw")
+        if random_targets.needs_new_draw(draw, raw, self._last_close_at()):
+            draw = cfg["draw"] = random_targets.new_draw(raw, found)
+            self.save_config()
+            used = random_targets.apply(raw, draw)
+            self.log(f"隨機 TP/SL 點數：場內止盈 {raw.internal.tp_points} → {used.internal.tp_points}，"
+                     f"止損 {raw.internal.sl_points} → {used.internal.sl_points}（試算表不改）。")
+            return used
+        return random_targets.apply(raw, draw)
+
+    def _refresh_random_tpsl(self) -> None:
+        """Re-apply to the current sheet values (toggle, range saved, close)."""
+        raw = getattr(self, "sheet_instruction", None)
+        current = self.instruction
+        if raw is not None and current is not None and (
+                current is raw or current is getattr(self, "_random_used", None)):
+            self.instruction = self._randomize_instruction(raw)
+            self._random_used = self.instruction
+            self._show_trade_targets(raw, self.instruction)
+        self._refresh_random_tpsl_dot()
+
+    def _refresh_random_tpsl_dot(self) -> None:
+        if self._random_tpsl_unconfirmed():
+            self._show_rest_settings_dot(True)
+
+    def _toggle_random_tpsl(self, checked: bool) -> None:
+        cfg = self._random_tpsl_config(create=True)
+        cfg["enabled"] = bool(checked)
+        cfg.pop("draw", None)           # turned on again: a new draw
+        self.save_config()
+        self._refresh_random_tpsl()
+        if checked and random_targets.ranges(cfg) is None:
+            self._flash_with_phone("這個方案還沒確認隨機範圍：請到休市平倉旁的齒輪設定。", 3500)
+
+    def _ask_random_tpsl_range(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("隨機 TP/SL 點數")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"方案「{self.profiles.active_name}」還沒確認隨機範圍，這次先不填入。")
+        box.setInformativeText("按「修改」打開設定，確認止盈、止損的範圍後再按一次填入。")
+        edit = box.addButton("修改", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is edit:
+            self.open_rest_close_settings()
+
+    @staticmethod
+    def _points_with_money(points, lot, symbol, size=None) -> str:
+        money = random_targets.money(points, lot, symbol, size)
+        return f"{points}" + (f'<span style="color:#99929f;font-size:11px;">（{money}）</span>' if money else "")
+
+    def _show_trade_targets(self, raw, used) -> None:
+        """止盈／止損 in 交易資訊: points (and money for gold). A drawn value
+        takes two lines: the one used, and below it the sheet's struck through."""
+        from .products import is_foreign_index, sheet_usd_per_point
+        for side in ("internal", "external"):
+            before, after = getattr(raw, side), getattr(used, side)
+            # Money from the SHEET's lots and its own money per point: the same
+            # as the platform's when LAB converted the lots for its contract.
+            size = None if is_foreign_index(raw.symbol) else sheet_usd_per_point(raw, side)
+            for key, attr in (("tp", "tp_points"), ("sl", "sl_points")):
+                old, new = getattr(before, attr), getattr(after, attr)
+                old_text = self._points_with_money(old, before.lot, raw.symbol, size)
+                if new == old:
+                    text = old_text
+                else:
+                    old_money = random_targets.money(old, before.lot, raw.symbol, size)
+                    text = (f'<div align="right">{self._points_with_money(new, before.lot, raw.symbol, size)}</div>'
+                            f'<div align="right" style="color:#7d7788;font-size:11px;"><s>原 {old}'
+                            + (f"（{old_money}）" if old_money else "") + '</s></div>')
+                self.data_labels[f"{side}_{key}"].setText(text)
+
+    def _show_rest_settings_dot(self, show: bool) -> None:
+        button = getattr(self, "rest_close_settings_button", None)
+        if button is None:
+            return
+        dot = getattr(self, "rest_settings_dot", None)
+        if dot is None:
+            dot = self.rest_settings_dot = QLabel(button)
+            dot.setObjectName("restSettingsDot")
+            dot.setFixedSize(6, 6)
+            dot.setStyleSheet("background:#ff516b; border:0; border-radius:3px;")
+            dot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        dot.move(max(0, button.width() - 6), 0)
+        dot.setVisible(show)
+        dot.raise_()
+
     def _check_rest_close(self, now=None) -> None:
         """休市平倉: for EVERY 方案 that has it on (not only the active one),
         at (rest start − its minutes) start a 10 s countdown."""
@@ -4934,24 +8465,79 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         now = now or datetime.now(timezone.utc)
         from .rest_reminders import rest_occurrences
         due_now = []
+        soon = False
         for name, config in self._rest_close_schemes():
             lead = timedelta(minutes=rest_close_minutes(config))
             for start in rest_occurrences({"enabled": True, "minutes": [60]}, now):
                 due = start - lead
-                key = name + "@" + start.isoformat()
+                soon = soon or due - timedelta(seconds=40) <= now < due
+                # The run time is part of the key: after 「取消這次」 a time
+                # moved later by the user is a new run and still happens.
+                key = name + "@" + start.isoformat() + "@" + due.isoformat()
                 # Only inside a short window: a helper started later never
-                # flattens late, and each rest period runs once per 方案.
+                # flattens late, and each run time runs once per 方案.
                 if due <= now < due + timedelta(seconds=90) and key not in self._rest_close_done:
                     self._rest_close_done.add(key)
                     due_now.append(name)
+        inventory = getattr(self, "_close_inventory", None)
+        if soon and not due_now and inventory is not None and not inventory.running:
+            # Read who holds a position just before: at the run time the
+            # answer is already known (no countdown when nothing is open).
+            if time.monotonic() - inventory.last_read > 20:
+                inventory.tick(force=True)
+        if due_now:
+            due_now = self._rest_close_holding(due_now)
         if due_now:
             self._start_rest_close_countdown(schemes=due_now)
+
+    def _rest_close_holding(self, names):
+        """The due 方案 minus those just read as holding nothing on both
+        sides. Not read lately / not sure -> kept (the countdown runs)."""
+        inventory = getattr(self, "_close_inventory", None)
+        if inventory is None:
+            return list(names)
+        keep, empty, not_open = [], [], []
+        try:
+            day = self._trading_day_now()
+        except Exception:
+            return list(names)
+        for name in names:
+            try:
+                snap = inventory.cache.snapshot([(name, self._profile_config(name))], day)
+            except Exception:
+                keep.append(name)
+                continue
+            if not snap["ready"] or snap["rows"]:
+                keep.append(name)
+            elif not snap["unknown"]:
+                empty.append(name)
+            elif (snap.get("unread_sides", {}).get(name)
+                  and set(snap["unread_sides"][name]) <= set(snap.get("not_open", {}).get(name, ()))):
+                # Every unread side's platform is not open: nothing there can
+                # be closed now (the close would only report 「未找到綁定視窗」).
+                not_open.append(name)
+            else:
+                keep.append(name)
+        texts = []
+        if empty:
+            texts.append("休市平倉：" + "、".join(empty) + " 沒有持倉，這次不用平倉。")
+        if not_open:
+            texts.append("休市平倉：" + "、".join(not_open) + " 的平台沒開，沒辦法確認持倉，這次沒處理。")
+        for text in texts:
+            self.log(text)
+        if not_open or (texts and not keep):
+            try:
+                self._flash_with_phone("\n".join(texts), 5000, logged=True, floating=True)
+            except Exception:
+                pass
+        return keep
 
     def _start_rest_close_countdown(self, seconds: int = 10, schemes=None) -> None:
         schemes = list(schemes or [getattr(getattr(self, "profiles", None), "active_name", "")])
         box = QMessageBox(None)
         box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         box.setWindowTitle("休市平倉")
+        box.setProperty("phoneDialog", True)
         box.setIcon(QMessageBox.Warning)
         box.setInformativeText("方案：" + "、".join(schemes)
                                + "\n將依序平掉各方案場內、場外兩邊的全部持倉。不想平倉請按取消。")
@@ -4993,6 +8579,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, "休市平倉", "目前正在執行其他操作，這次休市平倉沒有執行。")
             return
         from types import SimpleNamespace
+        # Never reuse the 共用帳戶 table of an earlier 選方案平倉.
+        self._close_account_aliases = {}
         active = getattr(getattr(self, "profiles", None), "active_name", "")
         configs = dict(self._rest_close_schemes())
         plan, problems = [], []
@@ -5012,37 +8600,55 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if not plan:
             QMessageBox.warning(self, "休市平倉", ("\n".join(problems) or "沒有要平倉的帳戶。") + "\n這次沒有平倉。")
             return
-        self._start("兩邊平倉", lambda: self._run_close_both(plan))
+        self._start("兩邊平倉", lambda: self._run_close_both(plan, rest=True))
 
     def read_internal_balance(self, origin: str = "main") -> None:
         """Read the 場內 account's actual Balance; fill the draft after confirm.
         origin: "main", "side" (question shown beside the side panel) or
         "phone" (the phone asked; filled directly, shown on the phone)."""
+        if getattr(self, "_balance_read_running", False):
+            return
         self._balance_read_origin = origin
         platform = self.internal_platform.currentText()
         if platform not in ("cTrader", "MT5"):
+            self._cancel_balance_reentry()
+            self._balance_read_error = True
             QMessageBox.warning(self, "讀取場內餘額", f"場內平台「{platform}」還不支援自動讀取餘額。")
             return
-        if getattr(self, "_balance_read_running", False):
-            return
+        context = self._balance_context()
+        close_card = self._close_followup_card()
+        close_config = copy.deepcopy(self.store.data)
         self._balance_read_running = True
+        from .balance_audit import begin
+        begin(self)
+        self._balance_read_message = ""
+        self._balance_read_error = False
         self._set_balance_button_state("loading")
         self.log(f"讀取場內 {platform} 餘額中……")
         def task() -> None:
-            from .balance_reader import read_ctrader_balance, read_mt5_balance
             try:
-                main = _bound_broker_main(self, platform, "internal", display_only=True)
-                if platform == "cTrader":
-                    value = read_ctrader_balance(main)
-                else:
-                    from .mt5_native_readonly import terminal_path_for_window
-                    account = DemoUiBrokerPort(self.automation, self.log).inspect_account(platform, "internal")
-                    value = read_mt5_balance(account, terminal_path=terminal_path_for_window(main))
-                self.signals.internal_balance_read.emit({"platform": platform, "value": str(value)})
+                value = self._read_internal_balance_value(platform)
+                result = {"platform": platform, "value": str(value), "context": context}
+                if close_card is not None and not close_card.get("internal_closed_confirmed_at"):
+                    from .close_followup import read_internal_closure
+                    result.update(close_card=close_card, close_check=read_internal_closure(
+                        close_config, platform, self.windows, self.automation.emergency))
+                self.signals.internal_balance_read.emit(result)
             except Exception as exc:
-                self.signals.internal_balance_read.emit({"platform": platform, "error": str(exc)})
+                self.signals.internal_balance_read.emit({"platform": platform, "error": str(exc), "context": context})
 
         threading.Thread(target=task, daemon=True).start()
+
+    def _read_internal_balance_value(self, platform: str):
+        """Read-only: the bound 場內 window's Balance (cTrader picture / MT5
+        API). Runs on a worker thread; never focuses or clicks anything."""
+        from .balance_reader import read_ctrader_balance, read_mt5_balance
+        main = _bound_broker_main(self, platform, "internal", display_only=True)
+        if platform == "cTrader":
+            return read_ctrader_balance(main)
+        from .mt5_native_readonly import terminal_path_for_window
+        account = DemoUiBrokerPort(self.automation, self.log).inspect_account(platform, "internal")
+        return read_mt5_balance(account, terminal_path=terminal_path_for_window(main))
 
     def _set_balance_button_state(self, state: str) -> None:
         """Read button: spinning while reading; a check after the value was
@@ -5074,8 +8680,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             QTimer.singleShot(1400, self, lambda: self._set_balance_button_state("idle")
                               if getattr(self, "_balance_button_state", "") == "error" else None)
         else:
-            icon = themed_icon("download", "#9a90b0", 14)
-            tip = "讀取場內餘額"
+            recorded = self._day_start_record() is not None
+            icon = themed_icon("flag-start" if recorded else "download", "#9a90b0", 14)
+            tip = "重新讀取餘額並計算今日盈虧" if recorded else "讀取場內餘額"
         for button in buttons:
             button.setEnabled(True)
             button.setIcon(icon)
@@ -5085,8 +8692,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if getattr(self, "_balance_button_state", "idle") == "ready":
             # The check means "value filled": pressing it is 「更新」 (as Enter).
             self._set_balance_button_state("idle")
+            if getattr(self, "_day_start_button_state", "idle") == "ready":
+                self._set_day_start_button_state("idle")   # 更新 writes both
             self.parameter_inputs["internal_balance"].returnPressed.emit()
             return
+        self._pnl_from_start_pending = self._day_start_record() is not None
+        if self._pnl_from_start_pending:
+            self._end_manual_cash()          # the flag: back to 「目前 − 初始」
         self.read_internal_balance(origin)
 
     def _balance_text_edited(self, text: str) -> None:
@@ -5158,6 +8770,35 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._set_balance_button_state("error" if result.get("error") else "idle")
         origin = getattr(self, "_balance_read_origin", "main")
         self._balance_read_origin = "main"
+        if origin == "sync":
+            manager = self._sheet_balance_sync_manager
+            if not manager.busy:
+                self._pnl_from_start_pending = False
+                return  # a manual update / close event cancelled this old read
+            if not manager.accept_balance():
+                from .balance_audit import fail
+                fail(self, result.get('context'))
+                self._pnl_from_start_pending = False
+                manager.finish("資料已變更，未套用較早讀到的餘額。請重新讀取。")
+                return
+            if result.get("error"):
+                from .balance_audit import fail
+                fail(self, result.get('context'))
+                self._pnl_from_start_pending = False
+                manager.finish("試算表已讀取，但場內餘額讀取失敗；本次未自動寫回。")
+                return
+        if ("context" in result and result["context"] !=
+                self._balance_context()):
+            from .balance_audit import fail
+            fail(self, result['context'])
+            self._pnl_from_start_pending = False
+            self._balance_read_error = True
+            self._balance_read_message = "方案或交易日已改變，未套用先前讀到的餘額，請重新讀取。"
+            self._publish_balance_note(origin, self._balance_read_message)
+            self._cancel_balance_reentry()
+            return
+        if result.get("close_card") is not None:
+            self._apply_closed_internal_check(result["close_card"], result.get("close_check", {}))
         if origin == "side":
             self._side_action_active = True
             try:
@@ -5168,24 +8809,527 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._apply_internal_balance_read_now(result, origin)
 
     def _apply_internal_balance_read_now(self, result: dict, origin: str) -> None:
+        from . import balance_audit
+        if result.get("error"):
+            balance_audit.fail(self)
         platform = result.get("platform", "")
+        pnl_pending = getattr(self, "_pnl_from_start_pending", False)
+        self._pnl_from_start_pending = False
         if origin == "auto":
             # After TP/SL: no pop-ups; fill, press 更新, notify after re-read.
             if result.get("error"):
-                self._push_trade_message("目前持倉已結束", "自動讀取餘額失敗，請手動讀取並更新。")
+                card = self._close_followup_card()
+                if card is not None:
+                    card.update(balance_recovery_pending=True, balance_status="error")
+                    self._refresh_after_close_card()
+                self._after_close_notice("目前持倉已結束", "自動讀取餘額失敗，請手動讀取並更新。", result=card)
                 return
-            self._fill_internal_balance(Decimal(result["value"]).quantize(Decimal("0.01")))
+            value = Decimal(result["value"]).quantize(Decimal("0.01"))
+            before = getattr(self, "_balance_before_close", None)
+            if before is not None and abs(Decimal(str(before)) - value) < Decimal("0.01"):
+                left = getattr(self, "_same_balance_retries", 0)
+                if left > 0:
+                    # The platform may not show the new balance yet: read again.
+                    self._same_balance_retries = left - 1
+                    QTimer.singleShot(self.SAME_BALANCE_GAP_MS, self,
+                                      lambda: self.read_internal_balance("auto"))
+                    return
+                self.parameter_inputs["internal_balance"].clear()
+                balance_audit.fail(self)
+                self._set_balance_button_state("idle")
+                self._after_close_same_balance(self.profiles.active_name, value)
+                return
+            balance_audit.sample(self, value, None, True)
+            self._fill_internal_balance(value)
             self._after_close_notify_at = time.monotonic()
+            self._after_close_notify_context = self._trade_settings_context()
             self._set_balance_button_state("idle")
-            self.parameter_inputs["internal_balance"].returnPressed.emit()
+            self._auto_parameter_update = True  # not a hand update
+            try:
+                self.parameter_inputs["internal_balance"].returnPressed.emit()
+            finally:
+                self._auto_parameter_update = False
             return
         if result.get("error"):
             self.log(f"讀取場內餘額失敗：{result['error']}")
-            QMessageBox.warning(self, "讀取場內餘額", result["error"])
+            self._balance_read_error = True
+            self._balance_read_message = f"讀取場內餘額失敗：{result['error']}。本次未更新餘額與每日盈虧。"
+            self._cancel_balance_reentry()
+            QMessageBox.warning(self, "讀取場內餘額", self._balance_read_message)
             return
         value = Decimal(result["value"]).quantize(Decimal("0.01"))
-        # Filled straight away; the check on the read button then runs 「更新」.
-        self._fill_internal_balance(value)
+        before_start = self._day_start_record()
+        if origin in ("main", "side", "phone", "sync"):
+            self._maybe_record_day_start(value, fill_pnl=False, notify=False)
+        record = self._day_start_record()
+        tilde, minus, _body = self._split_balance_prefix(self.parameter_inputs["internal_balance"].text())
+        calculate = record is not None and (pnl_pending or (before_start is None and not (tilde or minus)))
+        sheet = self._sheet_internal_balance()
+        same_balance = sheet is not None and abs(sheet - value) < Decimal("0.01")
+        pnl = (value - record[0]).quantize(Decimal("0.01")) if calculate else None
+        known_pnl = self._cash_reference_values()[1]
+        same_pnl = pnl is None or (known_pnl is not None
+                                   and pnl == Decimal(str(known_pnl)).quantize(Decimal("0.01")))
+        # An explicit read replaces only these two drafts. The flag uses the
+        # fixed daily baseline, not the separate manual '~balance' formula.
+        if calculate or same_balance:
+            self.parameter_inputs["internal_balance"].clear()
+        if calculate:
+            self.parameter_inputs["daily_pnl"].clear()
+        if not same_balance:
+            if calculate:
+                self.parameter_inputs["internal_balance"].setText(str(value))
+                self._balance_ready_body = str(value)
+            else:
+                self._fill_internal_balance(value)
+        if pnl is not None and not same_pnl:
+            self.parameter_inputs["daily_pnl"].setText(str(pnl))
+            self._pnl_ready_text = str(pnl)
+        changed = not same_balance or not same_pnl
+        balance_audit.sample(self, value, pnl if pnl is not None else known_pnl,
+                             changed, baseline=record is not None)
+        self._set_day_start_button_state("ready" if pnl is not None and not same_pnl else "idle")
+        self._set_balance_button_state("ready" if changed else "idle")
+        if not changed:
+            self._set_balance_button_state("idle")
+            text = ("已重新讀取並計算，餘額與每日盈虧皆無變動，不需更新。"
+                    if calculate else self.BALANCE_SAME_NOTE)
+        elif calculate:
+            if same_balance:
+                text = f"已重新計算每日盈虧 {pnl:+,.2f}，場內餘額無變動。按打勾寫回試算表。"
+            elif same_pnl:
+                text = f"已讀取場內餘額 {value:,.2f}，每日盈虧無變動。按打勾寫回試算表。"
+            else:
+                text = (f"已讀取餘額 {value:,.2f}，算出今日盈虧 {pnl:+,.2f}。"
+                        "按打勾寫回試算表。")
+        else:
+            text = f"已讀取場內餘額 {value:,.2f}。按打勾寫回試算表。"
+        if before_start is None and record is not None:
+            text = (f"今天初始餘額已設為 {record[0]:,.2f}。"
+                    "之後按此按鈕即可重讀餘額、計算今日盈虧。"
+                    + ("本次結果請按打勾寫回試算表。" if changed else "目前數值不需更新。"))
+        fields = {}
+        if not same_balance:
+            fields["internal_balance"] = value
+        if pnl is not None and not same_pnl:
+            fields["daily_pnl"] = pnl
+        self._balance_write_note_pending = (dict(context=self._balance_context(), origin=origin, fields=fields,
+                                                 balance=value, pnl=pnl) if fields else None)
+        card = self._close_followup_card() or self._closed_result_card()
+        if card is not None and card.get("balance_recovery_pending"):
+            before = decimal_value(card.get("balance_before_retry"))
+            if before is None:
+                before = self._sheet_internal_balance()
+            if before is not None and abs(before - value) >= Decimal("0.01"):
+                self._balance_read_message = "已讀到更新後的場內餘額，正在自動寫回並讀回確認。"
+                if getattr(self, "_balance_reentry_pending", None):
+                    # 「重新讀取後繼續進場」 does not go on from here: never
+                    # leave it waiting (every 填入 would say 正在讀取餘額).
+                    self._cancel_balance_reentry()
+                    self._balance_read_message += "完成後請再按一次「填入兩邊」。"
+                self._publish_balance_note(origin, self._balance_read_message)
+                card["expected_recovery_balance"] = str(value)
+                expected_pnl = pnl if pnl is not None else (known_pnl or Decimal("0")) + (value - (sheet or Decimal("0")))
+                card["expected_recovery_pnl"] = str(expected_pnl)
+                self._after_close_notify_at = time.monotonic()
+                self._after_close_notify_context = self._trade_settings_context()
+                if origin == "sync":
+                    manager = self._sheet_balance_sync_manager
+                    manager.balance_ready(value, expected_pnl, changed)
+                    if not changed and self._cash_reference_values() == (value, expected_pnl):
+                        self._send_after_close_summary()
+                    return
+                # Written back automatically: no 「按打勾寫回」 check left.
+                self._set_day_start_button_state("idle")
+                self._set_balance_button_state("idle")
+                self._auto_parameter_update = True
+                try:
+                    self.parameter_inputs["internal_balance"].returnPressed.emit()
+                finally:
+                    self._auto_parameter_update = False
+                return
+        if origin == "sync":
+            self._sheet_balance_sync_manager.balance_ready(value, pnl, changed)
+            return
+        self._balance_read_message = text
+        self._publish_balance_note(origin, text, duration=2500 if text == self.BALANCE_SAME_NOTE else 3500)
+        self._continue_balance_reentry()
+
+    # ---- 今天的初始餘額 → 每日獲利/虧損 ---------------------------------------
+    def _trading_day_now(self) -> str:
+        """Same day change as the log divider: after 休市 (06:00 / 07:00)."""
+        settings = self.store.data.get("ui", {}).get("trading_day_separator", {}) or {}
+        day, _season, _hour = trading_day_key(
+            datetime.now().astimezone(),
+            summer_reset_hour=int(settings.get("summer_reset_hour", 6)),
+            winter_reset_hour=int(settings.get("winter_reset_hour", 7)),
+        )
+        return day
+
+    def _refresh_balance_audit(self):
+        from .balance_audit import payload, display
+        from .waiting_text import set_waiting_label
+        text, color = display(payload(self))
+        set_waiting_label(self.balance_audit_label, text)
+        self.balance_audit_label.setStyleSheet(f"color:{color};font-size:10px;")
+        self._refresh_position_status()
+
+    def _refresh_position_status(self) -> None:
+        """Every second, and at once on a 方案 switch."""
+        label = getattr(self, "position_status_label", None)
+        if label is None:
+            return
+        from . import position_status
+        try:
+            self.position_status_value = value = position_status.status(self)
+            text = position_status.main_html(value)
+        except Exception:
+            self.position_status_value, text = None, ""   # display only: never in the way
+        if label.text() != text:
+            label.setText(text)
+        bar = getattr(self, "live_pnl_bar", None)
+        if bar is not None and hasattr(bar, "set_held"):
+            bar.set_held(value["held"] if self.position_status_value else False)
+        panel = getattr(self, "side_panel", None)
+        if panel is not None and hasattr(panel, "show_position_status"):
+            panel.show_position_status()
+
+    def _refresh_operation_controls(self):
+        from .operation_state import refresh
+        if getattr(self, "_pending_direction", None) is not None:
+            self._apply_pending_direction()
+        restoring = bool(self.__dict__.get('_operation_enabled'))
+        if not refresh(self) and restoring:
+            self._refresh_trade_settings_enabled()
+            self._refresh_auto_option_dependencies()
+
+    def _day_start_record(self):
+        """(初始餘額, 記錄時間) of today's trading day, or None."""
+        record = self.store.data.get("ui", {}).get("day_start_balance")
+        if not isinstance(record, dict) or record.get("day") != self._trading_day_now():
+            return None
+        try:
+            return Decimal(str(record["value"])), str(record.get("at", ""))
+        except (KeyError, InvalidOperation, ValueError):
+            return None
+
+    def _day_start_tooltip(self) -> str:
+        if getattr(self, "_day_start_button_state", "idle") == "ready":
+            return "按一下更新寫回試算表"
+        record = self._day_start_record()
+        if record is None:
+            return "今天還沒有初始餘額：休市後第一次讀取場內餘額時會問你"
+        value, at = record
+        return (f"今天初始餘額 {value:,.2f}（{at} 記錄）\n"
+                "按一下：目前餘額 − 初始餘額，填入每日獲利/虧損")
+
+    def _maybe_record_day_start(self, value, how: str = "讀到", last=None,
+                                *, fill_pnl: bool = True, notify: bool = True) -> None:
+        """First 場內餘額 of the trading day (read / typed / opening platforms).
+        - 每日獲利/虧損 already changed today → 初始餘額 = 餘額 − 每日獲利/虧損;
+        - same as the sheet's last 場內餘額 (nothing happened since 休市)
+          → it is today's 初始餘額, recorded with a 快訊;
+        - different (e.g. a position closed after 休市) → ask which one.
+        Recording fills 每日獲利/虧損 (0 or the difference) with a check;
+        pressing the check writes it like 「更新」."""
+        if self._day_start_record() is not None:
+            return
+        value = Decimal(str(value)).quantize(Decimal("0.01"))
+        self._day_start_asked_balance = value
+        if self._day_marked("pnl_changed_day"):
+            pnl = self._current_daily_pnl()
+            self._record_day_start(self.profiles.active_name, value - pnl)
+            if notify:
+                self._flash_with_phone(f"已記今天初始餘額 {value - pnl:,.2f}"
+                                       f"（場內餘額 {value:,.2f} − 每日獲利/虧損 {pnl:+,.2f}）", 4000)
+            return
+        if last is None:
+            last = self._sheet_internal_balance()
+        last = None if last is None else Decimal(str(last)).quantize(Decimal("0.01"))
+        if last is None or abs(last - value) < Decimal("0.01"):
+            self._record_day_start(self.profiles.active_name, value)
+            if notify:
+                self._flash_with_phone(f"已記今天初始餘額 {value:,.2f}，每日獲利/虧損歸零（按打勾寫回）", 4000)
+        else:
+            chosen = self._ask_overnight_day_start(how, value, last)
+            if chosen is None:
+                return                          # closed without choosing: ask next time
+            self._record_day_start(self.profiles.active_name, chosen)
+        if fill_pnl:
+            self._fill_pnl_from_day_start(value)
+
+    def _ask_overnight_day_start(self, how, value, last):
+        """The first 場內餘額 after 休市 differs from the sheet's last one:
+        which is today's 初始餘額? None = closed without choosing."""
+        diff = value - last
+        box = QMessageBox(self)
+        box.setWindowTitle("今天的初始餘額")
+        box.setProperty("phoneDialog", True)
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"休市後第一次{how}場內餘額：{value:,.2f}\n"
+                    f"試算表上次的場內餘額：{last:,.2f}（差 {diff:+,.2f}）\n"
+                    "請選擇今天計算盈虧的起點。\n"
+                    "選擇不同起點，會影響今日盈虧。")
+        use_last = box.addButton(f"以 {last:,.2f} 為起點，今日盈虧 {diff:+,.2f}", QMessageBox.AcceptRole)
+        use_value = box.addButton(f"以 {value:,.2f} 為起點，今日盈虧 0.00", QMessageBox.RejectRole)
+        box.setDefaultButton(use_last)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is use_last:
+            return last
+        if clicked is use_value:
+            return value
+        return None
+
+    def _day_marked(self, key: str, config=None) -> bool:
+        ui = (self.store.data if config is None else config).get("ui", {}) or {}
+        return ui.get(key) == self._trading_day_now()
+
+    def _mark_day(self, key: str, name: str | None = None) -> None:
+        """Remember 「today」 for this 方案 (kept across restarts)."""
+        name = name or self.profiles.active_name
+        day = self._trading_day_now()
+        if name == self.profiles.active_name:
+            ui = self.store.data.setdefault("ui", {})
+            if ui.get(key) == day:
+                return
+            ui[key] = day
+            self.store.save()
+            self.profiles.save_profile(name, self.store.data)
+        else:
+            config = self.profiles.load_profile(name)
+            if config.setdefault("ui", {}).get(key) == day:
+                return
+            config["ui"][key] = day
+            self.profiles.update_other_profile(name, config)
+
+    MANUAL_CASH_KEY = "manual_cash_day"
+    MANUAL_CASH_NOTE = "今天的場內餘額／每日獲利虧損是你手動輸入的，所以沒有自動更新；要改回照算的，按場內餘額旁的旗子。"
+
+    def _manual_cash_today(self, name: str | None = None, config=None) -> bool:
+        """手動模式: today the user typed 場內餘額 / 每日獲利虧損 and pressed
+        更新. Until the flag is pressed (or the trading day changes) nothing
+        automatic re-calculates or writes those two values."""
+        try:
+            if config is None and name and name != self.profiles.active_name:
+                config = self.profiles.load_profile(name)
+            return self._day_marked(self.MANUAL_CASH_KEY, config)
+        except Exception:
+            return False
+
+    def _end_manual_cash(self) -> None:
+        """The flag was pressed: back to 「目前餘額 − 初始餘額」."""
+        ui = self.store.data.setdefault("ui", {})
+        if ui.get(self.MANUAL_CASH_KEY):
+            ui[self.MANUAL_CASH_KEY] = ""
+            self.store.save()
+            self.profiles.save_profile(self.profiles.active_name, self.store.data)
+            self.log("已按旗子：今天改回照算的餘額與每日盈虧，自動更新恢復。")
+
+    def _current_daily_pnl(self) -> Decimal:
+        value = getattr(getattr(self, "instruction", None), "daily_pnl", None)
+        try:
+            return Decimal(str(value if value is not None else 0)).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            return Decimal("0.00")
+
+    def _after_parameters_written(self, payload) -> None:
+        """After 交易參數 were written and read back:
+        - 每日獲利/虧損 written → remember it changed today;
+        - no 初始餘額 yet and typed by hand: 餘額 + 每日獲利/虧損 together →
+          初始餘額 = 餘額 − 每日獲利/虧損; 餘額 only → same rule as a read
+          (compared with the sheet's 場內餘額 before this update)."""
+        values = payload.get("values", {}) or {}
+        from .balance_audit import verify
+        verify(self)
+        if payload.get("by_hand") and "expected_sl_points" in values:
+            self.__dict__.get("_next_sl_sync_failures", {}).pop(self.profiles.active_name, None)
+            card = self._close_followup_card()
+            if card is not None:
+                card["next_sl_status"] = "unchanged"
+                self._record_close_card(card)
+        pending = getattr(self, "_balance_write_note_pending", None)
+        if pending is not None:
+            if pending["context"] != self._balance_context():
+                self._balance_write_note_pending = None
+            elif all(decimal_value(values.get(key)) == value for key, value in pending["fields"].items()):
+                self._balance_write_note_pending = None
+                text = f"試算表已更新並讀回確認：餘額 {pending['balance']:,.2f}"
+                if pending["pnl"] is not None:
+                    text += f"，今日盈虧 {pending['pnl']:+,.2f}"
+                self._publish_balance_note(pending["origin"], text + "。")
+        if "daily_pnl" in values:
+            self._mark_day("pnl_changed_day")
+        if (payload.get("by_hand") and not payload.get("from_flag")
+                and ("internal_balance" in values or "daily_pnl" in values)):
+            self._mark_day(self.MANUAL_CASH_KEY)
+            self._publish_balance_note(
+                self._note_origin(),
+                "已改用你輸入的數值，之後不會自動更新餘額與每日盈虧；"
+                "要改回照算的，按場內餘額旁的旗子。", duration=4500)
+        if not payload.get("by_hand") or self._day_start_record() is not None:
+            return
+        balance = decimal_value(values.get("internal_balance"))
+        if balance is None:
+            return
+        balance = balance.quantize(Decimal("0.01"))
+        if "daily_pnl" in values:
+            pnl = decimal_value(values.get("daily_pnl"))
+            if pnl is None:
+                return
+            start = balance - pnl.quantize(Decimal("0.01"))
+            self._record_day_start(self.profiles.active_name, start)
+            self._flash_with_phone(f"已記今天初始餘額 {start:,.2f}"
+                                   f"（場內餘額 {balance:,.2f} − 每日獲利/虧損 {pnl:+,.2f}）", 4000)
+            return
+        if balance == getattr(self, "_day_start_asked_balance", None):
+            return                      # just handled when it was read
+        last = decimal_value((payload.get("previous") or {}).get("internal_balance"))
+        self._maybe_record_day_start(balance, "輸入", last)
+
+    def _record_day_start(self, name: str, value) -> None:
+        record = {"day": self._trading_day_now(), "value": str(value),
+                  "at": datetime.now().strftime("%m/%d %H:%M")}
+        if name == self.profiles.active_name:
+            self.store.data.setdefault("ui", {})["day_start_balance"] = record
+            self.store.save()
+            self.profiles.save_profile(name, self.store.data)
+        else:
+            config = self.profiles.load_profile(name)
+            config.setdefault("ui", {})["day_start_balance"] = record
+            self.profiles.update_other_profile(name, config)
+        if name == self.profiles.active_name:
+            self._set_balance_button_state(getattr(self, "_balance_button_state", "idle"))
+        self.log(f"已記錄方案「{name}」今天的初始餘額 {value}")
+
+    def fill_pnl_from_day_start(self, origin: str = "main") -> None:
+        """旗子→: read the 場內餘額 again, then 每日獲利/虧損 = 目前 − 初始.
+        After filling it shows a check; pressing the check is 「更新」.
+        origin "main" / "side" / "phone" (phone: problems are raised so the
+        phone shows them)."""
+        self._pnl_flag_origin = origin
+        def tell(text):
+            if origin == "phone":
+                raise ValueError(text)
+            self._publish_balance_note(origin, text, duration=3000)   # the phone sees it too
+        if getattr(self, "_day_start_button_state", "idle") == "ready":
+            self._set_day_start_button_state("idle")
+            if getattr(self, "_balance_button_state", "idle") == "ready":
+                self._set_balance_button_state("idle")   # 更新 writes both
+            self._press_pnl_update()
+            return
+        if self._day_start_record() is None:
+            tell("今天還沒有初始餘額，先按場內餘額的讀取鍵")
+            return
+        self._end_manual_cash()              # the flag: back to 「目前 − 初始」
+        if self.internal_platform.currentText() in ("cTrader", "MT5"):
+            self._pnl_from_start_pending = True
+            self.read_internal_balance(origin)
+            return
+        # Platform cannot be read: use the number in the 場內餘額 box.
+        _tilde, minus, body = self._split_balance_prefix(
+            self.parameter_inputs["internal_balance"].text())
+        try:
+            current = Decimal(body.replace(",", ""))
+        except (InvalidOperation, ValueError):
+            tell("請先填入場內餘額")
+            return
+        self._fill_pnl_from_day_start(-current if minus else current)
+
+    def _fill_pnl_from_day_start(self, current) -> None:
+        record = self._day_start_record()
+        if record is None:
+            return
+        start, _at = record
+        diff = (Decimal(str(current)) - start).quantize(Decimal("0.01"))
+        entry = self.parameter_inputs["daily_pnl"]
+        entry.setText(str(diff))
+        if self.isVisible() and not self.isMinimized():
+            entry.setFocus()
+        self._pnl_ready_text = str(diff)
+        self._set_day_start_button_state("ready")
+        origin = getattr(self, "_pnl_flag_origin", "main")
+        # Shown where the flag was pressed (side panel or main window), and
+        # always on the phone too.
+        self._publish_balance_note(
+            origin, f"今日盈虧 {diff:+,.2f}＝目前餘額 {Decimal(str(current)):,.2f}－初始餘額 {start:,.2f}。按打勾寫回試算表。",
+            duration=3500)
+        self.log(f"每日獲利/虧損 = 目前餘額 {current} − 初始餘額 {start} = {diff}；"
+                 "按打勾即可更新寫回試算表。")
+
+    def _press_pnl_update(self) -> None:
+        """Same as Enter in 每日獲利/虧損 (「更新」)."""
+        self.parameter_inputs["daily_pnl"].returnPressed.emit()
+
+    def _set_day_start_button_state(self, state: str) -> None:
+        self._day_start_button_state = state
+        if state == "ready":
+            self._set_balance_button_state("ready")
+        panel = getattr(self, "side_panel", None)
+        # Main window and 側邊快捷 show the same flag / check.
+        for button in (getattr(self, "day_start_button", None),
+                       getattr(panel, "day_start_button", None) if panel is not None else None):
+            if button is None:
+                continue
+            button.hide()  # its action now lives on the balance read/check button
+            if state == "ready":
+                button.setIcon(themed_icon("check", "#7fd6a4", 14))
+            else:
+                button.setIcon(themed_icon("flag-start", "#9a90b0", 14))
+            button.setToolTip(self._day_start_tooltip())
+
+    def _pnl_text_edited(self, text: str) -> None:
+        if (getattr(self, "_day_start_button_state", "idle") == "ready"
+                and str(text).strip() != getattr(self, "_pnl_ready_text", None)):
+            self._set_day_start_button_state("idle")
+
+    BALANCE_SAME_NOTE = "場內餘額跟試算表一樣，沒有更新"
+
+    def _sheet_internal_balance(self):
+        """The 場內餘額 last read from this 方案's sheet (None if unknown)."""
+        item = getattr(self, "instruction", None)
+        value = getattr(item, "internal_balance", None) if item is not None else None
+        if value is None:
+            state = getattr(getattr(self, "account_ruler", None), "state", None)
+            value = getattr(state, "balance", None)
+        try:
+            return None if value is None else Decimal(str(value)).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            return None
+
+    def _note_origin(self) -> str:
+        """Where a 快訊 caused by the user's last action goes: the side panel
+        when it was used last (e.g. 方案 switched there), else the main window."""
+        return "side" if getattr(self, "_side_last_origin", False) is True else "main"
+
+    def _flash_with_phone(self, text: str, duration: int, *, phone_ms: int | None = None,
+                          **options) -> None:
+        """A computer 快訊 the phone shows too: every notice on the computer
+        reaches the phone (使用者 2026-12-08). 已複製 stays on its own device."""
+        flash_toast(self, text, duration, **options)
+        self._publish_balance_note("phone", text, duration=phone_ms or duration)
+
+    def _toast_host(self, origin: str):
+        """快訊 where the user pressed: the side panel when it was pressed there."""
+        panel = getattr(self, "side_panel", None)
+        return panel if origin == "side" and panel is not None and panel.isVisible() else self
+
+    def _show_balance_same_note(self, origin: str, value) -> None:
+        self.log(f"讀到的場內餘額 {value} 跟試算表一樣，沒有填入、沒有更新。")
+        self._publish_balance_note(origin, self.BALANCE_SAME_NOTE, duration=2500)
+
+    def _publish_balance_note(self, origin: str, text: str, *, duration: int = 3500, notice=None) -> None:
+        # The phone shows the same note (same look) from the next snapshot.
+        note = getattr(self, "balance_same_note", None) or {"id": 0}
+        self.balance_same_note = {"id": int(note.get("id", 0)) + 1, "text": text,
+                                  "duration": duration}
+        if notice:
+            self.balance_same_note["notice"] = notice
+        if origin == "phone":
+            return
+        panel = getattr(self, "side_panel", None)
+        host = panel if origin == "side" and panel is not None and panel.isVisible() else self
+        flash_toast(host, text, duration)
 
     def _fill_internal_balance(self, value) -> None:
         """Keep any 「~」「−」 the user already chose in front of the number."""
@@ -5200,59 +9344,650 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
     def close_both_from_side_panel(self) -> None:
         # Its confirmations appear beside the side panel (side_origin_panel).
+        current = getattr(self, '_close_selection_dialog', None)
+        if current is not None and current.isVisible():
+            current.reject()
+            return
+        self._side_last_origin = True
         self._side_action_active = True
         try:
             self.close_both_sides()
         finally:
             self._side_action_active = False
 
-    def _run_close_both(self, plan) -> None:
-        import pyautogui
-        from .close_both import close_ctrader, close_mt5
-        from .mouse_guard import PhysicalMouseGuard
+    def _emit_single_platform_empty(self, label, role, platform) -> None:
+        """Worker: the bound account has no position at all, so a 單邊
+        position tracked there has closed. The GUI thread ends it (after the
+        close operation, as for any read that finishes during it)."""
+        name = label.rsplit("｜", 1)[0] if "｜" in label else self.profiles.active_name
+        target = dict(getattr(getattr(self, "single_live", None), "targets", {})).get(name)
+        if target and target.get("role") == role and target.get("platform") == platform:
+            self.signals.single_live_check.emit({"profile": name, "ticket": target["ticket"],
+                                                 "positions": [], "role": role, "platform": platform})
+
+    def _close_countdown(self, plan, seconds: float, phone: bool):
+        """其他裝置 on the other side: checks first (window bound, something
+        to close), count down like 倒數進場, return before_click for zero."""
+        from .close_both import NOTHING_TO_CLOSE, ctrader_position_text, verify_ctrader_account
+        role, label, platform = plan[0][:3]
+        context = plan[0][4] if len(plan[0]) > 4 else None
+        main = _bound_broker_main(context or self, platform, role)
+        if platform == "cTrader":
+            verify_ctrader_account(self.windows, main, (context or self).store.data, role)
+            caption = ctrader_position_text(main)
+            if caption and NOTHING_TO_CLOSE.search(caption):
+                self._emit_single_platform_empty(label, role, platform)
+                raise AutomationError(f"{label} cTrader 沒有持倉，沒有倒數，也沒有平倉。")
+        else:
+            from types import SimpleNamespace
+            automation = (SimpleNamespace(config=context.store.data, windows=self.windows, emergency=self.emergency)
+                          if context is not None else self.automation)
+            port = DemoUiBrokerPort(automation, self.log)
+            if not port.snapshot_positions(platform, role, allow_pending_orders=True):
+                self._emit_single_platform_empty(label, role, platform)
+                raise AutomationError(f"{label} {platform} 沒有持倉，沒有倒數，也沒有平倉。")
+        hint = self.signals.operation_hint_text.emit
+        stop = self.emergency.event
+        if phone:
+            server = getattr(getattr(self, "remote_controller", None), "server", None)
+            waited = time.monotonic() + 60
+            while not getattr(server, "pip_active", False):
+                hint("等手機開好子母畫面再開始倒數｜按 ESC 或右鍵取消")
+                if stop.wait(0.1):
+                    self.emergency.guard()
+                if time.monotonic() > waited:
+                    raise AutomationError("手機子母畫面 60 秒內沒有開好，已取消，沒有平倉。")
+        deadline = time.monotonic() + seconds
+        self.entry_countdown_label = "倒數平倉"
+        self.entry_countdown_phone = phone
+        self.entry_countdown_deadline = deadline
+
+        def show(remaining: float) -> None:
+            hint(f"倒數平倉｜{remaining:.1f} 秒後按{label}平倉；按 ESC 或右鍵取消")
+
+        while deadline - time.monotonic() > self.ENTRY_CLICK_LEAD:
+            show(deadline - time.monotonic())
+            if stop.wait(0.1):
+                self.emergency.guard()
+
+        def before_click() -> None:
+            # Window focused, confirm / menu ready: click at zero.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                show(remaining)
+                if stop.wait(min(0.1, remaining)):
+                    self.emergency.guard()
+        return before_click
+
+    @timed_operation("兩邊平倉")
+    def _run_close_both(self, plan, countdown: float = 0, phone: bool = False,
+                        rest: bool = False) -> None:
         results = []
+        # For the result notice: one side only (無 / 其他裝置) and phone push.
+        self._close_both_sides_shown = len(plan)
+        self._close_both_phone = phone
+        self._close_both_rest = rest
+        scopes = {(entry[1].rsplit("｜", 1)[0] if "｜" in entry[1] else self.profiles.active_name,
+                   entry[0], entry[2]) for entry in plan}
+        self._close_both_target_tickets = {
+            (name, str(target["ticket"]))
+            for name, target in dict(getattr(getattr(self, "single_live", None), "targets", {})).items()
+            if (name, target.get("role"), target.get("platform")) in scopes}
+        self._close_both_target_roles = {
+            (name, str(target["ticket"])): target.get("role")
+            for name, target in dict(getattr(getattr(self, "single_live", None), "targets", {})).items()
+            if (name, str(target["ticket"])) in self._close_both_target_tickets}
+        for ticket,target in dict(getattr(getattr(self,"_live_pnl_monitor",None),"_targets",{})).items():
+            name=target.get("profile");role=target.get("mt5_role","external")
+            if (name,role,"MT5") in scopes:
+                key=(name,str(ticket));self._close_both_target_tickets.add(key)
+                self._close_both_target_roles[key]=role
+        try:
+            before_click = (self._close_countdown(plan, countdown, phone)
+                            if countdown and plan else None)
+            self._run_close_both_sides(plan, results, before_click)
+        finally:
+            from .close_both import close_result_status
+            if not any(close_result_status(line) == "closed" for line in results):
+                self._close_both_at = -1e9
+                self._close_both_result_profiles = []
+                self._close_both_closed_tickets = set()
+            self.entry_countdown_deadline = None
+            self.entry_countdown_phone = False
+            self.entry_countdown_label = "倒數進場"
+
+    def _run_close_both_sides(self, plan, results, before_click=None) -> None:
+        import pyautogui
+        from .close_both import close_ctrader, close_mt5, verify_ctrader_account
+        from .mouse_guard import PhysicalMouseGuard
+        # Every side is pressed first (one right after the other: the shortest
+        # time without a hedge), then each is checked for 「平乾淨了」.
+        later = []                              # (label, confirm) in plan order
         with PhysicalMouseGuard(self.emergency):
             for entry in plan:
                 role, label, platform, points = entry[:4]
                 context = entry[4] if len(entry) > 4 else None
                 self.emergency.guard()
+                pending = []
                 try:
-                    main = _bound_broker_main(context or self, platform, role)
+                    main = _bound_broker_main(context or self, platform, role, display_only=True)
                     if platform == "cTrader":
+                        data = (context or self).store.data
+                        verify_account = lambda window, data=data, role=role: verify_ctrader_account(self.windows, window, data, role)
+                        from .demo_broker_port import recent_ctrader_has_position
+                        expected = (data.get("platforms", {}).get("cTrader", {})
+                                    .get("account_number", {}).get(role, ""))
                         text = close_ctrader(self.windows, main, points, self.windows.list_windows,
                                              process_id_for_window, self.emergency,
-                                             lambda x, y: pyautogui.click(x, y))
+                                             lambda x, y: pyautogui.click(x, y),
+                                             before_click=before_click, verify_account=verify_account,
+                                             confirm_later=pending,
+                                             focus_first=recent_ctrader_has_position(
+                                                 getattr(main, "handle", None), expected))
                     else:
-                        reader = None
-                        if context is None:  # read-back uses the open 方案's bindings
-                            port = DemoUiBrokerPort(self.automation, self.log)
-                            reader = (lambda p=platform, r=role, port=port:
-                                      port.snapshot_positions(p, r, allow_pending_orders=True))
+                        # Both precheck and readback belong to this plan's
+                        # account, including a plan that is not on screen.
+                        from types import SimpleNamespace
+                        automation = SimpleNamespace(config=(context or self).store.data,
+                                                     windows=self.windows, emergency=self.emergency)
+                        port = DemoUiBrokerPort(automation, self.log)
+                        reader = (lambda p=platform, r=role, port=port, main=main:
+                                  port.snapshot_positions(p, r, _window=main, allow_pending_orders=True))
                         text = close_mt5(
                             self.windows, main, points, process_id_for_window,
                             self.emergency, lambda x, y: pyautogui.click(x, y), pyautogui.press,
-                            read_positions=reader)
+                            read_positions=reader, before_click=before_click, confirm_later=pending)
                 except EmergencyStopped:
+                    for done_label, done_text, done_confirm in later:
+                        # pressed before the stop: never silently left out
+                        results.append(f"{done_label} " + (
+                            "已按平倉，但因緊急停止沒有確認，請到平台核對。" if done_confirm is not None
+                            else done_text))
                     results.append(f"{label}：已緊急停止，沒有繼續。")
                     self.signals.close_both_result.emit("\n".join(results))
                     raise
                 except Exception as exc:
                     text = f"{platform}：沒有完成——{exc}"
-                results.append(f"{label} {text}")
-                self.log(f"兩邊平倉：{label} {text}")
+                    pending = []
+                later.append((label, text, pending[0] if pending else None))
+        for label, text, confirm in later:
+            if confirm is not None:
+                try:
+                    text = confirm()
+                except Exception as exc:
+                    text = f"已按平倉，但沒辦法確認——{exc}，請到平台核對。"
+            results.append(f"{label} {text}")
+            self.log(f"兩邊平倉：{label} {text}")
+            for alias in getattr(self, "_close_account_aliases", {}).get(label, []):
+                results.append(f"{alias} {text}（共用帳戶，同一執行結果）")
         self.signals.close_both_result.emit("\n".join(results))
 
     def _show_close_both_result(self, text: str) -> None:
-        QMessageBox.information(self, "兩邊平倉結果", text + "\n\n請到兩個平台核對持倉。")
+        from .close_both import format_close_results, close_result_status
+        single = getattr(self, "_close_both_sides_shown", 2) == 1
+        rest = getattr(self, "_close_both_rest", False)
+        self._close_both_rest = False
+        title = "休市前平倉結果" if rest else "平倉結果" if single else "兩邊平倉結果"
+        closed_profiles = list(dict.fromkeys(
+            line.rsplit("｜", 1)[0] if "｜" in line else self.profiles.active_name
+            for line in text.splitlines() if close_result_status(line) == "closed"))
+        if closed_profiles:
+            # Set ownership BEFORE opening the result dialog: its nested event
+            # loop can deliver a background position check immediately.
+            self._close_both_at = time.monotonic()
+            self._close_both_result_profiles = closed_profiles
+            self._close_both_balance_profiles = closed_profiles
+            captured = getattr(self, "_close_both_target_tickets", None)
+            roles = getattr(self, "_close_both_target_roles", None)
+            closed_sides = {
+                (line.rsplit("｜", 1)[0] if "｜" in line else self.profiles.active_name,
+                 "internal" if line.rsplit("｜", 1)[-1].startswith("場內") else "external")
+                for line in text.splitlines() if close_result_status(line) == "closed"}
+            self._close_both_closed_tickets = (None if captured is None else
+                {key for key in captured if key[0] in closed_profiles
+                 and (roles is None or (key[0], roles.get(key)) in closed_sides)})
+        self._register_manual_closes(text, rest)
+        from .close_both import compact_close_results
+        full = format_close_results(text, self.profiles.active_name)
+        body = compact_close_results(text, self.profiles.active_name)
+        self._push_trade_message(title, full)
+        self._close_both_phone = False
+        from_side = getattr(self, "_close_both_from_side", False) is True
+        self._close_both_from_side = False
+        cards = self.__dict__.get('_close_followups', {})
+        batch = dict(title=title, body=body, rest=rest, side=from_side,
+                     profiles=closed_profiles, updates={},
+                     ids={cards[n]['close_id'] for n in closed_profiles
+                          if n in cards and cards[n].get('close_id')})
+        self._close_result_batch = batch
+        if closed_profiles:
+            body += "\n\n餘額與每日盈虧更新中…"
+            self._close_both_balance_tries = 20
+            QTimer.singleShot(0, self, self._balance_after_close_both)
+        from .close_both import close_result_status as _status
+        review = any(_status(line) == "review" for line in text.splitlines() if line.strip())
+        if rest or review:
+            # 休市平倉, or anything to check (still a position, no window…):
+            # a box that stays until confirmed, and the phone is told too.
+            self._show_close_result_box(batch, body)
+        else:
+            self._publish_balance_note('phone', title+'\n'+body, duration=6000)
+            self._show_close_result_toast(batch, title+'\n'+body)
+
+    def _balance_after_close_both(self) -> None:
+        if not self.can_update():
+            self._close_both_balance_tries = getattr(self, "_close_both_balance_tries", 0) - 1
+            if self._close_both_balance_tries > 0:      # the close task is ending
+                QTimer.singleShot(500, self, self._balance_after_close_both)
+            else:
+                profiles = getattr(self, "_close_both_balance_profiles", None) or [self.profiles.active_name]
+                self._close_both_balance_profiles = None
+                self._after_close_notice("平倉後餘額尚未更新",
+                    "程式仍在忙，本次沒有自動讀取並更新餘額。\n"
+                    + "請切換至「" + "、".join(profiles) + "」手動讀取並更新。")
+            return
+        profiles = getattr(self, "_close_both_balance_profiles", None) or [self.profiles.active_name]
+        self._close_both_balance_profiles = None
+        for name in profiles:
+            if name == self.profiles.active_name:
+                self._after_close_outcome = None
+                self._after_close_update("一鍵平倉完成")
+            else:
+                self._after_close_background(name, None)
 
     def fill_both(self) -> None:
         self._side_fill_active = False
         self._launch_fill(("internal", "external"))
 
+    # ----- 其他裝置: countdown entry on the one real side -----
+    ENTRY_COUNTDOWN_DEFAULT = 15
+
+    def entry_countdown_seconds(self) -> int:
+        try:
+            value = int(self.store.data.get("ui", {}).get(
+                "entry_countdown_seconds", self.ENTRY_COUNTDOWN_DEFAULT))
+        except (TypeError, ValueError):
+            value = self.ENTRY_COUNTDOWN_DEFAULT
+        return max(1, min(60, value))
+
+    def _phone_started_fill(self) -> bool:
+        remote = getattr(self, "remote_controller", None)
+        active = getattr(remote, "active", None)
+        return bool(isinstance(active, dict) and active.get("action") == "fill_both")
+
+    # Seconds before zero the final fresh form / button checks start, so the
+    # one click itself lands at zero (the checks take ~0.3-1 s).
+    ENTRY_CLICK_LEAD = 2.0
+
+    def _other_side_mt5_terminal(self, role: str) -> str:
+        """The MT5 bound to this 方案's other side (read-only window lookup),
+        so the 比價 compares with that broker; "" = any open MT5, as before."""
+        other = "external" if role == "internal" else "internal"
+        try:
+            from .mt5_native_readonly import terminal_path_for_window
+            main = _bound_broker_main(self, "MT5", other, display_only=True)
+            return str(terminal_path_for_window(main))
+        except Exception:
+            return ""
+
+    def _single_entry_task(self, request: dict) -> None:
+        """Worker: checks (repeat / existing position / account) BEFORE the
+        form is touched, fill, countdown in the top hint (like calibration;
+        ESC, right-click or the phone's stop cancel), click at zero."""
+        if not self._entry_sl_ready():
+            raise AutomationError("下一筆預期 SL 尚未準備完成，請先讀取並確認交易數值。")
+        role, platform = request["role"], request["platform"]
+        side = "場內" if role == "internal" else "場外"
+        item = self._require_instruction()
+        journal = AutoEntryJournal(APP_DIR / "demo_auto_entry_journal.json")
+        port = DemoUiBrokerPort(self.automation, self.log)
+        flow = AutoEntryWorkflow(
+            port, journal, self.emergency.guard, self.log,
+            timing_store=getattr(self, "phase_timing_store", None),
+        )
+        profile = self.profiles.active_name
+        sheet_url = str(self.store.data["sheet"].get("spreadsheet_url", "")).strip()
+        # 「測試」 re-uses the same values on purpose: no repeat stop there.
+        prepared = flow.prepare_single(item, role, platform, profile, sheet_url,
+                                       allow_repeat=is_test_profile(profile))
+        # Display only: MT5's gold quote at the click, to see how far it is
+        # from this platform's fill (read-only, in its own process).
+        # Both use this 方案's own MT5 of the other side (the 場外 broker),
+        # not whichever MT5 happens to be open first.
+        from .price_gap import PriceGapSampler
+        mt5_terminal = self._other_side_mt5_terminal(role) if "MT5" not in platform.upper() else ""
+        sampler = (PriceGapSampler(item.symbol, terminal=mt5_terminal)
+                   if "MT5" not in platform.upper() else None)
+        clicked = {}
+        self.automation.fill(platform, role, item)
+        fill_progress.notify("form_" + role)
+        # Right away (not only near zero): read the filled form back AND find
+        # the real send button (calibration, Place order / red-blue key), so
+        # any problem is reported at 填入, before the countdown - never at zero.
+        values = item.internal if role == "internal" else item.external
+        direction = item.internal_direction if role == "internal" else item.external_direction
+        port.submit_once(platform, role, direction, values.lot, None, dry_run=True)
+        seconds = float(request.get("seconds") or 0)
+        hint = self.signals.operation_hint_text.emit
+        stop = self.emergency.event
+        before_click = None
+        if seconds > 0:
+            phone = bool(request.get("phone"))
+            server = getattr(getattr(self, "remote_controller", None), "server", None)
+            if phone:
+                # Started from the phone: start counting only once its PiP
+                # (opened by the 填入兩邊 tap) is up, so it is not rushed.
+                waited = time.monotonic() + 60
+                while not getattr(server, "pip_active", False):
+                    hint("等手機開好子母畫面再開始倒數｜按 ESC 或右鍵取消")
+                    if stop.wait(0.1):
+                        self.emergency.guard()
+                    if time.monotonic() > waited:
+                        raise AutomationError("手機子母畫面 60 秒內沒有開好，已取消，未送單。")
+            deadline = time.monotonic() + seconds
+            self.entry_countdown_phone = phone
+            self.entry_countdown_deadline = deadline
+
+            def show(remaining: float) -> None:
+                hint(f"倒數進場｜{remaining:.1f} 秒後按{side}進場；按 ESC 或右鍵取消")
+
+            try:
+                while deadline - time.monotonic() > self.ENTRY_CLICK_LEAD:
+                    show(deadline - time.monotonic())
+                    if stop.wait(0.1):
+                        self.emergency.guard()
+
+                def before_click() -> None:
+                    # Fresh checks are done: wait out the last moment, click at zero.
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            clicked["t"] = time.time()
+                            return
+                        show(remaining)
+                        if stop.wait(min(0.1, remaining)):
+                            self.emergency.guard()
+
+                pos = flow.run_single(item, role, platform, profile, sheet_url,
+                                      prepared=prepared, before_click=before_click)
+            finally:
+                self.entry_countdown_deadline = None
+                self.entry_countdown_phone = False
+        else:
+            extra = ({"before_click": lambda: clicked.__setitem__("t", time.time())}
+                     if sampler is not None else {})
+            pos = flow.run_single(item, role, platform, profile, sheet_url, prepared=prepared, **extra)
+        gap = None
+        if sampler is not None:
+            from .price_gap import gap_result
+            direction = item.internal_direction if role == "internal" else item.external_direction
+            when = clicked.get("t", time.time())
+            gap = gap_result(direction, pos.entry_price, sampler.nearest(when),
+                             sampler.around(when))
+            sampler.stop()
+        # An index: the two brokers' price gap at this fill (gold: None).
+        from .products import index_quote_offset
+        offset = index_quote_offset(item.symbol, gap["gap"] if gap else None, pos.entry_price)
+        if offset is not None:
+            self.automation.__dict__.setdefault("index_offsets", {})[
+                str(item.symbol).upper()] = (offset, time.time())
+        result = dict(role=role, platform=platform,
+                      _repeat_expected_sl=dict(profile=profile,sheet_url=sheet_url,context=self._expected_sl_repeat_signature(profile,sheet_url,item),
+                                               points=str(item.expected_sl_points)) if item.expected_sl_points is not None else None,
+                      entry=item.format_price(pos.entry_price),
+                      entry_value=pos.entry_price, phone=request.get("phone", False),
+                      internal_direction=item.internal_direction,
+                      other_device=request.get("other_device", True))
+        if role == "internal":
+            # The 場外 prices to type on the other device: in that broker's
+            # own prices (an index is quoted differently there) when the gap
+            # was measured on this 方案's own 場外 MT5 and it is a real
+            # account (a demo bound only to read prices, e.g. IC for
+            # Lark_50k_真金, is not the broker the other device trades on).
+            real_external = bool(mt5_terminal and gap
+                                 and "demo" not in str(gap.get("server", "")).lower())
+            base = (pos.entry_price + offset if offset is not None and real_external
+                    else pos.entry_price)
+            sl, tp = item.estimated_prices(
+                item.external_direction, item.external, base)
+            result.update(sl=item.format_price(sl), tp=item.format_price(tp))
+        if "MT5" not in platform.upper():
+            # 目前持倉 for this one side: priced from MT5 (read-only), lines
+            # pushed out by the sheet's 止盈少打 / 止損多打.
+            from .single_live import display_contract, make_target, sheet_extras
+            side_values = item.internal if role == "internal" else item.external
+            direction = item.internal_direction if role == "internal" else item.external_direction
+            sl_price, tp_price = item.estimated_prices(direction, side_values, pos.entry_price)
+            contract = display_contract(item.symbol, item, role)
+            if contract is not None:
+                result["single_target"] = make_target(
+                    profile=profile, role=role, platform=platform, ticket=pos.ticket,
+                    direction=direction, entry=pos.entry_price, sl_price=sl_price, tp_price=tp_price,
+                    lot=side_values.lot, contract=contract,
+                    sl_points=side_values.sl_points,
+                    tp_points=side_values.tp_points, extras=sheet_extras(item),
+                    offset=offset)
+                result["single_target"]["mt5_terminal"] = mt5_terminal
+            result["symbol"] = item.symbol
+        if sampler is not None:
+            from .price_gap import gap_line, record
+            result["price_gap"] = gap_line(gap)
+            if offset is not None:
+                result["price_gap"] += "\n指數兩家報價本來就不同：目前持倉與到價提醒已扣掉這個差"
+                if role == "internal":
+                    result["price_gap"] += (
+                        "；場外止盈／止損已換成這個 MT5 的價格" if real_external else
+                        "；比價的 MT5 是模擬帳戶，場外止盈／止損仍照場內成交價算")
+            self.log(f"{side}{platform} 成交 {pos.entry_price}；{result['price_gap']}")
+            try:
+                multiplier = getattr(item, "point_multiplier", None)
+                record(APP_DIR / "price_gap_log.jsonl", {
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S"), "platform": platform,
+                    # 方案 / 商品 / 點數倍數: an index gap ÷ 倍數 = gold points.
+                    "profile": profile, "product": str(item.symbol),
+                    "multiplier": str(multiplier) if multiplier else "",
+                    "direction": direction, "fill": pos.entry_price,
+                    **({k: gap[k] for k in ("side", "quote", "gap", "symbol", "server",
+                                            "low", "high", "samples")} if gap else {}),
+                    "error": sampler.error})
+            except OSError as exc:
+                self.log(f"比價紀錄沒存到：{exc}")
+        self.signals.single_entry_done.emit(result)
+
+    def _copy_rows_dialog(self, title: str, message: str, rows):
+        """Same look as 查看止盈/損: tap a value to copy it, a short note below."""
+        dialog = ThemedDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        dialog.setProperty("phoneDialog", True)
+        layout = QGridLayout(dialog)
+        layout.setHorizontalSpacing(14)
+        layout.setVerticalSpacing(10)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.addWidget(QLabel(message), 0, 0, 1, 2)
+
+        def copy(text: str) -> None:
+            QApplication.clipboard().setText(text)
+            flash_toast(dialog, f"已複製 {text}")
+
+        for row, (label, value) in enumerate(rows, start=1):
+            cell = QPushButton(value)
+            cell.setProperty("phoneCopyText", str(value))
+            cell.setProperty("phoneCopyLabel", label)
+            cell.setObjectName("slTpCopyValue")
+            cell.setCursor(Qt.PointingHandCursor)
+            cell.setToolTip("點一下複製")
+            cell.setMinimumWidth(160)
+            cell.clicked.connect(lambda checked=False, text=value: copy(text))
+            layout.addWidget(QLabel(label), row, 0)
+            layout.addWidget(cell, row, 1)
+        close_button = QPushButton("關閉")
+        close_button.setProperty("phoneDismiss", True)
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button, len(rows) + 1, 1)
+        layout.setRowMinimumHeight(len(rows) + 2, 30)
+        return dialog
+
+    def _show_single_entry_done(self, result: dict) -> None:
+        self._remember_successful_expected_sl(dict(result, success=True))
+        target = result.get("single_target")
+        profile = (target or {}).get("profile") or self.profiles.active_name
+        role = result.get("role")
+        if role in ("internal", "external"):
+            direction = ("BUY" if (target or {}).get("long") else "SELL") if target else None
+            other = "其他裝置" if result.get("other_device", True) else "—"
+            sheet = self._sheet_internal_balance() if profile == self.profiles.active_name else None
+            self._record_trade_entry(dict(
+                profile=profile,
+                internal_dir=direction if role == "internal" else other,
+                external_dir=direction if role == "external" else other,
+                balance_before=money(sheet) if sheet is not None else ""))
+        single = getattr(self, "single_live", None)
+        if target and single is not None:
+            self.__dict__.setdefault("_close_followups", {}).pop(target.get("profile"), None)
+            single.add(target, result.get("symbol", ""))
+            self._on_live_raw(getattr(self, "_live_raw_mt5", None))   # a new position: shown first
+        self._show_single_entry_done_notice(result)
+
+    def _show_single_entry_done_notice(self, result: dict) -> None:
+        """Entry finished on the real side. Started from the phone: also a
+        phone notification; from the computer: this dialog. With 無 on the
+        other side there is nothing to set up elsewhere: the same 開倉結果
+        notice as a two-side entry, for the one side only."""
+        if not result.get("other_device", True):
+            side = "場內" if result["role"] == "internal" else "場外"
+            protection = "場內止盈止損" if result["role"] == "internal" else "場外 SL／TP"
+            title = f"{side}開倉已確認"
+            message = "\n".join([
+                f"{side}（{result.get('platform', '')}）：已確認進場",
+                f"{side}成交價：{result['entry']}",
+                f"{protection}：已核對",
+            ] + ([result["price_gap"]] if result.get("price_gap") else []))
+            if result.get("phone"):
+                self._push_trade_message(title, message)
+            else:
+                self.log(f"{title}：{message}".replace("\n", "；"))
+            self._show_auto_entry_result({"title": title, "message": message, "success": True,
+                                          "single_confirmed_role": None, "fit": True})
+            return
+        if result["role"] == "internal":
+            self._last_other_device_entry = result.get("entry_value")
+            self._last_other_device_source = (
+                f"電腦從 {result.get('platform', '')} 讀到的成交價（{time.strftime('%H:%M')}）")
+            if result.get("phone"):
+                self._push_trade_message(
+                    "場內已進場",
+                    f"場內已進場 {result['entry']}。場外請在別的裝置設定："
+                    f"止損價 {result['sl']}，止盈價 {result['tp']}")
+            dialog = self._copy_rows_dialog(
+                "場內已進場",
+                f"場內已進場 {result['entry']}\n"
+                "場外請在別的裝置設定（點一下複製；關掉後在「查看止盈/損」還找得到）：",
+                [("止損價", result["sl"]), ("止盈價", result["tp"])],
+            )
+        else:
+            self._last_single_external = (result.get("entry_value"),
+                                          result.get("internal_direction", ""))
+            if result.get("phone"):
+                self._push_trade_message(
+                    "場外已進場",
+                    f"場外已進場 {result['entry']}。請輸入場內進場價，讓電腦調整場外止損／止盈。")
+            self._open_entry_price_prompt(
+                "場外已進場", f"場外已進場 {result['entry']}。\n輸入你在別的裝置的場內進場價：",
+                phone=result.get("phone", False))
+            return
+        dialog.setStyleSheet(DIALOG_THEME)
+        dialog.install_chrome()
+        self._single_entry_dialog = dialog
+        dialog.open()
+
+    def _phone_started_action(self, action: str) -> bool:
+        remote = getattr(self, "remote_controller", None)
+        active = getattr(remote, "active", None)
+        return bool(isinstance(active, dict) and active.get("action") == action)
+
+    def _open_entry_price_prompt(self, title: str, message: str, *, phone: bool = False) -> None:
+        """Ask for the 場內 entry price typed on another device, then adjust
+        the 場外 SL/TP from it (then 「場外已調整」)."""
+        dialog = ThemedDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        dialog.setProperty("phoneDialog", True)
+        layout = QGridLayout(dialog)
+        layout.addWidget(QLabel(message), 0, 0, 1, 2)
+        result = dict(phone=phone)
+        price = QLineEdit()
+        price.setPlaceholderText("例：3511.98")
+        price.setProperty("phoneInput", True)  # can be typed on the phone too
+        apply_button = QPushButton("依此調整場外")
+        layout.addWidget(price, 1, 0)
+        layout.addWidget(apply_button, 1, 1)
+
+        def apply() -> None:
+            try:
+                value = Decimal(price.text().replace(",", "").strip())
+            except InvalidOperation:
+                QMessageBox.warning(dialog, "場內進場價", "請輸入有效數字。")
+                return
+            if value <= 0:
+                QMessageBox.warning(dialog, "場內進場價", "進場價必須大於 0。")
+                return
+            self._other_device_sync = dict(entry=value, phone=result.get("phone", False),
+                                           profile=self.profiles.active_name)
+            dialog.accept()
+            self.sync_external_sl_tp_with_entry_price(value)
+
+        apply_button.clicked.connect(apply)
+        dialog.setStyleSheet(DIALOG_THEME)
+        dialog.install_chrome()
+        self._single_entry_dialog = dialog
+        dialog.open()
+
+    def _note_entry_spread(self, profile, line) -> None:
+        """其他裝置進場: the 點差 is known once 場外 is synced; it joins
+        that 方案's 持倉中 row in 交易紀錄."""
+        history = getattr(self, "close_history", None)
+        text = line.split("：", 1)[-1].split("，", 1)[0]
+        entry = history.open_entry(profile) if history is not None and profile else None
+        if not entry:
+            return
+        try:
+            history.upsert(dict(close_id=entry, entry_spread=text))
+            view = getattr(self, "close_history_view", None)
+            if view is not None and view.isVisible():
+                view.refresh()
+        except (ValueError, OSError) as exc:
+            self.log(f"交易紀錄沒有寫入點差：{exc}")
+
+    def _other_device_sync_finished(self, outcome) -> None:
+        pending = getattr(self, "_other_device_sync", None)
+        if (not pending or not isinstance(outcome, dict)
+                or outcome.get("name") != "同步到場外"):
+            return
+        self._other_device_sync = None
+        if outcome.get("status") != "completed":
+            return
+        body = f"場外止損／止盈已依場內進場價 {pending['entry']} 調整好。"
+        external = getattr(self, "_last_single_external", None)
+        if external and external[0] is not None:
+            from .entry_status_report import entry_spread_line
+            spread = entry_spread_line({"leg_fills": {
+                "internal": {"price": pending["entry"], "direction": external[1]},
+                "external": {"price": external[0]},
+            }})
+            if spread:
+                body += "\n" + spread
+                self._note_entry_spread(pending.get("profile"), spread)
+        if pending.get("phone"):
+            self._push_trade_message("場外已調整", body)
+        QMessageBox.information(self, "場外已調整", body)
+
     def _preflight_duplicate_entry(
         self, internal_platform: str, external_platform: str,
         item: TradeInstruction, *, sync_sl_tp: bool, draw_tv: bool,
-        draw_internal: bool, fast_pair: bool,
+        draw_internal: bool, fast_pair: bool, approved_refresh=None,
     ):
         """Check exact journal repeats before touching either order form."""
         self.emergency.guard()
@@ -5268,9 +10003,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self.store.data["sheet"].get("spreadsheet_url","")
         ).strip()
         try:
-            return flow.preflight_duplicate_entry(
-                item,internal_platform,external_platform,profile_name,sheet_url
-            )
+            accounts = flow.preflight_duplicate_entry(
+                item, internal_platform, external_platform, profile_name, sheet_url,
+                **({"approved_refresh": approved_refresh} if approved_refresh is not None else {}))
+            if approved_refresh is not None:
+                return accounts, approved_refresh if flow.last_key == approved_refresh[0] else None
+            return accounts
         except DuplicateEntryDecisionRequired as exc:
             exc.request={
                 "item":item,"profile_name":profile_name,"sheet_url":sheet_url,
@@ -5293,12 +10031,28 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         authorized_reentry_id: str = "",
         duplicate_confirmation: tuple[str,str,str,str] | None = None,
         manual_reconciliation_confirmed: bool = False,
+        refreshed_confirmation=None,
     ) -> None:
         """Fill both sides first; start guarded entry only after readback."""
+        if not self._entry_sl_ready():
+            raise AutomationError("下一筆 SL 尚未準備完成，未填寫或送單。")
         item = self._require_instruction()
+        if (auto_entry_requested and not test_scenario and not authorized_reentry_id
+                and duplicate_confirmation is None
+                and refreshed_confirmation is None
+                and is_test_profile(getattr(getattr(self, "profiles", None), "active_name", ""))):
+            # 「測試」 方案 re-uses the same values on purpose: no 「已有上次
+            # 進場紀錄」 stop - each attempt gets its own journal key. The
+            # account / existing-position checks still run.
+            authorized_reentry_id = f"test-{time.time_ns()}"
         duplicate_preflight=getattr(self,"_preflight_duplicate_entry",None)
         prechecked_accounts=None
-        if (auto_entry_requested and not test_scenario
+        if refreshed_confirmation is not None:
+            prechecked_accounts, duplicate_confirmation = duplicate_preflight(
+                internal_platform, external_platform, item,
+                sync_sl_tp=sync_sl_tp, draw_tv=draw_tv, draw_internal=draw_internal,
+                fast_pair=fast_pair, approved_refresh=refreshed_confirmation)
+        elif (auto_entry_requested and not test_scenario
             and duplicate_confirmation is None and not authorized_reentry_id
             and callable(duplicate_preflight)):
             prechecked_accounts=duplicate_preflight(
@@ -5307,16 +10061,25 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 draw_internal=draw_internal,fast_pair=fast_pair,
             )
         fill_started=time.perf_counter()
-        timed_call(
-            "填入場內",self.automation.fill,internal_platform,"internal",item,
-            platform=internal_platform,role="internal",
-        )
-        fill_progress.notify("form_internal")
-        after_internal=time.perf_counter()
-        timed_call(
-            "填入場外",self.automation.fill,external_platform,"external",item,
-            platform=external_platform,role="external",
-        )
+        self._refill_offer=False
+        try:
+            timed_call(
+                "填入場內",self.automation.fill,internal_platform,"internal",item,
+                platform=internal_platform,role="internal",
+            )
+            fill_progress.notify("form_internal")
+            after_internal=time.perf_counter()
+            timed_call(
+                "填入場外",self.automation.fill,external_platform,"external",item,
+                platform=external_platform,role="external",
+            )
+        except EmergencyStopped:
+            raise
+        except Exception:
+            # Only the forms were being filled - nothing was sent yet, so
+            # the error box may offer 「再填入兩邊一次」.
+            self._refill_offer=True
+            raise
         fill_progress.notify("form_external")
         after_external=time.perf_counter()
         emit_log=getattr(self,"log",None)
@@ -5430,11 +10193,29 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     "測試延遲超過 15 秒，已停止自動補進。\n"
                     "請選擇平掉場內或補進場外；操作前會重新核對持倉。"
                 )
+            # Platforms this fill switched to the right product: one more line.
+            switched = dict(getattr(self.automation, "switched_products", None) or {})
+            if isinstance(getattr(self.automation, "switched_products", None), dict):
+                self.automation.switched_products.clear()
+            from .automation import switched_products_line
+            switched_line = switched_products_line(
+                switched, {"internal": internal_platform, "external": external_platform})
+            if success and switched_line:
+                report["message"] = (str(report.get("message") or "").rstrip("\n")
+                                     + "\n" + switched_line)
+            if success and not test_scenario:
+                from .entry_status_report import entry_spread
+                report["_trade_entry"] = dict(
+                    profile=profile_name, internal_dir=item.internal_direction,
+                    external_dir=item.external_direction, spread=entry_spread(entry),
+                    balance_before=(money(item.internal_balance)
+                                    if getattr(item, "internal_balance", None) is not None else ""))
             if (
                 success and not test_scenario
                 and item.expected_sl_points is not None
             ):
                 report["_repeat_expected_sl"] = {
+                    "profile": profile_name, "sheet_url": sheet_url,
                     "context": self._expected_sl_repeat_signature(
                         profile_name, sheet_url, item
                     ),
@@ -5560,6 +10341,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                         item.expected_sl_points is not None
                     ):
                         report["_repeat_expected_sl"]={
+                            "profile": profile_name, "sheet_url": sheet_url,
                             "context":self._expected_sl_repeat_signature(
                                 profile_name,sheet_url,item
                             ),
@@ -5693,6 +10475,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
     def sync_external_sl_tp(self) -> None:
         internal_platform = self.internal_platform.currentText()
         external_platform = self.external_platform.currentText()
+        if internal_platform == SIDE_OTHER and external_platform in PLATFORMS:
+            # The computer cannot read a price on another device: ask for it.
+            self._open_entry_price_prompt(
+                "同步 SL/TP", "場內是其他裝置。輸入你在別的裝置的場內進場價：",
+                phone=self._phone_started_action("sync"))
+            return
 
         def task() -> None:
             item = self._require_instruction()
@@ -5738,13 +10526,58 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.draw_tradingview()
 
     def update_trade_direction(self) -> None:
-        value = "多" if self.internal_direction_input.currentData() == "BUY" else "空"
+        direction = str(self.internal_direction_input.currentData())
+        from .operation_state import busy, only_reading
+        if busy(self) and only_reading(self):
+            # 切方案／重新讀取中：先記住，讀完再寫（表上已是這個方向就不寫）。
+            self._pending_direction = (self._trade_settings_context(), direction)
+            self.log(f"已先選{'買入' if direction == 'BUY' else '賣出'}，試算表讀完後寫回並讀回確認。")
+            return
+        self._pending_direction = None
+        value = "多" if direction == "BUY" else "空"
         self._write_trade_parameter_values({"direction": value}, "場內多空")
+
+    def _apply_pending_direction(self) -> bool:
+        """Write the 方向 picked while the sheet was being read, once that
+        read is done: nothing when the sheet already has it, else the normal
+        verified write (C4 + read back). True when a write was started."""
+        pending = getattr(self, "_pending_direction", None)
+        if pending is None:
+            return False
+        context, direction = pending
+        if context != self._trade_settings_context():
+            self._pending_direction = None   # another 方案 now: never carried over
+            return False
+        phase = getattr(getattr(self, "_sheet_balance_sync_manager", None), "phase", None)
+        if (self._active_tasks or self._parameter_write_active or self._parameter_write_pending
+                or self._trade_settings_busy or self._update_in_progress
+                or self._fill_waiting_for_sheet or self._next_sl_busy()
+                or phase not in (None, "ready")):
+            return False
+        self._pending_direction = None
+        if self.instruction is not None and direction == self.instruction.sheet_direction:
+            self.log("剛才選的場內方向與試算表相同，不需寫回。")
+            return False
+        with QSignalBlocker(self.internal_direction_input):
+            self.internal_direction_input.setCurrentIndex(0 if direction == "BUY" else 1)
+        # During a sync the 餘額 check still follows this write (phase "ready").
+        self._write_trade_parameter_values({"direction": "多" if direction == "BUY" else "空"}, "場內多空",
+                                           **({"recheck": context} if phase == "ready" else {}))
+        return True
 
     def update_trade_parameter(self, key: str | None = None) -> None:
         self.update_all_trade_parameters()
 
     def update_all_trade_parameters(self) -> None:
+        if self._next_sl_busy():
+            QMessageBox.information(self, "正在準備下一筆 SL", "準備完成後即可手動更新，本次尚未寫入。")
+            return
+        # A deliberate custom update owns these values, even if an earlier
+        # automatic platform read is still returning in the background.
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        if manager is not None and manager.busy and not getattr(self, "_auto_parameter_update", False):
+            manager.drop_held()      # this update reads back and tells its own
+            manager.finish()
         values: dict[str, object] = {}
         labels: list[str] = []
         current_direction = str(self.internal_direction_input.currentData())
@@ -5818,6 +10651,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 return
             self._parameter_write_pending = True
             self._parameter_write_pending_signature = signature
+            # Remember whether the queued update is the automatic one (after a
+            # TP/SL close): it must not count as a hand update when it runs.
+            self._parameter_pending_auto = getattr(self, "_auto_parameter_update", False)
             self.log("交易參數正在更新中，已排入下一次更新。")
             return
         if signature == self._parameter_write_last_signature:
@@ -5825,6 +10661,16 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self._notify_no_parameter_changes()
             return
         self._write_trade_parameter_values(values, "、".join(labels))
+
+    def _retry_parameter_write(self) -> None:
+        """Run the queued update with the same automatic / by-hand origin."""
+        auto = getattr(self, "_parameter_pending_auto", False)
+        self._parameter_pending_auto = False
+        self._auto_parameter_update = auto
+        try:
+            self.update_all_trade_parameters()
+        finally:
+            self._auto_parameter_update = False
 
     def _parameter_write_signature(
         self, values: dict[str, object]
@@ -5835,6 +10681,20 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.log("交易參數沒有新的修改，略過更新。")
         self.statusBar().showMessage("交易參數沒有新的修改，略過更新。", 3500)
 
+    def _cash_values_from_flag(self, values) -> bool:
+        """True when the 場內餘額 / 每日獲利虧損 being written are the ones the
+        flag (or a balance read) filled in - not typed by the user."""
+        cash = {key: values[key] for key in ("internal_balance", "daily_pnl") if key in values}
+        if not cash:
+            return False
+        ready = {"internal_balance": getattr(self, "_balance_ready_body", None),
+                 "daily_pnl": getattr(self, "_pnl_ready_text", None)}
+        for key, value in cash.items():
+            filled = decimal_value(ready[key]) if ready[key] is not None else None
+            if filled is None or decimal_value(value) != filled:
+                return False
+        return True
+
     def _write_trade_parameter_values(
         self,
         values: dict[str, object],
@@ -5842,6 +10702,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         *,
         busy: bool = True,
         reset_inputs: bool = True,
+        recheck=None,
     ) -> None:
         if getattr(self, "_trade_settings_busy", False):
             QMessageBox.information(self, "正在更新設定", "設定更新完成後，請再調整數值。")
@@ -5849,6 +10710,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         source_row = self.instruction.source_row if self.instruction else None
         values = self._dedupe_same_sheet_targets(values)
         signature = self._parameter_write_signature(values)
+        by_hand = not getattr(self, "_auto_parameter_update", False)
+        from_flag = self._cash_values_from_flag(values)
 
         def task() -> None:
             previous_values = self.reader.read_field_values(
@@ -5869,7 +10732,13 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 if actual != str(expected).strip() and not (
                         decimal_value(actual) is not None and decimal_value(actual) == decimal_value(expected)):
                     raise ValidationError("更新結果尚未確認，請重新讀取；本次未自動還原數值。")
-            warning_values = self.reader.read_a1_values(
+            if by_hand and any(
+                    not _same_sheet_value(previous_values.get(field_targets[field], ""), expected)
+                    for field, expected in values.items()):
+                self.signals.parameters_changed.emit()  # 「訂單已結束」 card rule
+            # The full read below checks A20 / E12 itself: read them here
+            # only when that read is skipped (another write follows).
+            warning_values = {} if not self._parameter_write_pending else self.reader.read_a1_values(
                 self.store.data["sheet"],
                 ["A20", "E12"],
             )
@@ -5887,7 +10756,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self._record_daily_pnl_history(old_value, values["daily_pnl"])
             if not self._parameter_write_pending:
                 try:
-                    self._read_sheet_task(retries=0)
+                    self._read_sheet_task(retries=0, **({"recheck": recheck} if recheck else {}))
                 except ValidationError as exc:
                     if reset_inputs and hasattr(exc, "display_values"):
                         self.signals.parameter_inputs_reset.emit(list(values))
@@ -5896,6 +10765,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 self.signals.parameter_inputs_reset.emit(list(values))
             if busy:
                 self._parameter_write_last_signature = signature
+            self.signals.parameters_written.emit({
+                "values": dict(values), "by_hand": by_hand, "from_flag": from_flag,
+                "previous": {field: previous_values.get(field_targets[field], "")
+                             for field in values}})
 
         if busy:
             self._parameter_write_active = True
@@ -6016,11 +10889,17 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         try:
             item = self._require_instruction()
             raw_entry = self.parameter_inputs["internal_entry_price"].text().replace(",", "").strip()
+            computer_entry = getattr(self, "_last_other_device_entry", None)
             if raw_entry:
                 entry_price = Decimal(raw_entry)
                 self._queue_internal_entry_price_write(entry_price)
+                source = "主畫面／試算表"
+            elif computer_entry is not None:
+                entry_price = computer_entry
+                source = getattr(self, "_last_other_device_source", "") or "電腦讀到的成交價"
             else:
                 entry_price = item.internal_entry_price
+                source = "主畫面／試算表"
             if entry_price is None:
                 QMessageBox.warning(
                     self,
@@ -6044,42 +10923,98 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
         dialog = ThemedDialog(self)
         dialog.setWindowTitle("場內外止盈止損")
-        dialog.resize(560, 220)
+        dialog.setProperty("phoneDialog", True)
+        dialog.setProperty("phonePriceGrid", True)
+        dialog.setProperty("phonePriceSummary", f"場內進場價：{item.format_price(entry_price)}\n{source}")
+        dialog.setProperty("noticeText", f"場內進場價：{item.format_price(entry_price)}\n" + source + "\n"
+            + f"場內止盈：{item.format_price(internal_tp)}　場內止損：{item.format_price(internal_sl)}\n"
+            + f"場外止盈：{item.format_price(external_tp)}　場外止損：{item.format_price(external_sl)}")
+        dialog.resize(520, 0)
         layout = QGridLayout(dialog)
         layout.setHorizontalSpacing(14)
         layout.setVerticalSpacing(10)
         layout.setContentsMargins(18, 18, 18, 18)
-        layout.addWidget(QLabel(""), 0, 0)
-        layout.addWidget(QLabel("場內"), 0, 1, alignment=Qt.AlignCenter)
-        layout.addWidget(QLabel("場外"), 0, 2, alignment=Qt.AlignCenter)
+        # 場內進場價 and where it came from: one quiet line.
+        entry_row = QFrame(dialog)
+        entry_row.setObjectName("slTpEntryBox")
+        entry_row.setStyleSheet(
+            "QFrame#slTpEntryBox { border: 0; border-bottom: 1px solid #2c2c35; }"
+            " QFrame#slTpEntryBox QLabel { background: transparent; border: 0; }")
+        entry_layout = QHBoxLayout(entry_row)
+        entry_layout.setContentsMargins(2, 0, 2, 8)
+        entry_caption = QLabel("場內進場價")
+        entry_caption.setStyleSheet("color: #9a93ab;")
+        entry_layout.addWidget(entry_caption)
+        entry_value = QLabel(item.format_price(entry_price))
+        entry_value.setObjectName("slTpEntryValue")
+        entry_value.setStyleSheet("font-size: 14px; font-weight: 600; color: #e8e6ef;")
+        entry_layout.addWidget(entry_value)
+        entry_layout.addStretch(1)
+        source_label = QLabel(source)
+        source_label.setObjectName("slTpEntrySource")
+        source_label.setStyleSheet("color: #9a93ab; font-size: 11px;")
+        entry_layout.addWidget(source_label)
+        layout.addWidget(entry_row, 0, 0, 1, 3)
+        layout.addWidget(QLabel("場內"), 1, 1, alignment=Qt.AlignCenter)
+        layout.addWidget(QLabel("場外"), 1, 2, alignment=Qt.AlignCenter)
+
+        def copy(text: str) -> None:
+            QApplication.clipboard().setText(text)
+            flash_toast(dialog, f"已複製 {text}")
+
         rows = [
             ("止盈", internal_tp, external_tp),
             ("止損", internal_sl, external_sl),
         ]
-        for row, (label, internal_value, external_value) in enumerate(rows, start=1):
-            internal_text = item.format_price(internal_value)
-            external_text = item.format_price(external_value)
+        for row, (label, internal_value, external_value) in enumerate(rows, start=2):
             layout.addWidget(QLabel(label), row, 0)
-            layout.addWidget(self._copyable_value_widget(internal_text), row, 1)
-            layout.addWidget(self._copyable_value_widget(external_text), row, 2)
+            for column, value in ((1, internal_value), (2, external_value)):
+                text = item.format_price(value)
+                cell = QPushButton(text)
+                cell.setProperty("phoneCopyText", text)
+                cell.setProperty("phoneCopyLabel", label)
+                cell.setProperty("phoneCopyRole", "internal" if column == 1 else "external")
+                cell.setObjectName("slTpCopyValue")
+                cell.setCursor(Qt.PointingHandCursor)
+                cell.setToolTip("點一下複製")
+                cell.setMinimumWidth(140)
+                cell.clicked.connect(lambda checked=False, value=text: copy(value))
+                layout.addWidget(cell, row, column)
         sync_button = QPushButton("同步到場外")
-        draw_button = QPushButton("繪製 TradingView 部位")
-        draw_button.clicked.connect(
-            lambda checked=False, value=entry_price: (
-                dialog.accept(),
-                self.draw_tradingview_with_entry_price(value),
-            )
-        )
+        sync_button.setObjectName("slTpSyncButton")
+        sync_button.setMinimumHeight(40)
+        sync_button.setStyleSheet(
+            "QPushButton#slTpSyncButton { background: #4a2f96; border: 1px solid #8a6fe0;"
+            " border-radius: 8px; color: #ffffff; font-size: 14px; font-weight: 600; }"
+            " QPushButton#slTpSyncButton:hover { background: #5a3aae; }")
         sync_button.clicked.connect(
             lambda checked=False, value=entry_price: (
                 dialog.accept(),
                 self.sync_external_sl_tp_with_entry_price(value),
             )
         )
-        layout.addWidget(draw_button, len(rows) + 1, 1)
-        layout.addWidget(sync_button, len(rows) + 1, 2)
+        bottom = len(rows) + 2
+        if TRADINGVIEW_ENABLED:
+            draw_button = QPushButton("繪製 TradingView 部位")
+            draw_button.clicked.connect(
+                lambda checked=False, value=entry_price: (
+                    dialog.accept(),
+                    self.draw_tradingview_with_entry_price(value),
+                )
+            )
+            layout.addWidget(draw_button, bottom, 0, 1, 3)
+            bottom += 1
+        layout.addWidget(sync_button, bottom, 0, 1, 3)
+        bottom += 1
+        close_button = QPushButton("關閉")
+        close_button.setProperty("phoneDismiss", True)
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button, bottom, 0, 1, 3)
+        # room under the button for the floating 「已複製」
+        layout.setRowMinimumHeight(bottom + 1, 30)
         dialog.setStyleSheet(DIALOG_THEME)
         dialog.install_chrome()
+        self._sl_tp_view_dialog = dialog
         dialog.exec()
 
     def _queue_internal_entry_price_write(self, entry_price: Decimal) -> None:
@@ -6115,6 +11050,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         value_input.setReadOnly(True)
         value_input.setMinimumWidth(120)
         copy_button = QPushButton("複製")
+        copy_button.setProperty("phoneCopyText", str(value))
         copy_button.setFixedWidth(58)
         copy_button.clicked.connect(
             lambda checked=False, text=value: QApplication.clipboard().setText(text)
@@ -6139,6 +11075,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.log(f"已寫回場內實際進場價到試算表 {target}。")
 
     def _require_instruction(self) -> TradeInstruction:
+        if getattr(self, "_sheet_read_pending", False):
+            raise AutomationError("正在讀取試算表，請等待本次讀取完成後再操作。")
         if self._balance_warning_active():
             raise AutomationError("請確認並修改場內餘額，更新成功後再操作。")
         if getattr(self, "_trade_settings_busy", False):
@@ -6244,7 +11182,9 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
 
     def open_rest_close_settings(self) -> None:
         """Preference only; does not schedule or execute any close."""
+        self._show_rest_settings_dot(False)  # seen
         RestCloseSettingsDialog(self).exec()
+        self._refresh_random_tpsl()          # range saved: re-apply; still unconfirmed: dot again
 
     def _confirm_rest_close_enable(self) -> bool:
         box = QMessageBox(self)
@@ -6285,8 +11225,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._calibration_dialog_active = True
         self.hide()
         try:
-            CalibrationDialog(self, platform).exec()
+            dialog = CalibrationDialog(self, platform)
+            self._calibration_window = dialog     # closed if the 方案 is switched
+            dialog.exec()
         finally:
+            self._calibration_window = None
             self._calibration_dialog_active = False
             if was_minimized:
                 self.showMinimized()
@@ -6324,7 +11267,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         layout = QVBoxLayout(dialog)
         current_label = QLabel(
             f"平台：{platform}｜{role_text}\n"
-            f"目前綁定：{current or '尚未綁定'}", dialog
+            f"目前綁定：{self._binding_text(platform, role, current)}", dialog
         )
         current_label.setObjectName("windowBindingCurrentLabel")
         current_label.setWordWrap(True)
@@ -6332,7 +11275,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         layout.addWidget(current_label)
         outcome = QLabel(
             "確認目前綁定後，可在此更改。"
-            "按下更改後，3 秒內切換到要綁定的交易平台視窗（不用移動滑鼠）。",dialog
+            "按下更改後畫面會先收起來，請點一下要綁定的交易平台視窗；"
+            "按 ESC 或右鍵取消。",dialog
         )
         outcome.setWordWrap(True)
         outcome.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -6366,18 +11310,15 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 dialog.setWindowFlag(Qt.WindowStaysOnTopHint, False)
                 dialog.show()
             change.setEnabled(False)
-            outcome.setText(
-                "等待擷取：請在 3 秒內將目標交易平台切到最前景。"
-                "擷取期間不會下單。"
-            )
+            outcome.setText("等待點選：請點一下要綁定的交易平台視窗。擷取期間不會下單。")
+            # Out of the way: main window (by the operation) and this panel
+            # both hide, so the broker window can simply be clicked.
+            dialog.hide()
             origin_profile = self.profiles.active_name
             def task() -> None:
                 try:
-                    self.log(f"準備綁定{role_text} {platform}：3 秒後擷取最前景視窗，無須移動滑鼠。")
-                    for count in (3,2,1):
-                        self.log(f"綁定{role_text} {platform}：{count}")
-                        time.sleep(1)
-                        self.emergency.guard()
+                    self.log(f"準備綁定{role_text} {platform}：請點一下要綁定的視窗。")
+                    target = self._wait_for_clicked_window(role_text, platform)
                     if self.profiles.active_name != origin_profile:
                         raise AutomationError("方案已切換，請重新開啟綁定。")
                     selected = (
@@ -6386,7 +11327,6 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                     )
                     if selected != platform:
                         raise AutomationError("平台已變更，請重新開啟綁定。")
-                    target = self.windows.foreground_top_level_window()
                     # Qt/dialog itself or an unrelated program is NOT an
                     # eligible target. Do not silently bind the wrong HWND.
                     target_pid = process_id_for_window(
@@ -6432,7 +11372,10 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                         if previous_account:
                             raise AutomationError("無法確認新視窗帳號，原綁定已保留。")
                         account_message = "；帳號位置未校準"
-                    self._save_bound_window(platform,role,pattern)
+                    launch, launch_note = self._launch_for_binding(
+                        platform, role, target_pid)
+                    account_message += launch_note
+                    self._save_bound_window(platform,role,pattern,launch=launch)
                     if account_number is not None:
                         self._save_bound_account(platform,role,account_number)
                     self.signals.window_binding_result.emit({
@@ -6445,17 +11388,53 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                         f"已更改{role_text} {platform} 視窗："
                         f"{before_pattern or '未綁定'} → {pattern}"
                     )
+                except EmergencyStopped:
+                    self.signals.window_binding_result.emit({
+                        "role":role,"platform":platform,
+                        "ok":False,"old":before_pattern,"message":"已取消，原綁定不變。",
+                    })
+                    self.log(f"{role_text} {platform} 綁定已取消，原綁定不變。")
+                    return
                 except Exception as exc:
                     self.signals.window_binding_result.emit({
                         "role":role,"platform":platform,
                         "ok":False,"old":before_pattern,"message":str(exc),
                     })
                     self.log(f"{role_text} {platform} 綁定未完成：{exc}")
-            self._start(f"綁定{role_text}視窗",task,hide_during=False)
+            self._start(f"綁定{role_text}視窗",task,hide_during=True,restore_after=True)
         change.clicked.connect(begin)
         dialog.show()
         dialog.raise_()
         return True
+
+    BIND_CLICK_TIMEOUT = 60
+
+    def _wait_for_clicked_window(self, role_text: str, platform: str):
+        """Worker: wait (read-only) for the user's left click on a window,
+        then take that foreground window. ESC / right-click cancel; the
+        click itself goes through to the broker as usual."""
+        from .mouse_guard import PhysicalMouseGuard
+        self.signals.operation_hint_text.emit(
+            f"綁定{role_text}視窗｜請點一下要綁定的 {platform} 視窗｜按 ESC 或右鍵取消")
+        own = os.getpid()
+        deadline = time.monotonic() + self.BIND_CLICK_TIMEOUT
+        with PhysicalMouseGuard(self.emergency, maximum_seconds=self.BIND_CLICK_TIMEOUT + 5,
+                                suppress_physical_mouse=False):
+            was_down = _left_button_down()
+            while time.monotonic() < deadline:
+                self.emergency.guard()
+                down = _left_button_down()
+                if was_down and not down:
+                    time.sleep(0.2)          # let Windows bring that window forward
+                    try:
+                        target = self.windows.foreground_top_level_window()
+                    except AutomationError:
+                        target = None
+                    if target is not None and process_id_for_window(target.handle) != own:
+                        return target
+                was_down = down
+                time.sleep(0.03)
+        raise AutomationError(f"{self.BIND_CLICK_TIMEOUT} 秒內沒有點選交易平台視窗，原綁定不變。")
 
     def _on_window_binding_result(self, result: dict) -> None:
         """UI-thread receipt in the SAME panel; no separate success popup."""
@@ -6485,18 +11464,18 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             current_label = dialog.findChild(QLabel,"windowBindingCurrentLabel")
             current_label.setText(
                 f"平台：{platform}｜{'場內' if role=='internal' else '場外'}\n"
-                f"目前綁定：{result['new']}"
+                f"目前綁定：{self._binding_text(platform, role, result['new'])}"
             )
             outcome.setText(
                 f"✓ 已更改完成\n"
                 f"原本：{result['old'] or '未綁定'}\n"
-                f"現在：{result['new']}\n"
+                f"現在：{self._binding_text(platform, role, result['new'])}\n"
                 f"擷取視窗：{result['title']}{result.get('note','')}"
             )
         else:
-            outcome.setText(
-                f"未更改原本的綁定。原因：{result.get('message','未知錯誤')}"
-            )
+            message = result.get("message", "未知錯誤")
+            outcome.setText(message if message.startswith("已取消")
+                            else f"未更改原本的綁定。原因：{message}")
         # Give the user an immediate visible receipt even when the broker
         # window has foreground focus. Raising a normal QDialog is not
         # sufficient on Windows: make only this finished receipt topmost,
@@ -6520,6 +11499,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             self._refresh_calibration_badges()
             self.log("設定已儲存。")
 
+    def _show_sheet_title(self, value) -> None:
+        name, title = value
+        button = getattr(self, "sheet_url_button", None)
+        if button is not None and name == self.profiles.active_name and title:
+            button.setToolTip(str(title))
+
     def open_sheet_url(self) -> None:
         url = str(self.store.data["sheet"].get("spreadsheet_url", "")).strip()
         if not url:
@@ -6528,7 +11513,691 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         webbrowser.open(url)
         self.log("已開啟表格網址。")
 
-    def open_help(self) -> None:
+    # ---- 開啟平台 ------------------------------------------------------------
+    PLATFORM_LAUNCH_GAP = 1        # seconds between two programs
+    PLATFORM_LOGIN_WAIT = 45       # seconds per 方案 to wait for the account (cTrader starts slowly)
+    PLATFORM_CHECK_EVERY = 0.5     # seconds between two account checks
+    PLATFORM_BALANCE_WAIT = 15     # at least this long to read 場內餘額 after login
+    _platform_launch_lock = threading.Lock()
+
+    def _launch_jobs(self, names):
+        """([(方案, role, platform, launch, account)], [方案 場內/場外 without launch])."""
+        jobs, missing = [], []
+        active = self.profiles.active_name
+        for name in names:
+            try:
+                if name == active:
+                    config = self.store.data
+                    kinds = {r: getattr(self, r + "_platform").currentText()
+                             for r in ("internal", "external")}
+                else:
+                    config = self.profiles.load_profile(name)
+                    ui = config.get("ui", {})
+                    kinds = {r: ui.get(r + "_platform", "") for r in ("internal", "external")}
+            except Exception:
+                continue
+            for role, platform in kinds.items():
+                if platform not in PLATFORMS:
+                    continue            # 無 / 其他裝置 / not chosen
+                settings = config.get("platforms", {}).get(platform, {})
+                launch = (settings.get("launch") or {}).get(role)
+                side = "場內" if role == "internal" else "場外"
+                if not launch:
+                    missing.append(f"{name} {side}")
+                    continue
+                account = str((settings.get("account_number") or {}).get(role, "") or "")
+                jobs.append((name, role, platform, dict(launch), account))
+        return jobs, missing
+
+    def _refresh_open_platforms_menu(self) -> None:
+        _, missing = self._launch_jobs([self.profiles.active_name])
+        self.open_current_platforms_action.setText(
+            "開啟目前方案的平台" + ("（需重新綁定）" if missing else ""))
+
+    def _show_platform_launch_progress(self, value) -> None:
+        """「平台開啟中（1/5）.」→「..」→「...」 every 0.5 s while the opened
+        platforms are still logging in; n = windows that showed their account."""
+        timer = getattr(self, "_launch_progress_timer", None)
+        if value is None:
+            if timer is not None:
+                timer.stop()
+            self._launch_progress = None
+            return
+        self._launch_progress = dict(value, dots=getattr(self, "_launch_progress", None)
+                                     and self._launch_progress.get("dots", 0) or 0)
+        if timer is None:
+            timer = self._launch_progress_timer = QTimer(self)
+            timer.setInterval(500)
+            timer.timeout.connect(self._tick_platform_launch_progress)
+        if not timer.isActive():
+            timer.start()
+        self._tick_platform_launch_progress()
+
+    def _tick_platform_launch_progress(self) -> None:
+        value = getattr(self, "_launch_progress", None)
+        if not value:
+            return
+        value["dots"] = value.get("dots", 0) % 3 + 1
+        # Fixed width: the missing dots are blanks as wide as a dot, so the
+        # centred line does not move left and right.
+        text = (f"平台開啟中（{value['done']}/{value['total']}）"
+                + "." * value["dots"] + "\u2008" * (3 - value["dots"]))
+        if value["lines"]:
+            text += "；" + "；".join(value["lines"])
+        flash_toast(self, text, 1500, logged=True)   # the final 快訊 is logged
+
+    def _show_platform_launch_note(self, text: str, phone_ms: int = 4000) -> None:
+        self._flash_with_phone(text, 4000, logged=True, phone_ms=phone_ms)
+        self.log(text.replace("\n", "、"))
+
+    def open_platforms(self, every: bool) -> None:
+        """Start the bound cTrader / MT5 programs that are not running yet.
+        Only starts programs; never clicks, fills or trades."""
+        names = list(self.profiles.names()) if every else [self.profiles.active_name]
+        self._open_platform_names(names)
+
+    def _open_platform_names(self, names, only=None) -> None:
+        """only: {"方案 的 平台", ...} to open just those (None = all)."""
+        if self._active_tasks:
+            # A fill / close is using the platform windows: open afterwards.
+            with self._update_lock:
+                if self._active_tasks:
+                    self._platform_after_task = list(dict.fromkeys(
+                        list(getattr(self, "_platform_after_task", None) or []) + list(names)))
+                    task = getattr(self, "_active_task_name", "") or "操作平台"
+                    self._show_platform_launch_note(f"正在{task}，完成後將自動開啟平台")
+                    return
+        with self._platform_launch_lock:
+            if getattr(self, "_launching_platforms", False):
+                jobs, _missing = self._launch_jobs(names)
+                busy = getattr(self, "_platform_keys_in_progress", set())
+                if all(platform_launch.key(job[3]) in busy for job in jobs):
+                    self._show_platform_launch_note("平台正在開啟中")
+                    return
+                # Other platforms: open them right after (a program that is
+                # running by then is skipped, never opened twice).
+                self._platform_launch_queue = list(
+                    getattr(self, "_platform_launch_queue", [])) + list(names)
+                self._show_platform_launch_note("平台正在開啟中，其他平台會接著開啟")
+                return
+        jobs, missing = self._launch_jobs(names)
+        if only is not None:
+            jobs = [job for job in jobs if f"{job[0]} 的 {job[2]}" in only]
+        if not jobs:
+            self._show_platform_launch_note(
+                ("還沒記住要開哪個平台，請重新綁定：" + "、".join(missing)) if missing
+                else "沒有要開的平台")
+            return
+        self._launching_platforms = True
+        # The window the user is in now: put it back in front if a new
+        # platform window jumps over it (Windows lets new programs do that).
+        front = platform_launch.foreground_window()
+        threading.Thread(target=self._open_platforms_task, args=(jobs, missing, front),
+                         daemon=True).start()
+
+    def _open_platforms_task(self, jobs, missing, front=0) -> None:
+        note = self.signals.platform_launch_note.emit
+        behind = None
+        try:
+            running = platform_launch.running()
+            unique, seen = [], set()
+            for job in jobs:                      # one program opened once
+                key = platform_launch.key(job[3])
+                if key not in seen:
+                    seen.add(key)
+                    unique.append((key, job))
+            busy = getattr(self, "_platform_keys_in_progress", set())
+            todo = [(key, job) for key, job in unique if key not in running and key not in busy]
+            # Every cTrader first (it loads slowly), then the MT5s.
+            todo.sort(key=lambda item: "MT5" in item[1][2].upper())
+            if not todo:
+                text = ("平台正在開啟中" if any(key in busy for key, _ in unique)
+                        else f"{len(unique)} 個平台都已開啟")
+                note(text + (f"；需重新綁定：{'、'.join(missing)}" if missing else ""))
+                return
+            self._platform_keys_in_progress = busy | {key for key, _ in todo}
+            self._keep_on_top_while_opening(True)
+            # cTrader windows (start-up picture too) go behind everything
+            # the moment they appear, until the account check is done.
+            behind = (platform_launch.BehindWhileOpening().start()
+                      if QApplication.platformName() != "offscreen" else None)
+            opened, failed = [], []
+            for index, (key, job) in enumerate(todo):
+                if index:
+                    time.sleep(self.PLATFORM_LAUNCH_GAP)
+                name, role, platform, launch, _account = job
+                try:
+                    platform_launch.start(launch)
+                    opened.append((key, job))
+                except Exception:
+                    failed.append(f"{name} 的 {platform}")
+                    self._platform_keys_in_progress.discard(key)
+            parts = []
+            if opened:
+                parts.append("正在開啟：" + self._by_profile((j[0], j[2]) for _, j in opened))
+            if failed:
+                parts.append("找不到程式，請重新綁定：" + "、".join(failed))
+            if missing:
+                parts.append("需重新綁定：" + "、".join(missing))
+            note("；".join(parts))
+            # Programs are started: the next 開啟平台 (or the queued one) may
+            # run while the (read-only) account check below is still waiting.
+            self._finish_platform_launch()
+            if opened:
+                before = {pid for pids in running.values() for pid in pids}
+                self._check_opened_accounts(opened, note, front, before)
+        except Exception as exc:
+            note(f"開啟平台失敗：{exc}")
+        finally:
+            if behind is not None:
+                behind.stop()
+            self._keep_on_top_while_opening(False)
+            self._finish_platform_launch()
+            for key, _job in locals().get("todo", []) or []:
+                getattr(self, "_platform_keys_in_progress", set()).discard(key)
+
+    @staticmethod
+    def _by_profile(pairs) -> str:
+        """[(方案, 平台)] -> 「甲 cTrader、MT5；乙 MT5」: one 方案 per line in 快訊."""
+        grouped = {}
+        for name, platform in pairs:
+            grouped.setdefault(name, [])
+            if platform not in grouped[name]:
+                grouped[name].append(platform)
+        return "\n".join(f"{name} {'、'.join(items)}" for name, items in grouped.items())
+
+    def _keep_on_top_while_opening(self, on: bool) -> None:
+        """While platforms start and are checked, 對沖小幫手 stays above them
+        (Win32 topmost: no window re-creation). Afterwards it goes back to
+        the user's 「保持最上層」 choice."""
+        if QApplication.platformName() == "offscreen":
+            return
+        try:
+            import ctypes
+            keep = on or bool(getattr(self, "always_on_top", None) and self.always_on_top.isChecked())
+            ctypes.windll.user32.SetWindowPos(
+                int(self.winId()), -1 if keep else -2, 0, 0, 0, 0,     # TOPMOST / NOTOPMOST
+                0x0001 | 0x0002 | 0x0010)                             # NOSIZE|NOMOVE|NOACTIVATE
+        except Exception:
+            pass
+
+    def _finish_platform_launch(self) -> None:
+        with self._platform_launch_lock:
+            if not getattr(self, "_launching_platforms", False):
+                return
+            self._launching_platforms = False
+            queued = list(getattr(self, "_platform_launch_queue", []))
+            self._platform_launch_queue = []
+        if queued:
+            self.signals.platform_launch_queued.emit(list(dict.fromkeys(queued)))
+
+    def _opened_account(self, key, platform) -> str:
+        """Account shown by a window of this program now ("" = not yet)."""
+        pids = set(platform_launch.running().get(key, []))
+        shown = getattr(self, "_opened_windows", None)
+        if shown is None:
+            shown = self._opened_windows = {}
+        for window in self.windows.list_windows():
+            if process_id_for_window(window.handle) not in pids:
+                continue
+            title = str(window.title or "")
+            if "MT5" in platform.upper():
+                match = re.match(r"\s*(\d+)\s*[-–]", title)
+                if match:
+                    shown[key] = window.handle
+                    return match.group(1)
+            elif re.match(CTRADER_MAIN_TITLE, title, re.IGNORECASE):
+                try:
+                    account = str(WindowController._inspect_ctrader_account(window) or "")
+                except Exception:
+                    continue
+                if account:
+                    shown[key] = window.handle
+                return account
+        return ""
+
+    # Opened platforms go full screen: the user calibrates them full screen,
+    # and a smaller window broke the order-window / tick-box checks.
+    PLATFORM_FULL_SCREEN = True
+
+    def _show_opened_full_screen(self, key, guard) -> None:
+        """Opened platform: full screen, then the user's window back on top."""
+        hwnd = (getattr(self, "_opened_windows", None) or {}).pop(key, 0)
+        if not self.PLATFORM_FULL_SCREEN or not platform_launch.maximize(hwnd):
+            return
+        guard["done"].add(hwnd)
+        if guard.get("front") and not guard.get("stopped"):
+            platform_launch.bring_back(guard["front"], hwnd)
+
+    def _profile_config(self, name: str) -> dict:
+        if name == self.profiles.active_name:
+            return copy.deepcopy(self.store.data)
+        return self.profiles.load_profile(name)
+
+    def _profile_sheet_cash(self, sheet: dict):
+        """(列, 場內餘額, 每日獲利/虧損) of a 方案's sheet, for writing those
+        two cells. A sheet verdict (已達到獲利目標 / 每日最大虧損, ...) makes
+        the trade values invalid, but the two cells are still read: writing
+        the new day's values is what clears it. Seen 2026-12-10: the 方案 that
+        hit its target the day before was not updated after 開啟平台 and had
+        to be read by hand. Background thread."""
+        for attempt in range(3):
+            try:
+                item = self.reader.read(sheet)
+                return item.source_row, item.internal_balance, item.daily_pnl
+            except ValidationError as exc:
+                if attempt < 2:
+                    time.sleep(0.7)        # formulas may still be updating
+                    continue
+                shown = getattr(exc, "display_values", None)
+                row = getattr(exc, "source_row", None)
+                if shown is None or row is None:
+                    raise
+                return (row, decimal_value(shown.get("internal_balance", "")),
+                        decimal_value(shown.get("daily_pnl", "")))
+
+    def _write_profile_balance(self, name: str, value: Decimal):
+        """Write 場內餘額 to that 方案's own sheet and read it back.
+        Returns (written, 每日獲利/虧損, 場內餘額 before); written False =
+        the sheet already shows it."""
+        sheet = copy.deepcopy(self._profile_config(name)["sheet"])
+        row, old, pnl = self._profile_sheet_cash(sheet)
+        if old is not None and abs(Decimal(str(old)) - value) < Decimal("0.01"):
+            return False, pnl, old
+        values = {"internal_balance": format(value, "f")}
+        targets = self.reader.write_field_values(sheet, values, source_row=row)
+        readback = self.reader.read_field_values(sheet, list(values), source_row=row)
+        actual = str(readback.get(targets["internal_balance"], "")).strip()
+        if decimal_value(actual) != decimal_value(values["internal_balance"]):
+            raise ValidationError(f"寫回後讀到「{actual}」，跟 {value} 不一樣")
+        return True, pnl, old
+
+    def _read_opened_balances(self, ready, deadline) -> None:
+        """Opened 場內 platforms on the bound account: read each balance
+        (read-only on the platform), write it to that 方案's sheet when it
+        changed. Keeps trying until the wait is over."""
+        deadline = max(deadline, time.monotonic() + self.PLATFORM_BALANCE_WAIT)
+        todo, values = dict(ready), {}
+        while todo:
+            for name, platform in list(todo.items()):
+                try:
+                    config = self._profile_config(name)
+                    value = self._read_profile_balance(name, config, platform)
+                    values[name] = Decimal(str(value)).quantize(Decimal("0.01"))
+                    del todo[name]
+                except Exception:
+                    pass
+            if not todo or time.monotonic() >= deadline:
+                break
+            time.sleep(self.PLATFORM_CHECK_EVERY)
+        results = []
+        for name, value in values.items():
+            item = {"profile": name, "value": str(value)}
+            if TEST_PROFILE_NAME in name:
+                item["kind"] = "test"           # 名字有「測試」: read only, never written
+            elif name == self.profiles.active_name:
+                item["kind"] = "active"         # main thread: the normal fill + 更新
+            else:
+                try:
+                    written, pnl, old = self._write_profile_balance(name, value)
+                    item["kind"] = "written" if written else "same"
+                    if pnl is not None:
+                        item["pnl"] = str(pnl)
+                    if old is not None:
+                        item["last"] = str(old)
+                except Exception as exc:
+                    item.update(kind="error", error=str(exc)[:200])
+            results.append(item)
+        self.signals.platform_balances_read.emit({"results": results, "unread": list(todo)})
+
+    @staticmethod
+    def _platform_balance_lines(results, unread):
+        lines = []
+        for item in results:
+            name, value = item["profile"], money(Decimal(item["value"]))
+            kind = item.get("kind")
+            if kind == "confirmed":
+                lines.append(f"{name}：{value}（已更新並讀回確認）")
+            elif kind == "written":
+                lines.append(f"{name}：{value}（已更新到試算表）")
+            elif kind == "same":
+                lines.append(f"{name}：{value}（跟試算表一樣）")
+            elif kind == "test":
+                lines.append(f"{name}：{value}（測試方案，不寫回）")
+            elif kind == "active":
+                same = item.get("last") is not None and Decimal(item["last"]) == Decimal(item["value"])
+                lines.append(f"{name}：{value}" + ("（跟試算表一樣）" if same else "（已讀取，更新結果待確認）"))
+            else:
+                lines.append(f"⚠ {name}：{value}（寫回失敗，請手動更新：{item.get('error', '')}）")
+        lines += [f"{name}：讀不到，請自己按讀取" for name in unread]
+        return lines
+
+    def _platform_balances_done(self, payload) -> None:
+        """All opened 方案 read: update the current one, record today's
+        初始餘額 where it is clear, and show ONE notice with every value; it
+        only asks when a balance differs from the sheet's last one."""
+        results, unread = payload.get("results", []), payload.get("unread", [])
+        active = self.profiles.active_name
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        reuse = manager is not None and manager.busy and manager.context == self._trade_settings_context()
+        for item in results:
+            if item.get("kind") == "active" and item["profile"] == active:
+                last = self._sheet_internal_balance()   # before this update
+                if last is not None:
+                    item["last"] = str(last)
+                item["pnl"] = str(self._current_daily_pnl())
+        lines = self._platform_balance_lines(results, unread)
+        for item in results:
+            if item.get("kind") == "active" and item["profile"] == active:
+                if not reuse:
+                    self._update_balance_after_open(Decimal(item["value"]))
+        clear, differ = self._day_start_offers(results)
+        chosen = {}
+        if differ:
+            pick = self._ask_overnight_batch(lines, differ)
+            for name, value, last in differ:
+                if pick == "last":
+                    chosen[name] = (last, value)
+                elif pick == "value":
+                    chosen[name] = (value, value)
+        if differ:
+            self.log("開啟平台後讀到的場內餘額：" + "；".join(lines))
+        for name, start, value in clear:
+            chosen.setdefault(name, (start, value))
+        batch = {"lines": lines, "results": copy.deepcopy(results), "unread": unread,
+                 "errors": [r["profile"] for r in results if r.get("kind") == "error"],
+                 "pending": set(), "profile": active,
+                 "sheet": self.store.data["sheet"].get("spreadsheet_url", ""),
+                 "recorded": list(chosen), "choice_pending": bool(differ and pick not in ("last", "value")),
+                 "started": time.monotonic()}
+        self._platform_preparation = batch
+        for name, (start, value) in chosen.items():
+            try:
+                self._record_day_start(name, start)
+                if name != active and value is not None:
+                    batch["pending"].add(name)
+                if not (reuse and name == active):
+                    self._start_pnl_after_day_start(name, start, value)
+            except Exception as exc:
+                batch["pending"].discard(name)
+                batch["errors"].append(name)
+                self.log(f"方案「{name}」的初始餘額沒有記錄：{exc}")
+        if reuse:
+            sample = next((r for r in results if r.get("kind") == "active" and r["profile"] == active), None)
+            if sample is not None:
+                manager.use_platform_sample(sample["value"], batch["choice_pending"])
+            elif active in unread:
+                manager.finish("平台餘額尚未讀取完成，請先確認後再重新讀取。")
+            # else: the current 方案's platform was open already, not part of
+            # this opening - its own sync reads the balance itself.
+        self._finish_platform_preparation(batch)
+
+    def _platform_pnl_readback_done(self, payload) -> None:
+        batch, name, success = payload
+        if batch is not None:
+            batch["pending"].discard(name)
+            if not success:
+                batch["errors"].append(name)
+
+    def _finish_platform_preparation(self, batch) -> None:
+        if getattr(self, "_platform_preparation", None) is not batch:
+            return
+        waiting = (batch["pending"] or self._active_tasks or self._parameter_write_active
+                   or self._parameter_write_pending or self._trade_settings_busy
+                   or getattr(self, "_sheet_read_pending", False)
+                   or getattr(getattr(self, "_sheet_balance_sync_manager", None), "active", False))
+        if waiting and time.monotonic() - batch["started"] < 120:
+            QTimer.singleShot(250, self, lambda: self._finish_platform_preparation(batch))
+            return
+        same_profile = (batch["profile"] == self.profiles.active_name
+                        and batch["sheet"] == self.store.data["sheet"].get("spreadsheet_url", ""))
+        draft = same_profile and (getattr(self, "_balance_button_state", "") == "ready"
+                                  or getattr(self, "_day_start_button_state", "") == "ready")
+        results = copy.deepcopy(batch.get("results", []))
+        for item in results:
+            if item.get("kind") == "active" and same_profile and item["profile"] == self.profiles.active_name and not waiting:
+                actual = self._sheet_internal_balance()
+                if actual is not None and decimal_value(actual) == decimal_value(item["value"]):
+                    item["kind"] = "confirmed"
+        unconfirmed = any(item.get("kind") == "active" for item in results)
+        incomplete = bool(waiting or unconfirmed or batch["unread"] or batch["errors"] or batch["choice_pending"])
+        if incomplete:
+            title, status = "啟動準備尚待確認", "平台開啟與餘額處理結果如下，未完成的項目請先處理。"
+        elif draft:
+            title, status = "平台與餘額讀取完成", "每日獲利／虧損已計算，請按餘額旁的打勾寫回後再開始使用。"
+        elif not same_profile:
+            title, status = "平台與餘額處理完成", "目前方案已切換；切回原方案時會重新讀取並確認交易狀態。"
+        elif self._balance_warning_active() or self.instruction is None:
+            title, status = "平台與餘額讀取完成", "交易資料尚需確認，目前不能進場；請查看畫面提示。"
+        else:
+            title, status = "啟動準備完成", "平台已開啟，場內餘額與每日獲利／虧損已確認，可以開始使用。"
+        lines = self._platform_balance_lines(results, batch["unread"]) if results else list(batch["lines"])
+        for name in dict.fromkeys(batch["errors"]):
+            lines.append(f"⚠ {name}：更新未完成，請切換至該方案確認。")
+        if waiting:
+            lines.append("部分更新仍未確認完成，請核對後再操作。")
+        text = "；".join([title, status, "開啟平台後讀到的場內餘額：", *lines])
+        if batch["recorded"]:
+            text += "；已記今天初始餘額：" + "、".join(batch["recorded"])
+        self._show_platform_launch_note(text, phone_ms=6000)
+        self._platform_preparation = None
+
+    def _ask_overnight_batch(self, lines, differ):
+        """"last" / "value" / None (closed without choosing)."""
+        diff_lines = [f"{name}：讀到 {value:,.2f}，試算表上次 {last:,.2f}（差 {value - last:+,.2f}）"
+                      for name, value, last in differ]
+        box = QMessageBox(self)
+        box.setWindowTitle("今天的初始餘額")
+        box.setIcon(QMessageBox.Question)
+        box.setText("開啟平台後讀到的場內餘額：\n" + "\n".join(lines) + "\n\n"
+                    "這些方案跟試算表上次的場內餘額不一樣，可能有隔夜單在休市後平倉：\n"
+                    + "\n".join(diff_lines) + "\n\n今天的初始餘額要用哪個？")
+        use_last = box.addButton("用試算表上次的餘額（差額算今天盈虧）", QMessageBox.AcceptRole)
+        use_value = box.addButton("用讀到的餘額", QMessageBox.RejectRole)
+        box.setDefaultButton(use_last)
+        box.exec()
+        clicked = box.clickedButton()
+        return "last" if clicked is use_last else "value" if clicked is use_value else None
+
+    def _day_start_offers(self, results):
+        """For read 方案 (not 測試) without today's 初始餘額:
+        clear  = [(方案, 初始餘額, 場內餘額)] recorded without asking
+                 (同試算表上次的餘額, or 每日獲利/虧損 already changed today);
+        differ = [(方案, 場內餘額, 試算表上次的餘額)] to ask about."""
+        clear, differ = [], []
+        for item in results:
+            name = item["profile"]
+            if item.get("kind") == "test":
+                continue
+            try:
+                if self._day_start_record_of(name) is not None:
+                    continue
+                active = name == self.profiles.active_name
+                config = None if active else self.profiles.load_profile(name)
+                changed = self._day_marked("pnl_changed_day", config)
+            except Exception:
+                continue                        # 方案 cannot be loaded: do not ask
+            value = Decimal(item["value"]).quantize(Decimal("0.01"))
+            if changed:
+                pnl = decimal_value(item.get("pnl"))
+                if pnl is not None:             # cannot work it out: do not guess
+                    clear.append((name, value - pnl.quantize(Decimal("0.01")), None))
+                continue
+            last = decimal_value(item.get("last"))
+            if last is None or abs(last - value) < Decimal("0.01"):
+                clear.append((name, value, value))
+            else:
+                differ.append((name, value, last.quantize(Decimal("0.01"))))
+        return clear, differ
+
+    def _start_pnl_after_day_start(self, name, start, value) -> None:
+        """After recording 初始餘額: 每日獲利/虧損 = 場內餘額 − 初始餘額 (0 when
+        they are the same). Current 方案: filled with a check (press it to
+        write); another 方案: written to its own sheet in the background.
+        value None = 每日獲利/虧損 already counts today: left as it is."""
+        if value is None:
+            return
+        if name == self.profiles.active_name:
+            self._fill_pnl_from_day_start(value)
+            return
+        pnl = format((Decimal(str(value)) - Decimal(str(start))).quantize(Decimal("0.01")), "f")
+        threading.Thread(target=self._write_profile_pnl,
+                         args=(name, pnl, getattr(self, "_platform_preparation", None)), daemon=True).start()
+
+    def _write_profile_pnl(self, name, pnl, preparation=None) -> None:
+        success = False
+        try:
+            sheet = copy.deepcopy(self.profiles.load_profile(name)["sheet"])
+            row = self._profile_sheet_cash(sheet)[0]
+            values = {"daily_pnl": pnl}
+            targets = self.reader.write_field_values(sheet, values, source_row=row)
+            readback = self.reader.read_field_values(sheet, list(values), source_row=row)
+            actual = str(readback.get(targets["daily_pnl"], "")).strip()
+            if decimal_value(actual) != decimal_value(pnl):
+                raise ValidationError(f"寫回後讀到「{actual}」")
+            self.log(f"方案「{name}」的每日獲利/虧損已寫回 {pnl} 並讀回確認。")
+            success = True
+        except Exception as exc:
+            self.signals.platform_launch_note.emit(
+                f"⚠ 方案「{name}」的每日獲利/虧損沒有寫回（{exc}），請切到它手動更新")
+        finally:
+            self.signals.platform_pnl_readback.emit((preparation, name, success))
+
+    def _update_balance_after_open(self, value: Decimal) -> None:
+        """Current 方案: same as reading by hand and pressing 更新."""
+        if self._manual_cash_today():
+            self.log("手動模式：開啟平台後讀到的場內餘額沒有自動寫回。")
+            return
+        sheet = self._sheet_internal_balance()
+        if sheet is not None and abs(sheet - value) < Decimal("0.01"):
+            return
+        self._fill_internal_balance(value)
+        self._set_balance_button_state("idle")
+        self._auto_parameter_update = True      # not a hand update
+        try:
+            self.parameter_inputs["internal_balance"].returnPressed.emit()
+        finally:
+            self._auto_parameter_update = False
+
+    def _day_start_record_of(self, name: str):
+        if name == self.profiles.active_name:
+            config = self.store.data
+        else:
+            config = self.profiles.load_profile(name)
+        record = (config.get("ui", {}) or {}).get("day_start_balance")
+        if isinstance(record, dict) and record.get("day") == self._trading_day_now():
+            return record
+        return None
+
+    def _keep_user_front(self, guard, alive) -> None:
+        """A just-opened platform window took the front: put the user's
+        window back, once per platform window. Stops for good when the user
+        has moved to another window themselves."""
+        front = guard.get("front", 0)
+        if not front or guard.get("stopped") or not alive:
+            return
+        now = platform_launch.foreground_window()
+        if not now or now == front:
+            return
+        pid = process_id_for_window(now)
+        if pid == os.getpid():
+            return                           # 對沖小幫手's own window / 快訊
+        new = {p for pids in alive.values() for p in pids} - guard["before"]
+        if pid not in new:
+            guard["stopped"] = True          # the user picked another window
+            return
+        if now in guard["done"]:
+            return                           # the user clicked it themselves
+        guard["done"].add(now)
+        if not platform_launch.bring_back(front, now):
+            self.log("平台視窗跳到前面，無法自動拉回原本的視窗")
+
+    def _check_opened_accounts(self, opened, note, front=0, before=()) -> None:
+        """Wait (read-only) for each opened program to show its account and
+        compare it with the bound one. Never switches or clicks anything."""
+        waiting = {key: job for key, job in opened}
+        guard = {"front": front, "before": set(before), "done": set(), "stopped": False}
+        # PLATFORM_LOGIN_WAIT for each 方案 being opened (more take longer).
+        profiles = max(1, len({job[0] for job in waiting.values()}))
+        deadline = time.monotonic() + self.PLATFORM_LOGIN_WAIT * profiles
+        ready = {}                       # 方案 -> 場內 platform opened correctly
+        all_right = True                 # every opened window shows its account
+        total, logged_in, lines = len(waiting), 0, []
+        progress = self.signals.platform_launch_progress.emit
+        progress({"done": 0, "total": total, "lines": []})
+        digits = lambda text: re.sub(r"\D", "", str(text))
+        while waiting and time.monotonic() < deadline:
+            time.sleep(self.PLATFORM_CHECK_EVERY)
+            try:
+                alive = platform_launch.running()
+            except Exception:
+                alive = None
+            try:
+                self._keep_user_front(guard, alive)
+            except Exception:
+                pass
+            results = []                    # one 快訊 per round, not per line
+            for key, job in list(waiting.items()):
+                name, role, platform, launch, expected = job
+                if alive is not None and key not in alive:
+                    del waiting[key]        # closed before the check finished
+                    all_right = False
+                    results.append(f"{name} 的 {platform} 已關閉，略過核對帳號")
+                    continue
+                try:
+                    shown = self._opened_account(key, platform)
+                except Exception:
+                    shown = ""
+                if not shown:
+                    continue
+                del waiting[key]
+                logged_in += 1
+                try:
+                    self._show_opened_full_screen(key, guard)
+                except Exception:
+                    pass
+                if expected and digits(shown) != digits(expected):
+                    all_right = False
+                    results.append(f"⚠ {name} 的 {platform} 開的是帳號 {shown}，"
+                                   f"綁定的是 {expected}，請手動切換後再交易")
+                else:
+                    # Same 方案 on one line: 「✓ 測試 的 cTrader（帳號 …）、MT5（帳號 …）已正確開啟」
+                    results.append(("ok", name, f"{platform}（帳號 {shown}）"))
+                    if role == "internal":
+                        ready[name] = platform
+            # 「平台開啟中（n/N）...」 keeps moving until every window is checked.
+            lines += results
+            progress({"done": logged_in, "total": total, "lines": self._opened_lines(lines)})
+        progress(None)
+        # The last 快訊: 「平台開啟完成（n/N）」 first, the details under it.
+        if lines:
+            note("；".join([f"平台開啟完成（{logged_in}/{total}）",
+                            "請等待場內餘額與每日獲利／虧損讀取完成。"] + self._opened_lines(lines)))
+        if waiting:
+            note("還沒登入完成，請自行確認：" + self._by_profile(
+                (name, platform) for name, role, platform, launch, expected in waiting.values()))
+        if ready:
+            self._read_opened_balances(ready, deadline)
+
+    @staticmethod
+    def _opened_lines(lines) -> list:
+        """Opened correctly: one line per 方案 (its platforms joined); other
+        lines (⚠ / closed) stay as they are, in order."""
+        out, row_of = [], {}
+        for line in lines:
+            if isinstance(line, tuple):
+                _kind, name, part = line
+                if name in row_of:
+                    out[row_of[name]][1].append(part)
+                else:
+                    row_of[name] = len(out)
+                    out.append((name, [part]))
+            else:
+                out.append(line)
+        return [f"✓ {item[0]} 的 {'、'.join(item[1])} 已正確開啟" if isinstance(item, tuple)
+                else item for item in out]
+
+    def open_help(self, section="") -> None:
         dialog = ThemedDialog(self)
         dialog.setWindowTitle("Help")
         dialog.resize(690, 490)
@@ -6536,7 +12205,7 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         text = QTextBrowser()
         text.setReadOnly(True)
         text.setOpenLinks(False)
-        text.setHtml(
+        content = (
             """
             <style>
               body { font-size: 13px; line-height: 1.5; }
@@ -6554,6 +12223,24 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
               MT5 第二階段請先自行開啟新訂單視窗。</li>
               <li>「讀取試算表」核對方向、手數及止盈止損，再按「填入場內／場外／兩邊」。</li>
             </ol>
+            <h2 id="open_platforms">開啟平台：每個帳號一個 cTrader 捷徑</h2>
+            <ol>
+              <li>在 cTrader 的「設定」裡，把啟動模式改成<b>多個設定檔（Multiple profiles）</b>。</li>
+              <li>按<b>建立新設定檔</b>，名字取得跟方案一樣好認（例如「Lark 考試」），
+              勾選建立桌面捷徑，再按建立。</li>
+              <li>用這個捷徑開 cTrader，登入這個方案要用的帳號。</li>
+              <li>回到小幫手，<b>重新綁定</b>場內／場外視窗一次。綁定結果出現
+              「啟動方式：…設定檔「Lark 考試」」就完成了。</li>
+            </ol>
+            <p><b>讓每個 cTrader 校準都準：先固定一個版面。</b>
+            在其中一個 cTrader 把交易面板、圖表和顏色排好，存成<b>工作區（Workspace）</b>；
+            其他設定檔開起來後都載入這個工作區。工作區存在 cTrader ID 底下，
+            不同 cTrader ID 要各自排成一樣。視窗都用最大化、放在同一個螢幕，
+            載入後先看一眼和原本那個一樣再校準。</p>
+            <p>之後按右上角「開啟平台」，就會用這個設定檔開 cTrader，開好後會核對帳號；
+            帳號不對會通知你，不會操作它。捷徑檔可以搬走或刪掉，不影響。</p>
+            <p>MT5：每個 MT5 裝在自己的資料夾，綁定時會記住是哪一個，不用捷徑。
+            想多開同一家 MT5 的不同帳號，可以請 AI 幫你建立。</p>
             <h2>建立方案與試算表權限</h2>
             <p>新方案會清空試算表網址與場內／場外視窗綁定；欄位校準保留，
             自動進場選項會關閉。看到紅點時，按該按鈕完成設定。</p>
@@ -6583,6 +12270,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             <h2>交易參數與工具</h2>
             <p>餘額及每日盈虧：輸入後按 Enter 或「更新」才更新進度尺。
             每日盈虧可用 <code>=+30</code> 或 <code>=-30</code> 調整。
+            休市後第一次讀取場內餘額，會問要不要記成今天的初始餘額；之後按每日盈虧格子裡的
+            旗子，會重新讀取餘額並填入「目前餘額 − 初始餘額」，再按 Enter 或「更新」寫回。
             「場內進場點位」是寫回表格的參數；
             成功寫回並讀回確認後可作為手動價格；不會自動繪製 TV。</p>
             <p>同步場外 SL／TP、繪製 TradingView 目前仍為可單獨執行的功能；
@@ -6590,6 +12279,17 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             <p><a href="action:sheet_url">開啟試算表</a></p>
             """
         )
+        from .balance_help import HELP_HTML
+        import re
+        # Keep the existing Help window and typography; replace its old flag
+        # location description and add a directly addressable chapter.
+        content = re.sub(r"休市後第一次讀取場內餘額.*?再按 Enter 或「更新」寫回。",
+                         "餘額與每日盈虧計算，請參閱「餘額與今日盈虧」。", content, flags=re.S)
+        text.setHtml(content.replace("<h2>交易參數與工具</h2>",
+                                    HELP_HTML + "<h2>交易參數與工具</h2>"))
+        if section == "balance_pnl":
+            self._mark_balance_intro_read()
+            QTimer.singleShot(0, dialog, lambda: text.scrollToAnchor("balance_pnl"))
         text.anchorClicked.connect(
             lambda url: self._handle_help_link(dialog, text, url.toString())
         )
@@ -6646,10 +12346,35 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.store.save()
         self.profiles.save_profile(self.profiles.active_name, self.store.data)
 
-    def _save_bound_window(self, platform: str, role: str, pattern: str) -> None:
+    def _launch_for_binding(self, platform: str, role: str, pid: int):
+        """Worker, read-only: how the bound window's program was started
+        (for 開啟平台) plus the receipt lines about it."""
+        try:
+            launch = platform_launch.launch_info_for_pid(pid, platform)
+        except Exception:
+            launch = None
+        if not launch:
+            return None, ""
+        note = "\n啟動方式：" + platform_launch.describe(launch)
+        previous = (self.store.data["platforms"].get(platform, {})
+                    .get("launch", {}).get(role) or {}).get("kind")
+        if launch["kind"] == platform_launch.BROKER:
+            note += "\n點數輸入：自動用「券商版 cTrader 方式」"
+        elif launch["kind"] == platform_launch.OFFICIAL:
+            if previous == platform_launch.BROKER:
+                note += "\n點數輸入：改回原本方式"
+            if not launch.get("profile"):
+                note += ("\n⚠ 這個視窗不是用捷徑開的，之後「開啟平台」只會開預設的 cTrader。"
+                         "\n　 想開指定帳號：先用該帳號的捷徑開 cTrader，再綁定一次。")
+        return launch, note
+
+    def _save_bound_window(self, platform: str, role: str, pattern: str, *,
+                           launch=None) -> None:
         platform_config = self.store.data["platforms"][platform]
         platform_config["window_title"][role] = pattern
         platform_config.setdefault("window_bound", {})[role] = True
+        if launch:
+            platform_config.setdefault("launch", {})[role] = dict(launch)
         self.store.save()
         self.profiles.save_profile(self.profiles.active_name, self.store.data)
         persisted = self.profiles.load_profile(self.profiles.active_name)
@@ -6818,6 +12543,17 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.save_ui_state()
         self.log(f"已啟用自動化後續步驟：「{label}」；未通過安全核對會停止。")
 
+    def _binding_text(self, platform: str, role: str, pattern: str) -> str:
+        """「cTrader・帳號 5096123」: the bound account next to the rule."""
+        if not pattern:
+            return "尚未綁定"
+        settings = self.store.data.get("platforms", {}).get(platform, {})
+        account = str((settings.get("account_number") or {}).get(role, "") or "").strip()
+        if not account and "MT5" in platform.upper():
+            match = re.match(r"\s*(\d+)", str(pattern))
+            account = match.group(1) if match else ""
+        return f"{pattern}・帳號 {account}" if account else f"{pattern}・還沒讀到帳號"
+
     def _save_bound_account(self, platform: str, role: str, account_number: str) -> None:
         platform_config = self.store.data["platforms"][platform]
         platform_config.setdefault("account_number", {})[role] = account_number
@@ -6831,6 +12567,21 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         previous = self.profiles.active_name
         if name == previous:
             return
+        # Windows that set up the previous 方案 only (綁定視窗) close, so it is
+        # never unclear which 方案 they belong to.
+        binding = getattr(self, "_window_binding_dialog", None)
+        if binding is not None:
+            binding.close()
+            self._window_binding_dialog = None
+        calibration = getattr(self, "_calibration_window", None)
+        if calibration is not None:
+            # 校準 belongs to the previous 方案 too (normally modal, so this
+            # is only a guard when the switch comes from elsewhere).
+            try:
+                calibration.reject()
+            except RuntimeError:
+                pass
+            self._calibration_window = None
         switched = False
         try:
             self.save_ui_state()
@@ -6844,13 +12595,24 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             # showing the profile that is actually active.
             self._set_profile_combo(name)
             self._apply_profile_ui()
+            self._set_day_start_button_state("idle")
+            self._set_balance_button_state("idle")
+            self._position_parameter_warnings()
+            self._refresh_position_status()
             self.log(f"已切換方案：{name}")
             # 目前持倉 follows the 方案 you switch to (a drop-down choice is reset).
             self._live_prefer = None
+            if not getattr(self, "_auto_profile_switch", False):
+                # Switched by hand counts (the automatic switch back to the
+                # 方案 that opened the trade does not).
+                self._after_close_user_action()
             payload = getattr(self, "live_pnl_payload", None)
             if not (payload or {}).get("choices"):
                 self.live_pnl_profile.show_payload(None, name)
+            self._profile_sheet_notice = self._trade_settings_context()
             self.read_sheet()
+            self._refresh_live_context()
+            self._on_live_raw(None, rerun=True)
             QTimer.singleShot(1500, self._prefetch_ctrader_tabs)
         except Exception as exc:
             if switched:
@@ -6872,7 +12634,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         if getattr(self, "_trade_settings_busy", False):
             return
         name, accepted = themed_input_text(
-            self, "建立方案", "方案名稱：", next_profile_name(self.profiles.names())
+            self, "建立方案", "方案名稱：", next_profile_name(self.profiles.names()),
+            profile_name=True,
         )
         name = name.strip()
         if not accepted:
@@ -6903,13 +12666,14 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             return
         old_name = self.profiles.active_name
         name, accepted = themed_input_text(
-            self, "重新命名方案", "新名稱：", text=old_name
+            self, "重新命名方案", "新名稱：", text=old_name, profile_name=True
         )
         name = name.strip()
         if not accepted or name == old_name:
             return
         try:
             self.profiles.rename(old_name, name)
+            self._follow_profile_rename(old_name, name)
             self.store.data = self.profiles.load_profile(name)
             self.store.save()
             self.automation.config = self.store.data
@@ -6921,6 +12685,47 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             )
         except Exception as exc:
             QMessageBox.warning(self, "重新命名方案", str(exc))
+
+    def _follow_profile_rename(self, old_name: str, name: str) -> None:
+        """目前持倉 remembers positions by 方案 name: carry them over, and look
+        the MT5 window up again now instead of after the 30 s wait."""
+        monitor = getattr(self, "_live_pnl_monitor", None)
+        if monitor is not None:
+            monitor.rename_profile(old_name, name)
+        resolved = getattr(self, "_live_resolved", None)
+        if isinstance(resolved, dict):
+            for key in [k for k in resolved if k and k[0] == old_name]:
+                resolved[(name,) + tuple(key[1:])] = resolved.pop(key)
+        if getattr(self, "_live_prefer", None) == old_name:
+            self._live_prefer = name
+        cards = self._after_close_cards()
+        card = cards.pop(old_name, None)
+        if card is not None:
+            card["profile"] = name
+            cards[name] = card
+        followups = self.__dict__.setdefault("_close_followups", {})
+        followup = followups.pop(old_name, None)
+        if followup is not None:
+            followup["profile"] = name
+            # The next explicit read establishes the renamed profile's binding.
+            try:
+                followup["followup_context"] = self._close_followup_context(name)
+                followups[name] = followup
+            except Exception:
+                pass
+        counting = self.__dict__.setdefault("_closed_card_counting", {})
+        if old_name in counting:
+            counting[name] = counting.pop(old_name)
+        models = self.__dict__.setdefault("_live_models", {})
+        if old_name in models:
+            models[name] = models.pop(old_name)
+        single = getattr(self, "single_live", None)
+        if single is not None:
+            single.rename(old_name, name)
+        previous = getattr(self, "_live_prev_choices", None)
+        if previous:  # a renamed 方案 is not a new position
+            self._live_prev_choices = [name if n == old_name else n for n in previous]
+        self._live_configs_at = -1e9
 
     def delete_profile(self) -> None:
         if getattr(self, "_trade_settings_busy", False):
@@ -6938,6 +12743,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             return
         try:
             active = self.profiles.delete(name)
+            self.__dict__.setdefault("_close_followups", {}).pop(name, None)
+            card = self._after_close_cards().get(name)
+            if card is not None:
+                self._remove_after_close_card(card, "刪除方案")
+            self.__dict__.get("_live_models", {}).pop(name, None)
             self.store.data = self.profiles.load_profile(active)
             self.store.save()
             self.automation.config = self.store.data
@@ -6950,6 +12760,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, "刪除方案", str(exc))
 
     def _apply_profile_ui(self) -> None:
+        self._after_close_notify_at = None
+        self._profile_sheet_notice = None
         ui = self.store.data["ui"]
         self.internal_platform.blockSignals(True)
         self.external_platform.blockSignals(True)
@@ -6963,8 +12775,8 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         fast_control=getattr(self,"auto_fast_pair",None)
         if fast_control is not None:
             fast_control.blockSignals(True)
-        self.internal_platform.setCurrentIndex(self.internal_platform.findText(ui["internal_platform"]))
-        self.external_platform.setCurrentIndex(self.external_platform.findText(ui["external_platform"]))
+        self.internal_platform.setCurrentIndex(platform_index(self.internal_platform, ui["internal_platform"]))
+        self.external_platform.setCurrentIndex(platform_index(self.external_platform, ui["external_platform"]))
         self.tv_draw_internal.setChecked(bool(ui.get("tv_draw_internal", False)))
         if badge_toggle is not None:
             badge_toggle.setChecked(
@@ -6998,6 +12810,14 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
                 box.blockSignals(True)
                 box.setChecked(ui.get(key) is True)
                 box.blockSignals(False)
+        random_box = getattr(self, "random_tpsl_checkbox", None)
+        if random_box is not None:
+            random_box.blockSignals(True)
+            random_box.setChecked(random_targets.config(ui).get("enabled") is True)
+            random_box.blockSignals(False)
+            TradingHelperApp._refresh_random_tpsl_dot(self)
+        self.sheet_instruction = None
+        self._random_used = None
         TradingHelperApp._refresh_auto_option_dependencies(self)
         # Dependencies are checked without emitting clicked/toggled events;
         # a restored preference never triggers broker I/O by itself.
@@ -7030,7 +12850,11 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self._primary_entry_price_pending = None
         self.entry_price_input.clear()
         self.entry_price_value.clear()
-        self.internal_direction_input.setCurrentIndex(0)
+        # Display only: resetting the box must never write 「多」 into the
+        # new 方案's sheet (its own read shows the sheet's real direction).
+        self._pending_direction = None
+        with QSignalBlocker(self.internal_direction_input):
+            self.internal_direction_input.setCurrentIndex(0)
         for entry in self.parameter_inputs.values():
             entry.clear()
             entry.setPlaceholderText("")
@@ -7069,13 +12893,210 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
         self.profiles.reorder(names)
         self.log("已更新方案順序。")
 
+    # ---- 關閉程式時一起關平台 / 開程式時問要不要開平台 -----------------------
+    def close_by_user(self) -> None:
+        """The window's own ✕: the user closes 對沖小幫手 on purpose, so the
+        platforms are closed too. (A close sent from outside, e.g. a restart,
+        leaves the platforms as they are.)"""
+        self._user_closing = True
+        try:
+            self.close()
+        finally:
+            self._user_closing = False
+
+    def nativeEvent(self, event_type, message):
+        # Closed from the taskbar (「關閉視窗」) or Alt+F4: Windows sends
+        # SC_CLOSE - the user closes on purpose, same question as the ✕.
+        # (A restart posts WM_CLOSE directly and still skips the question.)
+        if sys.platform == "win32" and event_type == b"windows_generic_MSG":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if msg.message == 0x0112 and (int(msg.wParam) & 0xFFF0) == 0xF060:
+                    QTimer.singleShot(0, self, self._close_from_taskbar)
+                    return True, 0
+            except (AttributeError, ValueError, TypeError, OverflowError):
+                pass
+        return super().nativeEvent(event_type, message)
+
+    def _close_from_taskbar(self) -> None:
+        """The main window comes to the front first (also when minimised or
+        behind the platforms), then the same question as the ✕."""
+        if self.isMinimized() or self.isHidden():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        try:
+            platform_launch.bring_back(int(self.winId()))
+        except Exception:
+            pass
+        self.close_by_user()
+
+    def toast_top(self) -> int:
+        """快訊 start at the top of the 帳號進度 numbers (flash_toast)."""
+        ruler = self.account_ruler
+        return ruler.mapTo(self, QPoint(0, 0)).y() + 44
+
+    def _positions_profiles(self) -> set:
+        """方案 that still have a position the helper can see (MT5 read)."""
+        monitor = getattr(self, "_live_pnl_monitor", None)
+        opened = getattr(monitor, "_open", None) or {}
+        return {name for tickets in list(opened.values()) for name in tickets.values()}
+
+    def _platforms_to_close(self):
+        """([pid, ...] of bound platforms to close, [方案 kept open],
+        ["方案 的 平台", ...] that would close)."""
+        jobs, _missing = self._launch_jobs(list(self.profiles.names()))
+        busy = self._positions_profiles()
+        keep = {platform_launch.key(job[3]) for job in jobs if job[0] in busy}
+        running = platform_launch.running()
+        pids, names = [], []
+        for job in jobs:
+            key = platform_launch.key(job[3])
+            if key in keep or not running.get(key):
+                continue
+            names.append(f"{job[0]} 的 {job[2]}")
+            for pid in running.get(key, []):
+                if pid not in pids:
+                    pids.append(pid)
+        return pids, sorted(busy), names
+
+    def _confirm_user_close(self):
+        """None = cancel the close; else pids of platforms to close."""
+        try:
+            pids, busy, names = self._platforms_to_close()
+        except Exception as exc:
+            self.log(f"關閉時沒辦法確認平台（{exc}），平台都留著。")
+            return []
+        if not pids and not busy:
+            return []                           # nothing open: just close
+        box = QMessageBox(self)
+        box.setWindowTitle("關閉對沖小幫手")
+        box.setIcon(QMessageBox.Question)
+        box.setText("是否連同未持倉的平台一起關閉？")
+        both = box.addButton("一起關閉", QMessageBox.AcceptRole)
+        only = box.addButton("只關閉本程式", QMessageBox.RejectRole)
+        box.setDefaultButton(both)
+        # Closed from the taskbar the window may be minimised or behind the
+        # platforms: the question comes to the very front so it is seen.
+        box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        QTimer.singleShot(0, lambda: (box.raise_(), box.activateWindow(),
+                                      platform_launch.bring_back(int(box.winId()))
+                                      if hasattr(platform_launch, "bring_back") else None))
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is both:
+            return pids
+        if clicked is only:
+            return []
+        return None                             # 取消 / ✕: keep running
+
+    def _check_platforms_at_start(self) -> None:
+        """Start-up: if a bound platform is not running, ask once whether to
+        open them all (read-only check in the background)."""
+        def task():
+            try:
+                jobs, _missing = self._launch_jobs(list(self.profiles.names()))
+                running = platform_launch.running()
+                closed = sorted({f"{job[0]} 的 {job[2]}" for job in jobs
+                                 if platform_launch.key(job[3]) not in running})
+            except Exception:
+                closed = []
+            self.signals.platforms_missing_at_start.emit(closed)
+        threading.Thread(target=task, daemon=True).start()
+
+    def _ask_open_platforms_at_start(self, closed) -> None:
+        """Start-up: tick which of the platforms that are not open yet to
+        open (all ticked), or open them all."""
+        self._startup_platform_check_pending = False
+        # Only 測試 方案 are not open: no question. Another 方案 not open:
+        # asked, with the 測試 ones listed too.
+        if all(is_test_profile(label.partition(" 的 ")[0]) for label in closed):
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("開啟平台")
+        box.setProperty("phoneDialog", True)
+        box.setIcon(QMessageBox.Question)
+        box.setText("這些方案的平台還沒開，要開啟哪些？")
+        rows = {}
+        for label in closed:
+            name, _, platform = label.partition(" 的 ")
+            rows.setdefault(name, []).append(platform)
+        ticks = []                       # (方案, QCheckBox): one line per 方案
+        # Ticked as last time: a 方案 left unticked then starts unticked
+        # (a 方案 never seen here starts ticked).
+        unticked = set(self._shared_setting("start_open_unticked", []) or [])
+        for name, platforms in rows.items():
+            tick = QCheckBox(f"{name}（{'、'.join(platforms)}）", box)
+            install_checkmark_only_indicator(tick)
+            tick.setChecked(name not in unticked)
+            box._auxiliary_layout.addWidget(tick)
+            ticks.append((name, tick))
+        # One open key: 「全部開啟」 while every 方案 is ticked, 「開啟勾選的方案」
+        # once one is unticked (greyed out when none is left).
+        go = box.addButton("全部開啟", QMessageBox.AcceptRole)
+        box.addButton("先不要", QMessageBox.RejectRole)
+        box.setDefaultButton(go)
+
+        def follow_ticks(*_):
+            picked = sum(tick.isChecked() for _name, tick in ticks)
+            go.setText("全部開啟" if picked == len(ticks) else "開啟勾選的方案")
+            go.setEnabled(picked > 0)
+        for _name, tick in ticks:
+            tick.toggled.connect(follow_ticks)
+        follow_ticks()
+        def show_prompt():
+            box.raise_()
+            box.activateWindow()
+            if QApplication.platformName() != "offscreen":
+                platform_launch.bring_back(int(box.winId()))
+        QTimer.singleShot(0, box, show_prompt)
+        # The current 方案's platforms already open: its sheet / balance sync
+        # goes on behind this question (see SheetBalanceSync._modal_blocks).
+        self._startup_open_box, self._startup_closed_profiles = box, set(rows)
+        try:
+            box.exec()
+        finally:
+            self._startup_open_box, self._startup_closed_profiles = None, set()
+            if getattr(self, "_startup_sl_pending", False):
+                self._startup_sl_pending = False
+                self._prepare_sl_after_sync()
+        if box.clickedButton() is not go:
+            return                      # 「先不要」 / ✕: last choice kept
+        names = [name for name, tick in ticks if tick.isChecked()]
+        # Remember for next start (方案 not asked this time keep their mark).
+        asked = {name for name, _tick in ticks}
+        self._set_shared_setting("start_open_unticked", sorted(
+            (unticked - asked) | {name for name, tick in ticks if not tick.isChecked()}))
+        if len(names) == len(ticks):
+            self.open_platforms(True)
+        elif names:
+            self._open_platform_names(names)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._update_in_progress and not self._allow_update_exit:
             event.ignore()
             return
+        close_pids = []
+        if getattr(self, "_user_closing", False):
+            close_pids = self._confirm_user_close()
+            if close_pids is None:
+                event.ignore()
+                return
+        self._cancel_balance_reentry()
+        if self._fill_waiting_for_sheet and "balance_reentry" in self._fill_waiting_for_sheet:
+            self._fill_waiting_for_sheet = None
+        QApplication.instance().removeEventFilter(self)
+        inventory = getattr(self, '_close_inventory', None)
+        if inventory is not None:
+            inventory.stop()
         monitor = getattr(self, "_live_pnl_monitor", None)
         if monitor is not None:
             monitor.stop()
+        quote = self.__dict__.get("_margin_quote")
+        if quote is not None:
+            quote.stop()
         self._mobile_resume_timer.stop()
         remote = getattr(self, "remote_controller", None)
         if remote is not None:
@@ -7093,6 +13114,12 @@ class TradingHelperApp(FramelessNativeMixin, QMainWindow):
             calendar.close()
         self.emergency.close()
         event.accept()
+        if close_pids:
+            # A separate small process closes them and answers cTrader's own
+            # 「要關閉嗎？」 (the user already chose 一起關閉): this window
+            # closes at once and never hangs waiting for the platforms.
+            if not platform_launch.spawn_close_helper(close_pids):
+                platform_launch.close_programs(close_pids)
         self.main_window_closed.emit()
 
 
@@ -7754,7 +13781,7 @@ class CalibrationDialog(ThemedDialog):
         abort = self._calibration_abort
         if abort is not None and not abort.event.is_set():
             abort.stop()
-            self.result.setText("正在停止；不會儲存本次校準……")
+            set_waiting_label(self.result, "正在停止；不會儲存本次校準……")
 
     def _restore_calibration_operation(self) -> None:
         if self._calibration_abort is None:
@@ -8146,7 +14173,7 @@ class CalibrationDialog(ThemedDialog):
             "pid": process_id_for_window(target.handle),
             "role": scan_role,
         }
-        self.result.setText("正在唯讀掃描校準項目；候選不會自行儲存或操作交易視窗……")
+        set_waiting_label(self.result, "正在唯讀掃描校準項目；候選不會自行儲存或操作交易視窗……")
         # Only inspect the tab the user opened; MT5 post-entry controls may
         # require its manual modification window. No invented detection.
         targets = tuple(
@@ -8300,7 +14327,7 @@ class CalibrationDialog(ThemedDialog):
         if not selected:
             return
         state["save_button"].setEnabled(False)
-        state["status"].setText("正在重新確認視窗及候選位置；尚未寫入設定……")
+        set_waiting_label(state["status"], "正在重新確認視窗及候選位置；尚未寫入設定……")
         try:
             ctx = state["context"]
             original = ctx["window"]
@@ -8563,7 +14590,7 @@ class CalibrationDialog(ThemedDialog):
             return
 
         self._inspection_running = True
-        self.result.setText("正在唯讀掃描 UIA 欄位……")
+        set_waiting_label(self.result, "正在唯讀掃描 UIA 欄位……")
 
         def task() -> None:
             try:
@@ -8853,7 +14880,7 @@ class CalibrationDialog(ThemedDialog):
             if box.clickedButton() is not go:  # ✕/Esc = cancel
                 return
         self._inventory_running = True
-        self.result.setText("正在切到 cTrader 尋找欄位……")
+        set_waiting_label(self.result, "正在切到 cTrader 尋找欄位……")
         self._begin_calibration_operation("正在自動尋找欄位；按 ESC 或右鍵取消")
         self.setWindowOpacity(0.0)
         abort = self._calibration_abort
@@ -8970,7 +14997,7 @@ class CalibrationDialog(ThemedDialog):
             QMessageBox.warning(self, "自動尋找欄位", str(exc))
             return
         self._inventory_running = True
-        self.result.setText("正在開啟 MT5 右鍵選單並尋找全關欄位；不會點平倉……")
+        set_waiting_label(self.result, "正在開啟 MT5 右鍵選單並尋找全關欄位；不會點平倉……")
         self._begin_calibration_operation("正在自動尋找全關欄位；按 ESC 或右鍵取消")
         self.setWindowOpacity(0.0)
         abort = self._calibration_abort
@@ -9111,6 +15138,9 @@ class CalibrationDialog(ThemedDialog):
         loop.exec()
         box = QMessageBox(None)
         box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        # Shown on the phone, but answered only here: deciding needs the
+        # yellow boxes on this screen.
+        box.setProperty("desktopOnly", True)
         box.setWindowTitle("自動尋找欄位")
         box.setIcon(QMessageBox.Question)
         box.setText(f"已找到：{found}。")
@@ -9399,7 +15429,7 @@ class PostEntryCalibrationDialog(ThemedDialog):
             QMessageBox.warning(self, "進場後校準", str(exc))
             return
         self._scanning = True
-        self.status_label.setText("正在唯讀檢查 Positions 表格……")
+        set_waiting_label(self.status_label, "正在唯讀檢查 Positions 表格……")
 
         def worker() -> None:
             try:
@@ -9456,6 +15486,13 @@ class PostEntryCalibrationDialog(ThemedDialog):
 
 REST_CLOSE_MINUTE_CHOICES = (15, 30, 45, 60)
 TEST_PROFILE_NAME = "測試"
+
+
+def is_test_profile(name) -> bool:
+    """「測試」 and numbered copies (「測試1」「測試2」...) share every test rule."""
+    return re.fullmatch(TEST_PROFILE_NAME + r"\d*", str(name or "").strip()) is not None
+
+
 REST_CLOSE_CUSTOM_RANGE = (1, 240)
 
 
@@ -9474,19 +15511,181 @@ def next_rest_close_time(data, now):
     return next((t for t in times if t > now), None)
 
 
+def rest_close_minutes_from_text(text, now, rest_starts=None):
+    """「20」 -> 20 minutes; 「05:40」 -> minutes from 05:40 to the next rest
+    start (Taipei). None when it is not 1–240 minutes before a rest start."""
+    raw = str(text or "").strip().replace("：", ":")
+    low, high = REST_CLOSE_CUSTOM_RANGE
+    if raw.isascii() and raw.isdigit():
+        value = int(raw)
+        return value if low <= value <= high else None
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        return None
+    taipei = timezone(timedelta(hours=8))
+    if rest_starts is None:
+        from .rest_reminders import rest_occurrences
+        rest_starts = rest_occurrences({"enabled": True, "minutes": [60]}, now)
+    for start in sorted(t for t in rest_starts if t > now):
+        local = start.astimezone(taipei)
+        clock = local.replace(hour=int(match.group(1)), minute=int(match.group(2)))
+        minutes = int((local - clock).total_seconds() // 60)
+        if low <= minutes <= high:
+            return minutes
+    return None
+
+
+class _ChoicePicker(SmallDisclosureButton):
+    """Drop-down with the same arrow as 休市提醒: presets plus 「自訂」."""
+
+    def __init__(self, parent, choices, on_choose):
+        super().__init__(parent)
+        self.setPopupMode(QToolButton.InstantPopup)
+        self.setFixedHeight(26)
+        self.setStyleSheet("QToolButton { padding:2px 17px 2px 8px; min-height:0; }"
+                           "QToolButton::menu-indicator { image:none; width:0; }")
+        menu = QMenu(self)
+        menu.setStyleSheet("QMenu {background:#17151e;color:#eae4f2;"
+                           "border:1px solid #3c3548;border-radius:7px;padding:4px;}")
+        self.actions_by_value = {}
+        for value, caption in choices:
+            action = menu.addAction(caption)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _c=False, v=value: on_choose(v))
+            self.actions_by_value[value] = action
+        self.setMenu(menu)
+
+    def show_choice(self, value) -> None:
+        for key, action in self.actions_by_value.items():
+            action.setChecked(key == value)
+        action = self.actions_by_value.get(value)
+        self.setText(action.text() if action is not None else "")
+
+
 class RestCloseSettingsDialog(ThemedDialog):
-    """Close-all scope for the future pre-close flatten. Saves a preference
-    only; nothing here closes, sends or modifies any position."""
+    """Shared settings: 進場／平倉倒數 and 休市前平倉 (time, and which 方案
+    run it). Saves preferences only; nothing here closes or sends."""
 
     ROLES = (("internal", "場內全部持倉"), ("external", "場外全部持倉"))
+    CUSTOM = None
 
     def __init__(self, app):
         super().__init__(app)
         self.app = app
-        self.setWindowTitle("休市前平倉設定")
+        self.setWindowTitle("設定")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 12)
         layout.setSpacing(8)
+        self._add_day_start_editor(layout)
+        self._add_random_editor(layout)
+        # 進場／平倉倒數 (same seconds for 倒數進場 and 倒數平倉).
+        countdown = QHBoxLayout()
+        countdown.addWidget(QLabel("進場／平倉倒數", self))
+        self.countdown_picker = _ChoicePicker(
+            self, [(s, f"{s} 秒") for s in ENTRY_COUNTDOWN_CHOICES] + [(self.CUSTOM, "自訂")],
+            self._choose_countdown)
+        self.countdown_picker.setObjectName("entryCountdownChoice")
+        countdown.addWidget(self.countdown_picker)
+        self.countdown_seconds = QSpinBox(self)
+        self.countdown_seconds.setObjectName("entryCountdownSeconds")
+        self.countdown_seconds.setRange(1, 60)
+        self.countdown_seconds.setButtonSymbols(QSpinBox.NoButtons)
+        # Same small centred box as 休市前 [20] 分鐘.
+        self.countdown_seconds.setAlignment(Qt.AlignCenter)
+        self.countdown_seconds.setFixedSize(48, 22)
+        self.countdown_seconds.setStyleSheet("QSpinBox { padding: 0 2px; min-height: 0; }")
+        self.countdown_seconds.editingFinished.connect(lambda: self._save_countdown())
+        countdown.addWidget(self.countdown_seconds)
+        self.countdown_unit = QLabel("秒", self)
+        countdown.addWidget(self.countdown_unit)
+        countdown.addStretch(1)
+        layout.addLayout(countdown)
+        countdown_note = QLabel("有一邊是「其他裝置」時，按「填入兩邊」後倒數，到 0 自動按進場。", self)
+        countdown_note.setObjectName("entryCountdownNote")
+        countdown_note.setWordWrap(True)
+        layout.addWidget(countdown_note)
+        divider = QFrame(self)
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color: #4a4458;")
+        layout.addWidget(divider)
+        # 休市前平倉: presets or a typed number of minutes / clock time.
+        timing = QHBoxLayout()
+        timing.addWidget(QLabel("休市前平倉", self))
+        self.minutes_picker = _ChoicePicker(
+            self, [(m, "1 小時" if m == 60 else f"{m} 分鐘") for m in REST_CLOSE_MINUTE_CHOICES]
+            + [(self.CUSTOM, "自訂")], self._choose_minutes)
+        self.minutes_picker.setObjectName("restCloseMinutes")
+        timing.addWidget(self.minutes_picker)
+        # 自訂: 「休市前 [20] 分鐘」 - a small centred box (a time such as
+        # 05:40 typed in it is turned into minutes too).
+        self.custom_before = QLabel("休市前", self)
+        timing.addWidget(self.custom_before)
+        self.custom_input = QLineEdit(self)
+        self.custom_input.setObjectName("restCloseCustomMinutes")
+        self.custom_input.setAlignment(Qt.AlignCenter)
+        self.custom_input.setToolTip("打分鐘數，或直接打時間（例如 05:40）")
+        self.custom_input.setFixedSize(48, 22)
+        self.custom_input.setStyleSheet("QLineEdit { padding: 0 2px; min-height: 0; }")
+        self.custom_input.editingFinished.connect(lambda: self._save_custom_text())
+        timing.addWidget(self.custom_input)
+        self.custom_after = QLabel("分鐘", self)
+        timing.addWidget(self.custom_after)
+        self.run_label = QLabel(self)
+        self.run_label.setObjectName("restCloseRunTime")
+        self.run_label.setStyleSheet("color:#c9c2d6;")
+        timing.addWidget(self.run_label)
+        # 自訂: the time is a box too - change minutes or time, the other follows.
+        self.time_input = QLineEdit(self)
+        self.time_input.setObjectName("restCloseCustomTime")
+        self.time_input.setAlignment(Qt.AlignCenter)
+        self.time_input.setToolTip("打平倉時間（例如 05:40），分鐘數會跟著改")
+        self.time_input.setFixedSize(48, 22)
+        self.time_input.setStyleSheet("QLineEdit { padding: 0 2px; min-height: 0; }")
+        self.time_input.editingFinished.connect(lambda: self._save_custom_time())
+        timing.addWidget(self.time_input)
+        self.time_after = QLabel("平倉", self)
+        self.time_after.setStyleSheet("color:#c9c2d6;")
+        timing.addWidget(self.time_after)
+        timing.addStretch(1)
+        # 「套用全部項目」 (every 方案 ticked) or 「套用勾選項目」: a changed time
+        # is only a draft until applied - no 方案, not even this one, changes before.
+        self.draft_minutes = None
+        self.apply_button = QPushButton("套用全部項目", self)
+        self.apply_button.setObjectName("restCloseApply")
+        self.apply_button.clicked.connect(lambda: self._apply_minutes())
+        timing.addWidget(self.apply_button)
+        # Red dot (same as the 設定 dot) while the draft is not applied.
+        self.apply_dot = QLabel(self.apply_button)
+        self.apply_dot.setObjectName("restCloseApplyDot")
+        self.apply_dot.setFixedSize(6, 6)
+        self.apply_dot.setStyleSheet("background:#ff516b; border:0; border-radius:3px;")
+        self.apply_dot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.apply_dot.hide()
+        layout.addLayout(timing)
+        self.holiday_note = QLabel(self)
+        self.holiday_note.setObjectName("restCloseHolidayNote")
+        self.holiday_note.setWordWrap(True)
+        self.holiday_note.setStyleSheet("color:#ff8a9b; font-size:11px;")
+        self.holiday_note.hide()
+        layout.addWidget(self.holiday_note)
+        self.custom_error = QLabel(self)
+        self.custom_error.setObjectName("restCloseCustomError")
+        self.custom_error.setStyleSheet("color:#ff8a9b; font-size:11px;")
+        self.custom_error.hide()
+        layout.addWidget(self.custom_error)
+        # Every 方案, each with its own checkbox (on = runs 休市平倉).
+        self.schedule_box = QFrame(self)
+        self.schedule_box.setObjectName("restCloseSchedule")
+        self.schedule_box.setStyleSheet(
+            "QFrame#restCloseSchedule { border: 0; border-top: 1px solid #4a4458;"
+            " border-bottom: 1px solid #4a4458; }")
+        self.schedule_grid = QGridLayout(self.schedule_box)
+        self.schedule_grid.setContentsMargins(0, 8, 0, 8)
+        self.schedule_grid.setHorizontalSpacing(12)
+        self.schedule_grid.setVerticalSpacing(6)
+        self.profile_checks: dict[str, QCheckBox] = {}
+        layout.addWidget(self.schedule_box)
+        # Both sides are always closed now; the old per-side choice stays hidden.
         saved = self._data().get("ui", {}).get("rest_close_all", {})
         self.scope_checkboxes: dict[str, QCheckBox] = {}
         for role, caption in self.ROLES:
@@ -9496,58 +15695,20 @@ class RestCloseSettingsDialog(ThemedDialog):
             install_checkmark_only_indicator(choice)
             choice.toggled.connect(lambda checked, r=role: self._save_scope(r, checked))
             self.scope_checkboxes[role] = choice
-            layout.addWidget(choice)
-            # Both sides are always closed now; the per-side choice is hidden
-            # (a later 「對應持倉／全部持倉」 choice would replace it).
             choice.hide()
-        timing = QHBoxLayout()
-        timing.addWidget(QLabel("執行時間：休市前", self))
-        self.minutes_combo = QComboBox(self)
-        self.minutes_combo.setObjectName("restCloseMinutes")
-        for minutes in REST_CLOSE_MINUTE_CHOICES:
-            self.minutes_combo.addItem("1 小時" if minutes == 60 else f"{minutes} 分鐘", minutes)
-        self.minutes_combo.addItem("自訂", None)
-        current = rest_close_minutes(self._data())
-        self.custom_minutes = QSpinBox(self)
-        self.custom_minutes.setObjectName("restCloseCustomMinutes")
-        self.custom_minutes.setRange(*REST_CLOSE_CUSTOM_RANGE)
-        self.custom_minutes.setSuffix(" 分鐘")
-        self.custom_minutes.setButtonSymbols(QSpinBox.NoButtons)  # typed, like the other fields
-        self.custom_minutes.setFixedWidth(96)
-        self.custom_minutes.setValue(current)
-        self.minutes_combo.setCurrentIndex(
-            REST_CLOSE_MINUTE_CHOICES.index(current) if current in REST_CLOSE_MINUTE_CHOICES
-            else len(REST_CLOSE_MINUTE_CHOICES))
-        self.custom_minutes.setVisible(self.minutes_combo.currentData() is None)
-        self.minutes_combo.currentIndexChanged.connect(lambda _index: self._save_minutes())
-        self.custom_minutes.editingFinished.connect(lambda: self._save_minutes())
-        timing.addWidget(self.minutes_combo)
-        timing.addWidget(self.custom_minutes)
-        timing.addStretch(1)
-        layout.insertLayout(0, timing)
-        self.next_label = QLabel(self)
-        self.next_label.setObjectName("restCloseNext")
-        layout.insertWidget(1, self.next_label)
-        self.schedule_label = QLabel(self)
-        self.schedule_label.setObjectName("restCloseSchedule")
-        # Never shorter than its text, or Qt hides the last 方案 lines.
-        self.schedule_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        self.schedule_label.setStyleSheet(
-            "QLabel#restCloseSchedule { border: 0; border-top: 1px solid #4a4458;"
-            " border-bottom: 1px solid #4a4458; padding: 8px 0; color: #e6e1f0; }")
-        layout.insertWidget(2, self.schedule_label)
-        self._refresh_next()
-        note = QLabel("休市時會平掉場內、場外兩邊的全部持倉。"
-                      "時間到會先倒數 10 秒，可以取消。")
+        note = QLabel("休市時會平掉場內、場外兩邊的全部持倉。時間到會先倒數 10 秒，可以取消。", self)
         note.setObjectName("restCloseScopeNote")
         note.setWordWrap(True)
         layout.addWidget(note)
-        close = QPushButton("關閉", self)
-        close.clicked.connect(self.accept)
+        close = QPushButton("儲存", self)
+        close.setObjectName("restSettingsSave")
+        close.clicked.connect(lambda: self._save_and_close())
         layout.addWidget(close, 0, Qt.AlignRight)
+        self._load_choices()
+        self._refresh_next()
         self.setStyleSheet(DIALOG_THEME)
         self.install_chrome(show_minimize=False, show_maximize=False)
-        self.resize(360, 0)
+        self.resize(470, 0)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -9557,41 +15718,536 @@ class RestCloseSettingsDialog(ThemedDialog):
     def _data(self) -> dict:
         return getattr(getattr(self.app, "store", None), "data", None) or {}
 
+    # ---- 今天初始餘額 (目前方案) -------------------------------------------
+    def _add_day_start_editor(self, layout) -> None:
+        """Type today's 初始餘額 of the open 方案 (e.g. an exam account was
+        reset): Enter saves it. Only the record changes; the flag then uses
+        it for 每日盈虧 = 目前餘額 − 初始餘額. Nothing is written to the sheet."""
+        self.day_start_input = None
+        app = self.app
+        if not callable(getattr(app, "_day_start_record", None)) or getattr(app, "profiles", None) is None:
+            return
+        row = QHBoxLayout()
+        row.addWidget(QLabel("今天初始餘額", self))
+        self.day_start_input = QLineEdit(self)
+        self.day_start_input.setObjectName("dayStartBalanceInput")
+        self.day_start_input.setAlignment(Qt.AlignCenter)
+        self.day_start_input.setFixedWidth(90)
+        self.day_start_input.setStyleSheet(
+            "QLineEdit { padding: 0 6px; min-height: 28px; max-height: 28px; }")
+        self.day_start_input.setPlaceholderText("還沒記錄")
+        self.day_start_input.editingFinished.connect(lambda: self._save_day_start())
+        row.addWidget(self.day_start_input)
+        self.day_start_when = QLabel(self)
+        self.day_start_when.setObjectName("dayStartBalanceWhen")
+        self.day_start_when.setStyleSheet("color:#c9c2d6;")
+        row.addWidget(self.day_start_when)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.day_start_note = QLabel(
+            f"只改目前方案「{app.profiles.active_name}」今天的初始餘額，按 Enter 就存。\n"
+            "按旗子時：每日盈虧＝目前餘額 − 初始餘額；換交易日會重新記錄。", self)
+        self.day_start_note.setObjectName("dayStartBalanceNote")
+        self.day_start_note.setWordWrap(True)
+        layout.addWidget(self.day_start_note)
+        self.day_start_error = QLabel(self)
+        self.day_start_error.setObjectName("dayStartBalanceError")
+        self.day_start_error.setStyleSheet("color:#ff8a9b; font-size:11px;")
+        self.day_start_error.hide()
+        layout.addWidget(self.day_start_error)
+        divider = QFrame(self)
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color: #4a4458;")
+        layout.addWidget(divider)
+        self._show_day_start()
+
+    def _show_day_start(self) -> None:
+        record = self.app._day_start_record()
+        if record is None:
+            self.day_start_input.setText("")
+            self.day_start_when.setText("今天還沒有記錄")
+            return
+        value, at = record
+        self.day_start_input.setText(f"{value:,.2f}")
+        self.day_start_when.setText(f"{at} 記錄" if at else "")
+
+    def _save_day_start(self) -> bool:
+        text = self.day_start_input.text().replace(",", "").strip()
+        record = self.app._day_start_record()
+        if not text:
+            self._show_day_start()        # emptied: keep the current record
+            self.day_start_error.hide()
+            return False
+        try:
+            value = Decimal(text).quantize(Decimal("0.01"))
+        except (InvalidOperation, ValueError):
+            value = None
+        if value is None or not value.is_finite() or value <= 0:
+            self.day_start_error.setText("請輸入大於 0 的數字。")
+            self.day_start_error.show()
+            return False
+        self.day_start_error.hide()
+        if record is not None and record[0].quantize(Decimal("0.01")) == value:
+            self._show_day_start()
+            return False
+        try:
+            self.app._record_day_start(self.app.profiles.active_name, value)
+        except Exception as exc:
+            self.day_start_error.setText(f"初始餘額未儲存：{exc}")
+            self.day_start_error.show()
+            return False
+        self._show_day_start()
+        flash_toast(self, f"今天初始餘額已改成 {value:,.2f}", 2500)
+        self.app._publish_balance_note("phone", f"今天初始餘額已改成 {value:,.2f}", duration=2500)
+        return True
+
+    # ---- 隨機 TP/SL 點數 (目前方案) ------------------------------------------
+    def _add_random_editor(self, layout) -> None:
+        """止盈 ＋/－%, 止損 只縮小 －%, with the points and money they give.
+        A new 方案 shows the suggested numbers faintly with red dots until
+        it is confirmed with 「儲存」."""
+        self.random_inputs: dict[str, QLineEdit] = {}
+        app = self.app
+        if not callable(getattr(app, "_random_tpsl_config", None)) or getattr(app, "profiles", None) is None:
+            return
+        cfg = app._random_tpsl_config()
+        self.random_confirmed = random_targets.ranges(cfg) is not None
+        title = QLabel("隨機 TP/SL 點數（主畫面勾選才生效）", self)
+        title.setStyleSheet("font-weight:600;")
+        layout.addWidget(title)
+        self.random_warning = QLabel(
+            f"新方案「{app.profiles.active_name}」還沒確認隨機範圍；確認前按填入會先擋住。", self)
+        self.random_warning.setObjectName("randomTpSlWarning")
+        self.random_warning.setWordWrap(True)
+        self.random_warning.setStyleSheet("color:#ff8a9b;")
+        self.random_warning.setVisible(not self.random_confirmed)
+        layout.addWidget(self.random_warning)
+        self.random_examples: dict[str, QLabel] = {}
+        self.random_dots: list[QLabel] = []
+        for name, fields in (("止盈", (("＋", "tp_up"), ("－", "tp_down"))),
+                             ("止損", ((None, None), ("－", "sl_down")))):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            caption = QLabel(name, self)
+            caption.setFixedWidth(34)
+            row.addWidget(caption)
+            for sign, key in fields:
+                if key is None:
+                    only = QLabel("只縮小", self)
+                    only.setStyleSheet("color:#99929f;")
+                    only.setFixedWidth(84)
+                    row.addWidget(only)
+                    row.addSpacing(6)
+                    continue
+                row.addWidget(QLabel(sign, self))
+                edit = QLineEdit(self)
+                edit.setObjectName("randomTpSl_" + key)
+                edit.setAlignment(Qt.AlignCenter)
+                edit.setFixedWidth(48)
+                edit.setStyleSheet("QLineEdit { padding: 0 6px; min-height: 28px; max-height: 28px; }")
+                edit.setPlaceholderText(random_targets.SUGGESTED[key])
+                if self.random_confirmed:
+                    edit.setText(str(cfg.get(key, "")))
+                else:
+                    dot = QLabel(edit)
+                    dot.setFixedSize(6, 6)
+                    dot.setStyleSheet("background:#ff516b; border:0; border-radius:3px;")
+                    dot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+                    dot.move(48 - 7, 1)
+                    self.random_dots.append(dot)
+                edit.textChanged.connect(lambda _text: self._show_random_examples())
+                self.random_inputs[key] = edit
+                row.addWidget(edit)
+                row.addWidget(QLabel("%", self))
+                row.addSpacing(6)
+            row.addStretch(1)
+            layout.addLayout(row)
+            example = QLabel(self)
+            example.setObjectName("randomTpSlExample_" + ("tp" if name == "止盈" else "sl"))
+            example.setContentsMargins(40, 0, 0, 4)
+            self.random_examples["tp" if name == "止盈" else "sl"] = example
+            layout.addWidget(example)
+        self.random_note = QLabel(
+            "平倉後抽一次（自動調 SL 改完預期止損之後），到下一次進場都用同一組；"
+            "進場前試算表的止盈／止損點數被改了，就整組重抽。場外照原本的差距跟著換算。試算表不改。", self)
+        self.random_note.setWordWrap(True)
+        self.random_note.setStyleSheet("color:#c9c2d6;")
+        layout.addWidget(self.random_note)
+        self.random_error = QLabel(self)
+        self.random_error.setObjectName("randomTpSlError")
+        self.random_error.setStyleSheet("color:#ff8a9b; font-size:11px;")
+        self.random_error.hide()
+        layout.addWidget(self.random_error)
+        divider = QFrame(self)
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color: #4a4458;")
+        layout.addWidget(divider)
+        self._show_random_examples()
+
+    def _random_values(self) -> dict[str, Decimal] | None:
+        values = {}
+        for key, edit in self.random_inputs.items():
+            value = random_targets.percent(edit.text().strip() or edit.placeholderText())
+            if value is None:
+                return None
+            values[key] = value
+        return values
+
+    def _show_random_examples(self) -> None:
+        raw = getattr(self.app, "sheet_instruction", None)
+        values = self._random_values()
+        color = "color:#c9c2d6;" if self.random_confirmed else "color:#6f6a78;"
+        for key, label in self.random_examples.items():
+            label.setStyleSheet(color)
+            if raw is None or values is None:
+                label.setText("讀取試算表後會顯示點數和金額。" if values is not None else "請輸入 0～50 的數字。")
+                continue
+            label.setText(random_targets.example(raw, values, key))
+
+    def _save_random(self) -> bool:
+        if not self.random_inputs:
+            return True
+        app = self.app
+        typed = any(edit.text().strip() for edit in self.random_inputs.values())
+        if not self.random_confirmed and not typed and not app._random_tpsl_on():
+            return True       # not used and nothing typed: leave it unconfirmed
+        values = self._random_values()
+        if values is None:
+            self.random_error.setText("隨機範圍請輸入 0～50 的數字。")
+            self.random_error.show()
+            return False
+        self.random_error.hide()
+        cfg = app._random_tpsl_config(create=True)
+        texts = {key: format(value.normalize(), "f") for key, value in values.items()}
+        changed = any(str(cfg.get(key, "")) != text for key, text in texts.items())
+        if changed or cfg.get("confirmed") is not True:
+            cfg.update(texts, confirmed=True)
+            cfg.pop("draw", None)            # a new range: a new draw
+            app.save_config()
+            app.log(f"隨機 TP/SL 範圍：止盈 +{texts['tp_up']}% / −{texts['tp_down']}%，"
+                    f"止損 −{texts['sl_down']}%（方案「{app.profiles.active_name}」）。")
+        return True
+
+    def _save_and_close(self) -> None:
+        """「儲存」: today's 初始餘額 and the 隨機 range, then close (the other
+        items are saved as they are chosen)."""
+        if self.day_start_input is not None:
+            record = self.app._day_start_record()
+            shown = "" if record is None else f"{record[0]:,.2f}"
+            if self.day_start_input.text().strip() not in ("", shown):
+                self._save_day_start()
+                if not self.day_start_error.isHidden():
+                    return
+        if not self._save_random():
+            return
+        self.accept()
+
+    def _save(self) -> bool:
+        save = getattr(self.app, "save_config", None)
+        if not callable(save):
+            return True
+        try:
+            save()
+            return True
+        except OSError:
+            return False
+
+    # ---- 進場／平倉倒數 ------------------------------------------------------
+    def _load_choices(self) -> None:
+        try:
+            seconds = int(self._data().get("ui", {}).get("entry_countdown_seconds", 15))
+        except (TypeError, ValueError, AttributeError):
+            seconds = 15
+        seconds = max(1, min(60, seconds))
+        self.countdown_seconds.setValue(seconds)
+        preset = seconds if seconds in ENTRY_COUNTDOWN_CHOICES else self.CUSTOM
+        self.countdown_picker.show_choice(preset)
+        self.countdown_seconds.setVisible(preset is self.CUSTOM)
+        self.countdown_unit.setVisible(preset is self.CUSTOM)
+        minutes = rest_close_minutes(self._data())
+        preset = minutes if minutes in REST_CLOSE_MINUTE_CHOICES else self.CUSTOM
+        self.minutes_picker.show_choice(preset)
+        self.custom_input.setText("" if preset is not self.CUSTOM else str(minutes))
+        self._show_custom(preset is self.CUSTOM)
+
+    def _choose_countdown(self, value) -> None:
+        self.countdown_picker.show_choice(value)
+        self.countdown_seconds.setVisible(value is self.CUSTOM)
+        self.countdown_unit.setVisible(value is self.CUSTOM)
+        if value is not self.CUSTOM:
+            self.countdown_seconds.setValue(value)
+        self._save_countdown()
+
+    def _show_custom(self, show: bool) -> None:
+        for widget in (self.custom_before, self.custom_input, self.custom_after,
+                       self.time_input, self.time_after):
+            widget.setVisible(show)
+
+    def _save_countdown(self) -> bool:
+        ui = self._data().setdefault("ui", {})
+        old = ui.get("entry_countdown_seconds", 15)
+        ui["entry_countdown_seconds"] = int(self.countdown_seconds.value())
+        if not self._save():
+            ui["entry_countdown_seconds"] = old
+            self.countdown_seconds.setValue(old)
+            self.custom_error.setText("倒數時間未儲存，請重試。")
+            self.custom_error.show()
+            return False
+        return True
+
+    # ---- 休市前平倉 ----------------------------------------------------------
+    def _choose_minutes(self, value) -> None:
+        self.minutes_picker.show_choice(value)
+        self._show_custom(value is self.CUSTOM)
+        self.custom_error.hide()
+        if value is self.CUSTOM:
+            self.custom_input.setText(str(self._shown_minutes()))
+            self.custom_input.setFocus()
+            self._refresh_next()
+            return
+        self._set_draft(value)
+
+    def _save_custom_text(self) -> None:
+        if self.custom_input.isHidden():
+            return
+        minutes = rest_close_minutes_from_text(self.custom_input.text(), datetime.now(timezone.utc))
+        if minutes is None:
+            low, high = REST_CLOSE_CUSTOM_RANGE
+            self.custom_error.setText(f"請填 {low}–{high} 分鐘，或休市前 4 小時內的時間（例如 05:40）；尚未套用。")
+            self.custom_error.show()
+            return
+        self.custom_error.hide()
+        self._set_draft(minutes)
+
+    def _save_custom_time(self) -> None:
+        if self.time_input.isHidden():
+            return
+        text = self.time_input.text().strip()
+        minutes = rest_close_minutes_from_text(text, datetime.now(timezone.utc)) \
+            if (":" in text or "：" in text) else None
+        if minutes is None:
+            self.custom_error.setText("請填休市前 4 小時內的時間（例如 05:40）；尚未套用。")
+            self.custom_error.show()
+            return
+        self.custom_error.hide()
+        self._set_draft(minutes)
+
+    # ---- draft time → 套用 ------------------------------------------------
+    @property
+    def apply_pending(self) -> bool:
+        return self.draft_minutes is not None
+
+    def _shown_minutes(self) -> int:
+        return self.draft_minutes if self.draft_minutes is not None else rest_close_minutes(self._data())
+
+    def _shown_data(self) -> dict:
+        """This 方案's settings with the draft time (for 「下次 … 平倉」 only)."""
+        data = self._data()
+        if self.draft_minutes is None:
+            return data
+        return dict(data, ui=dict(data.get("ui", {}), rest_close_minutes=self.draft_minutes))
+
+    def _set_draft(self, minutes) -> None:
+        saved = rest_close_minutes(self._data())
+        self.draft_minutes = None if minutes is None or int(minutes) == saved else int(minutes)
+        self._refresh_next()
+
+    def _apply_label(self) -> str:
+        checks = list(self.profile_checks.values())
+        return "套用全部項目" if checks and all(c.isChecked() for c in checks) else "套用勾選項目"
+
+    def _update_apply_button(self) -> None:
+        self.apply_button.setText(self._apply_label())
+        self.apply_button.setEnabled(any(c.isChecked() for c in self.profile_checks.values()))
+        self.apply_dot.move(max(0, self.apply_button.width() - 6), 0)
+        self.apply_dot.setVisible(self.apply_pending)
+        self.apply_dot.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "apply_dot", None) is not None:
+            self.apply_dot.move(max(0, self.apply_button.width() - 6), 0)
+
+    def done(self, result) -> None:
+        """關閉 with a time not applied yet: ask once first."""
+        if getattr(self, "draft_minutes", None) is not None and not self._ask_unapplied():
+            return
+        super().done(result)
+
+    def _ask_unapplied(self) -> bool:
+        """False = stay in 設定 (✕ on the question)."""
+        box = QMessageBox(self)
+        box.setWindowTitle("還沒套用")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"休市前平倉改成 {self.draft_minutes} 分鐘，還沒套用。\n要套用嗎？")
+        apply = box.addButton(self._apply_label(), QMessageBox.ActionRole)
+        apply.setEnabled(self.apply_button.isEnabled())
+        skip = box.addButton("不套用", QMessageBox.ActionRole)
+        box.setDefaultButton(apply if apply.isEnabled() else skip)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is skip:
+            self._discarded = True
+            self.draft_minutes = None
+            return True
+        if clicked is apply:
+            self._apply_minutes(confirm=False)
+            return not self.apply_pending
+        return False
+
+    def _apply_minutes(self, confirm: bool = True) -> None:
+        """套用全部項目／套用勾選項目: every ticked 方案 (this one too) gets
+        the shown 休市前 N 分鐘; unticked ones keep theirs."""
+        profiles = getattr(self.app, "profiles", None)
+        if profiles is None:
+            return
+        minutes = self._shown_minutes()
+        active = getattr(profiles, "active_name", None)
+        names = [name for name, check in self.profile_checks.items() if check.isChecked()]
+        others = [name for name in names if name != active
+                  and isinstance(profiles.data["profiles"].get(name), dict)]
+        if not names:
+            QMessageBox.information(self, "套用", "沒有勾選的方案。")
+            return
+        if confirm:
+            box = QMessageBox(self)
+            box.setWindowTitle("套用時間")
+            box.setIcon(QMessageBox.Question)
+            box.setText(f"把「休市前 {minutes} 分鐘」套用到：{'、'.join(names)}？")
+            cancel = box.addButton("取消", QMessageBox.RejectRole)
+            apply = box.addButton("套用", QMessageBox.AcceptRole)
+            box.setDefaultButton(cancel)
+            box.exec()
+            if box.clickedButton() is not apply:
+                return
+        guard = getattr(self, '_phone_guard', None)
+        if callable(guard) and not guard():
+            QMessageBox.warning(self, "設定已改變", "方案或休市設定已改變，本次未套用。")
+            return
+        if active in names:
+            ui = self._data().setdefault("ui", {})
+            old_active = ui.get("rest_close_minutes")
+            ui["rest_close_minutes"] = int(minutes)
+            if not self._save():
+                ui["rest_close_minutes"] = old_active
+                QMessageBox.warning(self, "儲存失敗", "時間沒有套用，請重試。")
+                self._refresh_next()
+                return
+        old = {}
+        for name in others:
+            ui = profiles.data["profiles"][name].setdefault("ui", {})
+            old[name] = ui.get("rest_close_minutes")
+            ui["rest_close_minutes"] = int(minutes)
+        try:
+            if others:
+                profiles.save()
+        except OSError:
+            for name, value in old.items():
+                profiles.data["profiles"][name]["ui"]["rest_close_minutes"] = value
+            QMessageBox.warning(self, "儲存失敗", "時間沒有套用到其他方案，請重試。")
+        else:
+            self.draft_minutes = None
+        self._refresh_next()
+
     def _refresh_next(self) -> None:
         taipei = timezone(timedelta(hours=8))
-        data = self._data()
-        when = next_rest_close_time(data, datetime.now(timezone.utc))
-        if data.get("ui", {}).get("rest_close_enabled") is not True:
-            self.next_label.setText("這個方案沒有開休市平倉（主畫面勾選後才會執行）")
-        else:
-            self.next_label.setText(
-                "這個方案下次約 " + when.astimezone(taipei).strftime("%m/%d %H:%M") + " 執行（台北時間）"
-                if when else "下次執行時間：無")
-        schedule = getattr(self.app, "rest_close_schedule", None)
-        rows = schedule() if callable(schedule) else []
-        if rows:
-            lines = [f"{i}. {name}：{when.astimezone(taipei).strftime('%m/%d %H:%M')}（休市前 {minutes} 分鐘）"
-                     for i, (when, name, minutes) in enumerate(rows, 1)]
-            self.schedule_label.setText("有開休市平倉的方案（依執行順序）：\n"
-                                        + "\n".join(lines)
-                                        + "\n不管目前開哪個方案，以上都會執行。")
-        else:
-            self.schedule_label.setText("目前沒有方案開啟休市平倉。")
+        now = datetime.now(timezone.utc)
+        data = self._shown_data()
+        when = next_rest_close_time(data, now)
+        minutes = rest_close_minutes(data)
+        text = f"下次 {when.astimezone(taipei):%m/%d %H:%M} 平倉" if when else "下次執行時間：無"
+        custom = not self.custom_input.isHidden()
+        if custom and when:
+            # 「· 下次 12/01 [05:40] 平倉」: the time is its own box.
+            text = f"下次 {when.astimezone(taipei):%m/%d}"
+            if not self.time_input.hasFocus():
+                self.time_input.setText(f"{when.astimezone(taipei):%H:%M}")
+        for widget in (self.time_input, self.time_after):
+            widget.setVisible(custom and when is not None)
+        if custom:
+            text = "· " + text
+            if not self.custom_input.hasFocus():
+                self.custom_input.setText(str(minutes))
+        self.run_label.setText(text)
+        from .rest_reminders import early_close_for_moment, normal_rest_start
+        rest = when + timedelta(minutes=minutes) if when else None
+        special = early_close_for_moment(rest) if rest else None
+        if special is not None:
+            normal = normal_rest_start(rest).astimezone(taipei)
+            self.holiday_note.setText(
+                f"● {rest.astimezone(taipei):%m/%d} 美國假日（{special.name}），黃金通常提早休市 "
+                f"{rest.astimezone(taipei):%H:%M}（平常 {normal:%H:%M}），改在 {when.astimezone(taipei):%H:%M} 平倉。"
+                "時間以 CME 慣例推算，跟平台不同請在「自訂」改。")
+        self.holiday_note.setVisible(special is not None)
+        self._refresh_profiles(now)
 
-    def _save_minutes(self) -> None:
-        data = getattr(getattr(self.app, "store", None), "data", None)
-        if data is None:
-            return
-        old = data.setdefault("ui", {}).get("rest_close_minutes")
-        preset = self.minutes_combo.currentData()
-        self.custom_minutes.setVisible(preset is None)
-        data["ui"]["rest_close_minutes"] = int(preset if preset is not None else self.custom_minutes.value())
-        try:
-            self.app.save_config()
-        except OSError:
-            data["ui"]["rest_close_minutes"] = old
-            QMessageBox.warning(self, "儲存失敗", "執行時間未儲存，請重試。")
-        self._refresh_next()
+    def _profile_rows(self, now):
+        """[(time, name, minutes, on, active)] of every 方案, soonest first."""
+        profiles = getattr(self.app, "profiles", None)
+        active = getattr(profiles, "active_name", "")
+        names = profiles.names() if profiles is not None else []
+        rows = []
+        for name in names:
+            try:
+                config = self._data() if name == active else profiles.load_profile(name)
+            except Exception:
+                continue
+            when = next_rest_close_time(config, now)
+            rows.append((when, name, rest_close_minutes(config),
+                         config.get("ui", {}).get("rest_close_enabled") is True, name == active))
+        far = datetime.max.replace(tzinfo=timezone.utc)
+        return sorted(rows, key=lambda row: (row[0] or far, row[1]))
+
+    def _refresh_profiles(self, now=None) -> None:
+        grid = self.schedule_grid
+        while grid.count():
+            item = grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.profile_checks = {}
+        now = now or datetime.now(timezone.utc)
+        rows = self._profile_rows(now)
+        grid.addWidget(QLabel("要執行休市平倉的方案（勾選就開啟，依執行順序）：", self.schedule_box), 0, 0, 1, 2)
+        taipei = timezone(timedelta(hours=8))
+        for index, (when, name, minutes, on, active) in enumerate(rows, 1):
+            check = QCheckBox(f"{index}.  {name}" + ("（目前方案）" if active else ""), self.schedule_box)
+            check.setObjectName("restCloseProfile")
+            check.setChecked(on)
+            install_checkmark_only_indicator(check)
+            check.toggled.connect(lambda checked, n=name: self._set_profile_enabled(n, checked))
+            self.profile_checks[name] = check
+            grid.addWidget(check, index, 0)
+            moment = f"{when.astimezone(taipei):%m/%d %H:%M}" if when else "—"
+            label = QLabel(f"{moment}（休市前 {minutes} 分鐘）", self.schedule_box)
+            label.setStyleSheet("color:#c9c2d6;" if on else "color:#6f6980;")
+            grid.addWidget(label, index, 1)
+        foot = QLabel("不管目前開哪個方案，有勾的都會執行。", self.schedule_box)
+        foot.setProperty("muted", True)
+        grid.addWidget(foot, len(rows) + 1, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
+        self._update_apply_button()
+
+    def _set_profile_enabled(self, name: str, checked: bool) -> None:
+        profiles = getattr(self.app, "profiles", None)
+        if name == getattr(profiles, "active_name", None):
+            # The main-window checkbox asks, saves and keeps both in step.
+            box = getattr(self.app, "rest_close_checkbox", None)
+            if box is not None:
+                box.setChecked(checked)
+        elif profiles is not None:
+            confirm = getattr(self.app, "_confirm_rest_close_enable", None)
+            if not checked or not callable(confirm) or confirm():
+                stored = profiles.data["profiles"].get(name)
+                if isinstance(stored, dict):
+                    ui = stored.setdefault("ui", {})
+                    old = ui.get("rest_close_enabled")
+                    ui["rest_close_enabled"] = bool(checked)
+                    try:
+                        profiles.save()
+                    except OSError:
+                        ui["rest_close_enabled"] = old
+                        QMessageBox.warning(self, "儲存失敗", f"方案「{name}」的休市平倉設定未儲存，請重試。")
+        QTimer.singleShot(0, self._refresh_next)
 
     def _confirm_all_positions(self, caption: str) -> bool:
         box = QMessageBox(self)
@@ -9791,6 +16447,7 @@ class SettingsDialog(ThemedDialog):
                 role_text = "場內" if role == "internal" else "場外"
                 form.addRow(f"{role_text}視窗標題規則", entry)
             checkbox = QCheckBox("填入資料前先點擊已校準的新增訂單按鈕")
+            install_checkmark_only_indicator(checkbox)
             checkbox.setChecked(
                 bool(self.draft["platforms"][platform]["open_panel_before_fill"])
             )
@@ -9805,7 +16462,7 @@ class SettingsDialog(ThemedDialog):
             "cTrader 原本輸入方式（每個新方案預設）", "native"
         )
         self.ctrader_mode_combo.addItem(
-            "與 Gooey 相同：依 point_size 換算點數", "gooey"
+            "券商版 cTrader 方式：依 point_size 換算點數", "gooey"
         )
         selected = ctrader_mode_for_profile(
             self.draft, self.app.profiles.active_name
@@ -9817,7 +16474,9 @@ class SettingsDialog(ThemedDialog):
             "只有此方案及目前試算表網址會使用此設定。\n"
             "更改方案名稱或試算表網址後，視為新方案並恢復原本方式。\n"
             "原本方式若連續兩次輸入小數只留下整數，程式會停止並詢問"
-            "是否切換；不會自行更換，也不會自動下單。"
+            "是否切換；不會自行更換，也不會自動下單。\n"
+            "綁定的是券商版 cTrader（例如 GooeyTrade cTrader）時，"
+            "那一邊會自動用券商版 cTrader 方式。"
         )
         help_label.setWordWrap(True)
         form.addRow(help_label)
