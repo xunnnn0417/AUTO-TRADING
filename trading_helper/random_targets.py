@@ -7,6 +7,9 @@ trade so the positions do not all look the same. The sheet is never written.
 - One draw per trade: it is redrawn only after a close, when the sheet's TP/SL
   points change (自動調 SL, a hand edit), or when the option is turned on again.
   Fill, sync, recovery all use the same numbers.
+- 最後一單 (limit_sides): the side whose sheet value takes the 場內 balance to
+  最大虧損 (運算區 F7) or 帳號獲利目標 (運算區 B9) keeps the sheet's value;
+  the other side is still drawn. Daily lines do not count.
 
 Per 方案 in ui["random_tpsl"]:
   enabled, confirmed, tp_up, tp_down, sl_down (percent strings),
@@ -91,14 +94,58 @@ def new_draw(item, found, rng=random, now=None) -> dict:
     return {"basis": basis(item), **factors, "at": time.time() if now is None else now}
 
 
-def apply(item, draw: dict):
+def limit_lines(values) -> tuple[Decimal | None, Decimal | None]:
+    """(最大虧損餘額 運算區 F7, 帳號目標餘額 運算區 B9) - both balances -
+    from the ruler's sheet read; None where missing."""
+    calc = values.get("運算區") if isinstance(values, dict) else None
+    if not isinstance(calc, dict):
+        return None, None
+
+    def number(cell):
+        try:
+            value = Decimal(str(calc.get(cell, "")).replace(",", "").strip())
+        except (InvalidOperation, ValueError):
+            return None
+        return value if value.is_finite() else None
+    floor, goal = number("F7"), number("B9")
+    return (floor if floor is not None and floor >= 0 else None,
+            goal if goal is not None and goal > 0 else None)
+
+
+def limit_sides(item, floor, goal) -> frozenset:
+    """最後一單: "sl" when the sheet's 場內止損 takes the balance to 最大虧損
+    (floor), "tp" when its 場內止盈 takes it to 帳號獲利目標 (goal). That side
+    is not drawn: 隨機 would stop just short of the line. Money from the
+    sheet's own lots; one price step of slack for the sheet's rounding."""
+    from .products import sheet_usd_per_point
+    try:
+        balance = item.internal_balance
+        size = sheet_usd_per_point(item, "internal") or contract_size(item.symbol)
+        if balance is None or size is None:
+            return frozenset()
+        inside = item.internal
+        slack = Decimal(1).scaleb(-int(item.price_digits)) * abs(inside.lot) * size + Decimal("0.01")
+        sides = set()
+        if floor is not None and balance - abs(inside.sl_points) * abs(inside.lot) * size <= floor + slack:
+            sides.add("sl")
+        if goal is not None and balance + abs(inside.tp_points) * abs(inside.lot) * size >= goal - slack:
+            sides.add("tp")
+        return frozenset(sides)
+    except (AttributeError, InvalidOperation, TypeError, ValueError):
+        return frozenset()
+
+
+def apply(item, draw: dict, keep=frozenset()):
     """The instruction with the drawn 場內 TP/SL and 場外 following by the
-    same gap. Unchanged when the result would not be a valid trade."""
+    same gap. Unchanged when the result would not be a valid trade. A side
+    in `keep` ("tp" / "sl", see limit_sides) stays the sheet's value."""
     step = Decimal(1).scaleb(-int(item.price_digits))
     try:
         tp_factor, sl_factor = Decimal(str(draw["tp"])), Decimal(str(draw["sl"]))
     except (KeyError, InvalidOperation, ValueError):
         return item
+    tp_factor = Decimal(1) if "tp" in keep else tp_factor
+    sl_factor = Decimal(1) if "sl" in keep else sl_factor
     inside, outside = item.internal, item.external
     tp = (inside.tp_points * tp_factor).quantize(step, ROUND_HALF_UP)
     sl = (inside.sl_points * sl_factor).quantize(step, ROUND_HALF_UP)

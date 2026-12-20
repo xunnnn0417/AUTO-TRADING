@@ -258,6 +258,28 @@ class MobileServer(QObject):
         self.pip_stream = None  # set by RemoteController (computer-rendered PiP video)
         self.pip_silent = False
         self.pip_active = False
+        self._pip_pages: dict = {}   # phone page -> its PiP state, see _pip_page
+
+    PIP_PAGE_SECONDS = 30 * 60
+
+    def _pip_page(self, sock, page, silent, active):
+        """(silent, open) over every phone page. Kept per page: an old Safari
+        tab or the home-screen app saying 「not open」 used to cancel the page
+        whose PiP was open, and the computer stopped its stream (2026-12-14).
+        A page whose connection dropped (phone locked) still counts for half
+        an hour, as before."""
+        now = time.monotonic()
+        self._pip_pages[page] = dict(silent=silent, active=active, sock=sock, at=now)
+        self._pip_pages = {key: entry for key, entry in self._pip_pages.items() if entry["active"]
+                           and (entry["sock"] in self.sockets or now - entry["at"] < self.PIP_PAGE_SECONDS)}
+        pages = list(self._pip_pages.values())
+        return any(entry["silent"] for entry in pages), bool(pages)
+
+    def _pip_gone(self, sock):
+        """Its connection dropped: the half hour starts now."""
+        for entry in self._pip_pages.values():
+            if entry["sock"] is sock:
+                entry["sock"], entry["at"] = None, time.monotonic()
 
     @property
     def local_origin(self):
@@ -529,7 +551,7 @@ class MobileServer(QObject):
                 self._respond(sock, 200, b'{"paired":true}', "application/json", [f"Set-Cookie: {cookie}"])
                 self.changed.emit()
                 return
-            live = re.fullmatch(r"/pip/live/([a-f0-9]{32})/(live\.m3u8|seg\d{5}\.ts)", path)
+            live = re.fullmatch(r"/pip/live/([a-f0-9]{32})/(live\.m3u8|seg\d{5,9}\.ts)", path)
             if method == "GET" and live and not length:
                 # The random path token is only sent to paired phones over the
                 # authenticated WebSocket; iOS's player may not send the cookie.
@@ -684,6 +706,7 @@ class MobileServer(QObject):
             sock.disconnected.connect(lambda target=sock: (
                 self.sockets.pop(target, None),
                 pip_diag.note("phone_disconnected", phones=len(self.sockets))))
+            sock.disconnected.connect(lambda target=sock: self._pip_gone(target))
             sock.disconnected.connect(sock.deleteLater)
             self.send(sock, {"type": "state", "revision": self.revision, "lease": self.lease,
                              "state": self.state, "operation": self.store.latest(device)})
@@ -706,6 +729,10 @@ class MobileServer(QObject):
                 # Display only: the phone PiP went silent (another app has the sound),
                 # so the computer-drawn PiP shows 「鎖定不更新」 next to the time.
                 silent, active = payload.get("on") is True, payload.get("active") is True
+                page = payload.get("page")
+                if not (isinstance(page, str) and re.fullmatch(r"[a-z0-9]{1,16}", page)):
+                    page = f"socket{id(sock)}"      # a page from before page ids
+                silent, active = self._pip_page(sock, page, silent, active)
                 if (silent, active) != (self.pip_silent, self.pip_active):
                     from . import pip_diag
                     pip_diag.note("phone_pip", silent=silent, active=active)
@@ -714,8 +741,8 @@ class MobileServer(QObject):
             if payload.get("type") == "pip_event":
                 # Display diagnostics only: why the phone PiP video paused / reloaded.
                 reason = payload.get("reason")
-                if reason in ("paused", "waiting", "reload_stalled", "reload_error", "reload_replaced",
-                              "released"):
+                if reason in ("paused", "paused_stall", "waiting", "reload_stalled", "reload_error",
+                              "reload_replaced", "released"):
                     from . import pip_diag
                     pip_diag.note("phone_pip_event", reason=reason, active=payload.get("active") is True,
                                   hidden=payload.get("hidden") is True)

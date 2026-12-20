@@ -522,12 +522,13 @@ class SidePanelTests(unittest.TestCase):
         panel.sync_from_main()
         self.assertFalse(panel.warnings['internal_balance'].isHidden())
         self.w._balance_warning_context = None
-        panel.inputs['expected_sl_combined'].setText('-15')
-        self.w.parameter_inputs['expected_sl_combined'].setText('-15')
+        panel.inputs['expected_sl_combined'].setText('-13.5')
+        self.w.parameter_inputs['expected_sl_combined'].setText('-13.5')
         panel.sync_from_main()
         self.assertTrue(panel.warnings['internal_balance'].isHidden())
         self.assertFalse(panel.warnings['expected_sl_combined'].isHidden())
-        self.w.reader.read = lambda _: replace(self.w.instruction, expected_sl_points=Decimal('-15'))
+        # Wider but inside 原始 −2.5 點: no warning (−15 would be 「太遠」).
+        self.w.reader.read = lambda _: replace(self.w.instruction, expected_sl_points=Decimal('-13.5'))
         self.w.reader.read_a1_values = lambda config, cells: {cell: '' for cell in cells}
         self.w._read_sheet_task()
         self.qtapp.processEvents()
@@ -642,6 +643,11 @@ class SidePanelTests(unittest.TestCase):
         panel.calendar.source_times = dict.fromkeys(SOURCE_URLS, now)
         panel.calendar.events = [CalendarEvent(now + timedelta(days=10), 'USD', 'GDP')]
         panel.calendar.news = [Announcement(now-timedelta(hours=1), '香港電台財經', '金價受美元走強影響')]
+        # 固定沒有假日／季度到期列：真實日期靠近聖誕節、期貨到期時，結果才不會變。
+        for name in ('holiday_events', 'index_expiry_events'):
+            rows = patch(f'trading_helper.calendar_events.{name}', return_value=[])
+            rows.start()
+            self.addCleanup(rows.stop)
         panel.update_events()
         self.assertNotIn('10 天', panel.events_button.text())
         self.assertIn('下一場', panel.events_button.text())

@@ -278,6 +278,47 @@ class FillGuardTests(unittest.TestCase):
                     write.assert_not_called()
                     self.assertEqual(start.call_count, int(choice == '維持原值並進場'))
 
+    def test_expected_sl_too_far_asks_to_draw_again(self):
+        # 原始 −7.6, 預期 −11.15 (made from an older 原始): 3.55 點 > 2.5 → ask.
+        self.calibrated()
+        w = self.w
+        w.instruction = gui.replace(
+            sample(), original_sl_points=D('-7.6'), expected_sl_points=D('-11.15'),
+        )
+        w._show_instruction(w.instruction)
+        self.assertTrue(w.expected_sl_warning_badge.isVisibleTo(w))
+        self.assertIn('可能是試算表改過', w.expected_sl_warning_badge.toolTip())
+        w.auto_entry_on_fill_both.blockSignals(True)
+        w.auto_entry_on_fill_both.setChecked(True)
+        w.auto_entry_on_fill_both.blockSignals(False)
+        w.internal_platform.setCurrentText('cTrader')
+        w.external_platform.setCurrentText('MT5')
+        for choice in ('取消', None, '維持原值並進場'):
+            seen = []
+            with self.subTest(choice=choice), \
+                 patch.object(gui.ThemedMessageBox, 'exec', sl_box(choice, seen)), \
+                 patch.object(w, '_start_fill_worker') as start, \
+                 patch.object(w, 'update_all_trade_parameters') as write:
+                w.fill_both()
+                self.assertEqual(len(seen), 1)
+                title, text, buttons = seen[0]
+                self.assertEqual(title, '確認預期止損')
+                self.assertIn('預期比原始遠了 3.55 點，超過 2.5 點的範圍', text)
+                self.assertIn('（-7.60～-10.10 之間）', text)
+                self.assertNotIn('保證金', text)
+                proposed = D(buttons[0].removeprefix('改為 ').removesuffix(' 並進場'))
+                self.assertTrue(D('-10.10') <= proposed <= D('-7.60'))
+                self.assertEqual(buttons[1:], ['維持原值並進場', '取消'])
+                write.assert_not_called()
+                self.assertEqual(start.call_count, int(choice == '維持原值並進場'))
+        # Inside the range (2.5 點 exactly) or 預期 closer than 2.5: no question.
+        for expected in ('-10.10', '-8.72'):
+            w.instruction = gui.replace(
+                sample(), original_sl_points=D('-7.6'), expected_sl_points=D(expected),
+            )
+            w._expected_sl_warning_latch = None
+            self.assertIsNone(w._current_expected_sl_warning_values())
+
     def test_tighter_sl_confirmation_also_asks_when_one_side_is_another_device(self):
         # Same rule whatever the other side is: 其他裝置 / 無 used to skip it.
         self.calibrated()

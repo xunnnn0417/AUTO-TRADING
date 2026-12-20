@@ -123,12 +123,14 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(value["entry_ago"], "6 分 12 秒")
         self.assertRegex(value["entered"], r"^\d\d:\d\d:\d\d$")
         html = ps.main_html(value)
-        for part in ("持倉中", "距上次進場", "6 分 12 秒", "（" + value["entered"] + "）"):
+        for part in ("持倉中", "本筆已進場", "6 分 12 秒", "（" + value["entered"] + "）"):
             self.assertIn(part, html)
         self.assertNotIn("平倉", html)
         plain = [text for text, _ in ps.side_choices(value)]
-        self.assertEqual(plain[0], f"● 持倉中  距上次進場 6 分 12 秒（{value['entered']}）")
-        self.assertIn("● 持倉中  距上次進場 6 分 12 秒", plain)        # no room for the time: without it
+        self.assertEqual(plain[0], f"● 持倉中  本筆已進場 6 分 12 秒（{value['entered']}）")
+        self.assertIn("● 持倉中  本筆已進場 6 分 12 秒", plain)        # no room for the time: without it
+        self.assertIn("● 持倉中  已進場 6 分 12 秒", plain)            # less room: the shorter word
+        self.assertFalse(any("上次" in text for text in plain))
         self.assertEqual(plain[-1], "● 持倉中")
         self.assertFalse(any("平倉" in text for text in plain))
         self.assertEqual((ps.phone(value)["entry_at"], ps.phone(value)["entered"]), (round(NOW - 372), value["entered"]))
@@ -326,7 +328,7 @@ class PhonePageTests(unittest.TestCase):
         self.assertEqual(self.page(live_pnl={"x": 1}, position_status=held), [False, False, "持倉中"])
         held.update(entry_at=NOW - 372, entered="02:16:43")
         self.assertEqual(self.page(live_pnl={"x": 1}, position_status=held)[:2], [False, False])
-        self.assertRegex(self.page(live_pnl={"x": 1}, position_status=held)[2], r"^持倉中距上次進場 \d+ 分 \d\d 秒（02:16:43）$")
+        self.assertRegex(self.page(live_pnl={"x": 1}, position_status=held)[2], r"^持倉中本筆已進場 \d+ 分 \d\d 秒（02:16:43）$")
 
     def test_another_profiles_position_or_closed_card_leaves_it_alone(self):
         for other in (dict(live_pnl={"x": 1}), dict(live_closed={"profile": "B"})):

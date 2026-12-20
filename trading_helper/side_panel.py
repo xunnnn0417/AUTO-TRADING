@@ -566,7 +566,7 @@ class SideQuickPanel(QWidget):
             html = options[index]
             label.setFixedWidth(widths[index])
             if value['held'] and value.get('entry_ago'):
-                tip = f"距上次進場 {value['entry_ago']}（{value['entered']}）"
+                tip = f"本筆已進場 {value['entry_ago']}（{value['entered']}）"
             else:
                 tip = f"距上次平倉 {value['ago']}（{value['clock']}）" if value['ago'] else '沒有平倉紀錄'
             label.setToolTip(f"{value['word']}\n{tip}")

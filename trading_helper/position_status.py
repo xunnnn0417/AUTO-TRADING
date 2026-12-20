@@ -177,7 +177,7 @@ def main_html(value) -> str:
         # 持倉中: how long since it was entered (same look as 距上次平倉).
         if not value.get("entry_ago"):
             return left
-        return (left + "<span style='color:#3a3545'>　│　</span>" + _since("距上次進場", value["entry_ago"])
+        return (left + "<span style='color:#3a3545'>　│　</span>" + _since("本筆已進場", value["entry_ago"])
                 + f" <span style='color:#8d879b'>（{value['entered']}）</span>")
     if not value["ago"]:
         return left + "<span style='color:#8d879b'>　│　沒有平倉紀錄</span>"
@@ -189,7 +189,9 @@ def side_choices(value) -> list:
     """[(plain text for measuring, html)], longest first: the side panel shows
     the first one that fits beside 「已核對 …」."""
     dot, word = DOT.format(**value), "● " + value["word"]
-    ago, what = (value.get("entry_ago"), "進場") if value["held"] else (value["ago"], "平倉")
+    # 持倉中 counts from this trade's entry (「本筆已進場」), 沒有持倉 from the last close.
+    ago, labels = ((value.get("entry_ago"), ("本筆已進場", "已進場", "進場")) if value["held"]
+                   else (value["ago"], ("距上次平倉", "上次平倉", "平倉")))
     if not ago:
         return [(word, dot)]
     out = []
@@ -198,11 +200,11 @@ def side_choices(value) -> list:
         clock = value["entered"]
         out = [(f"{word}  {label} {ago}（{clock}）",
                 f"{dot}&nbsp; {_since(label, ago)} <span style='color:#8d879b'>（{clock}）</span>")
-               for label in ("距上次進場", "上次進場", "進場")]
+               for label in labels]
     out += [(f"{word}  {label} {ago}", f"{dot}&nbsp; {_since(label, ago)}")
-            for label in ("距上次" + what, "上次" + what, what)]
+            for label in labels]
     short = ago.rpartition(" ")[0].rpartition(" ")[0]       # 「6 分 12 秒」 -> 「6 分」
     if short:
         out += [(f"{word}  {label} {short}", f"{dot}&nbsp; {_since(label, short)}")
-                for label in ("上次" + what, what)]
+                for label in labels[1:]]
     return out + [(word, dot)]

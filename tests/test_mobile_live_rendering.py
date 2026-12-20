@@ -179,10 +179,12 @@ class MobilePipFollowTests(unittest.TestCase):
         return result
 
     def test_profile_switch_catches_up_and_follows_new_segments(self):
+        # Catches up to 4 s behind the newest picture (PIP_BEHIND), not right
+        # to it: a thin buffer made iOS pause the PiP (2026-12-14).
         self.evaluate('pipSync();state.live_profile="Funded";pipSync();')
-        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 8.5)
+        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 6)
         self.evaluate('edge=11;pipCatchUp();')
-        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 9.5)
+        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 7)
         self.assertEqual(self.evaluate('pip.video.dataset.hls').toString(), "same-stream")
         self.assertEqual(self.evaluate('draws').toInt(), 2)
 
@@ -194,12 +196,12 @@ class MobilePipFollowTests(unittest.TestCase):
 
     def test_same_profile_closure_catches_up_without_changing_stream(self):
         self.evaluate('state.live_pnl={price:10};pipSync();state.live_pnl=null;state.live_closed={ticket:"T1",outcome:"tp"};pipSync();')
-        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 8.5)
+        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 6)
         self.assertEqual(self.evaluate('pip.video.dataset.hls').toString(), "same-stream")
 
     def test_closed_balance_result_catches_up_once(self):
         self.evaluate('state.live_closed={ticket:"T1",balance:""};pipSync();state.live_closed.balance="53000";pipSync();')
-        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 8.5)
+        self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 6)
         self.evaluate('pip.catchUpUntil=0;pip.video.currentTime=4;pipSync();')
         self.assertEqual(self.evaluate('pip.video.currentTime').toNumber(), 4)
 

@@ -51,6 +51,18 @@ def interactive_desktop() -> bool:
     return True
 
 
+def keep_pip_address(store, stream) -> None:
+    """The same PiP stream address after a LAB restart: an open phone PiP
+    keeps asking it and carries on, instead of a dead address until its page
+    is opened again (2026-12-14). Only paired phones get it (authenticated
+    socket), as before."""
+    saved = store.setting("pip_stream_token")
+    if re.fullmatch(r"[a-f0-9]{32}", saved or ""):
+        stream.token = saved
+    else:
+        store.set_setting("pip_stream_token", stream.token)
+
+
 class RemoteController(QObject):
     def __init__(self, app):
         super().__init__(app)
@@ -100,6 +112,7 @@ class RemoteController(QObject):
         # Computer-rendered PiP video (see pip_stream); idle unless a phone plays it.
         from .pip_stream import PipStream, FPS
         self.pip_stream = PipStream(self._render_pip_frame)
+        keep_pip_address(self.store, self.pip_stream)
         self.server.pip_stream = self.pip_stream
         self._pip_bar = None
         self.pip_timer = QTimer(self)
@@ -261,6 +274,8 @@ class RemoteController(QObject):
     def _report(self, result):
         if self.active:
             self.active["report"] = {key: result.get(key) for key in ("title", "message", "success")}
+            if isinstance(result.get("push"), dict):
+                self.active["push"] = dict(result["push"])
             self.last_busy = time.monotonic()
 
     def _single_report(self, result):
@@ -272,6 +287,8 @@ class RemoteController(QObject):
         role = result.get("role")
         if role not in ("internal", "external"):
             return
+        # A one-side entry sends its own push (gui), never the two-side one.
+        self.active["single"] = True
         side = "場內" if role == "internal" else "場外"
         lines = [f"{side}（{result.get('platform', '')}）：已確認進場",
                  f"{side}成交價：{result.get('entry', '')}"]
@@ -686,7 +703,7 @@ class RemoteController(QObject):
         scope = ui.get("rest_close_all", {})
         from datetime import datetime, timedelta, timezone
         from .calendar_events import format_event_time
-        from .gui import next_rest_close_time
+        from .gui import next_rest_close_time, rest_close_notice, rest_starts_for
         from .rest_reminders import rest_occurrences
         now = datetime.now(timezone.utc)
         revision = self._rest_revision()
@@ -698,6 +715,8 @@ class RemoteController(QObject):
         rest = next((t for t in rest_occurrences({"enabled": True}, now) if t > now), None)
         next_rest = (f"下次黃金例行休市：{rest.astimezone(taipei):%m/%d} {format_event_time(rest)}（台北）"
                      if rest else "")
+        # This 方案's rest (the sheet note 「關單時間」 may make it earlier).
+        close_rest = min((t for t in rest_starts_for(self.app.store.data, now) if t > now), default=None)
         # Same wording as the computer's 休市平倉設定.
         when = next_rest_close_time(self.app.store.data, now)
         if ui.get("rest_close_enabled") is not True:
@@ -725,10 +744,11 @@ class RemoteController(QObject):
                           "external": scope.get("external") is True,
                           "next": next_close, "schedule": schedule, "revision": revision,
                           "countdown": seconds,
-                          "rest_at": rest.timestamp() if rest else None,
+                          "rest_at": close_rest.timestamp() if close_rest else None,
+                          "note": rest_close_notice(self.app.store.data, now),
                           "profiles": [dict(name=name, minutes=minutes, checked=on, active=active,
-                                            when=at.timestamp() if at else None)
-                                       for at, name, minutes, on, active in rows]}}
+                                            when=at.timestamp() if at else None, note=note)
+                                       for at, name, minutes, on, active, note in rows]}}
         value["random"] = self._random_settings()
         self._rest_settings_cache = (cache_key, value)
         return value
@@ -882,7 +902,10 @@ class RemoteController(QObject):
                 names = [n for n, c in editor.profile_checks.items() if c.isChecked()]
                 if set(names) != set(request['profiles']):
                     raise ValueError('勾選方案已改變，請查看最新設定後再操作。')
-                minutes = rest_close_minutes_from_text(request['time'], datetime.now(timezone.utc))
+                from .gui import rest_starts_for
+                now = datetime.now(timezone.utc)
+                minutes = rest_close_minutes_from_text(request['time'], now,
+                                                       rest_starts_for(self.app.store.data, now))
                 if minutes is None:
                     raise ValueError('請填 1–240 分鐘，或休市前 4 小時內的時間。')
                 editor.draft_minutes = minutes
@@ -991,6 +1014,8 @@ class RemoteController(QObject):
         if item.get("sheet_notice") and not report:
             result.update(item["sheet_notice"])
         result["popup_required"] = status != 'completed' and not item.get("receipt_shown", False)
+        if item["action"] == "fill_both":
+            self._push_entry_result(item)
         self.store.finish(item["device"], item["id"], status, result)
         self.active = None
         self.server.reply(item["device"], {"type": "result", "operation": self.store.latest(item["device"])})
@@ -1001,6 +1026,26 @@ class RemoteController(QObject):
             self.dialog = None
             self.consumed_dialog = None
         self.server.publish(self.snapshot())
+
+    def _push_entry_result(self, item):
+        """下單 pressed on the phone: the person may be watching TradingView,
+        so the result comes as a push like the news ones, whether or not the
+        entry succeeded (使用者 2026-12-18 定案 v2). Not for a one-side entry
+        (it sends its own), 只填入 without an entry, or a stop the person
+        pressed before anything ran."""
+        push = getattr(self.app, "_push_trade_message", None)
+        if push is None or item.get("single"):
+            return
+        message = item.get("push")
+        if not message:
+            if item.get("stop_requested") or not self.app.auto_entry_on_fill_both.isChecked():
+                return
+            if not (item["errors"] or item["tasks"]):
+                return
+            notice = item.get("sheet_notice") or {}
+            message = dict(title=str(notice.get("title") or "進場結果待確認"),
+                           body="請回 LAB 處理" if notice else "請回 LAB 核對兩邊")
+        push(str(message.get("title") or "進場結果待確認"), str(message.get("body") or ""))
 
     def _reject(self, device, identifier, message):
         self.server.reply(device, dict(type="rejected", id=identifier, message=message))

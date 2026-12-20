@@ -63,6 +63,180 @@ KEYEVENTF_KEYUP = 0x0002
 VK_LSHIFT = 0xA0
 VK_LMENU = 0xA4
 VK_RIGHT = 0x27
+HWND_NOTOPMOST = -2
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+SWP_KEEP_PLACE = 0x0001 | 0x0002 | 0x0010   # no size, no move, no activation
+
+# The platform LAB operates stays above every other window during that one
+# operation (2026-12-15): an always-on-top window (the Jarvis card) sat on
+# the order box and LAB had to stop without clicking. Given back right after,
+# also when the operation fails or is stopped.
+_ON_TOP: ContextVar = ContextVar("platforms_on_top", default=None)
+# LAB's own operation hint (「按 ESC 或右鍵取消」, the countdowns) stays above
+# the platform it puts on top: native handles, set once by the main window.
+KEEP_ABOVE_PLATFORM: list = []
+
+
+def _on_top_file():
+    from .config import APP_DIR
+    return APP_DIR / "diagnostics" / "platforms-on-top.json"
+
+
+def _window_pid_of(handle: int) -> int:
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(int(handle), ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _remember_on_top(held: dict) -> None:
+    """On disk while held: LAB closing in the middle of an operation must not
+    leave a platform above everything (release_left_on_top at next start)."""
+    try:
+        import json
+        path = _on_top_file()
+        ours = [[handle, pid] for handle, pid in held.items() if pid]
+        if ours:
+            path.write_text(json.dumps(ours), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _is_topmost(handle: int) -> bool:
+    try:
+        return bool(user32.GetWindowLongW(int(handle), GWL_EXSTYLE) & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def hold_on_top(handle) -> None:
+    """Inside platforms_on_top(): put this platform window above every other
+    window, again at each call (an always-on-top window may have come up since).
+    No activation, size or position change. Outside it: nothing."""
+    held = _ON_TOP.get()
+    if held is None or not handle:
+        return
+    handle = int(handle)
+    if handle not in held:
+        # Already above all by the user's own choice: leave it that way after.
+        held[handle] = 0 if _is_topmost(handle) else (_window_pid_of(handle) or -1)
+        _remember_on_top(held)
+    user32.SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_KEEP_PLACE)
+    for own in KEEP_ABOVE_PLATFORM:
+        if user32.IsWindowVisible(own):
+            user32.SetWindowPos(own, HWND_TOPMOST, 0, 0, 0, 0, SWP_KEEP_PLACE)
+
+
+def _give_back(handles) -> None:
+    for handle in handles:
+        try:
+            if user32.IsWindow(handle):
+                user32.SetWindowPos(handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_KEEP_PLACE)
+        except Exception:
+            pass
+
+
+@contextmanager
+def platforms_on_top():
+    """One LAB operation on the platforms (entry, SL/TP sync, closing): each
+    platform window it brings forward stays on top until the operation ends."""
+    if _ON_TOP.get() is not None:
+        yield
+        return
+    held: dict = {}
+    token = _ON_TOP.set(held)
+    try:
+        yield
+    finally:
+        _ON_TOP.reset(token)
+        _give_back([handle for handle, pid in held.items() if pid])
+        if held:
+            _remember_on_top({})
+
+
+BUSY_SECONDS = 15     # operation-busy.json: valid this long after each renewal
+BUSY_RENEW = 5        # renewed this often while LAB operates the platforms
+_BUSY_LOCK = threading.Lock()
+_BUSY = {"count": 0, "what": "", "stop": None}
+
+
+def _busy_file():
+    from .config import APP_DIR
+    return APP_DIR / "operation-busy.json"
+
+
+def _write_busy() -> None:
+    try:
+        import json
+        import os
+        path = _busy_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps({"until": round(time.time() + BUSY_SECONDS, 1), "by": "LAB",
+                                    "what": _BUSY["what"], "pid": os.getpid()},
+                                   ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+    except Exception:
+        pass
+
+
+@contextmanager
+def operation_busy(what: str = ""):
+    """While LAB operates the platforms (entry with its countdown, SL/TP
+    sync, closing): operation-busy.json in LAB's own folder says so, so other
+    programs on this computer - the Jarvis card (使用者 2026-12-16) - keep
+    out of the boxes LAB clicks. Renewed every BUSY_RENEW s with 「until」
+    BUSY_SECONDS ahead; removed when the last operation ends. LAB closing
+    mid-way leaves a file that expires by itself."""
+    with _BUSY_LOCK:
+        _BUSY["count"] += 1
+        first = _BUSY["count"] == 1
+        if first:
+            _BUSY["what"] = str(what or "")
+            stop = _BUSY["stop"] = threading.Event()
+            _write_busy()
+
+            def renew() -> None:
+                while not stop.wait(BUSY_RENEW):
+                    with _BUSY_LOCK:
+                        if stop.is_set():
+                            return
+                        _write_busy()
+
+            threading.Thread(target=renew, name="operation-busy", daemon=True).start()
+    try:
+        yield
+    finally:
+        with _BUSY_LOCK:
+            _BUSY["count"] -= 1
+            if _BUSY["count"] <= 0:
+                _BUSY["count"] = 0
+                if _BUSY["stop"] is not None:
+                    _BUSY["stop"].set()
+                    _BUSY["stop"] = None
+                try:
+                    _busy_file().unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
+def release_left_on_top() -> None:
+    """At start-up: give back what an operation cut short by LAB closing left
+    on top. Only windows LAB put there (same window, same program)."""
+    try:
+        import json
+        path = _on_top_file()
+        if not path.exists():
+            return
+        left = json.loads(path.read_text(encoding="utf-8"))
+        _give_back([int(handle) for handle, pid in left
+                    if user32.IsWindow(int(handle)) and _is_topmost(int(handle))
+                    and _window_pid_of(int(handle)) == int(pid)])
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 class PAINTSTRUCT(ctypes.Structure):
@@ -834,6 +1008,11 @@ class WindowController:
         raise AutomationError("無法辨識滑鼠游標下方的視窗。")
 
     def focus(self, window: WindowInfo) -> WindowInfo:
+        focused = self._focus_now(window)
+        hold_on_top(focused.handle)   # only during an operation: platforms_on_top()
+        return focused
+
+    def _focus_now(self, window: WindowInfo) -> WindowInfo:
         self.emergency.guard()
         minimized=bool(user32.IsIconic(window.handle))
         # Most fill/verify operations target one already-active window.
@@ -1716,8 +1895,15 @@ class WindowController:
             return
         deadline = time.monotonic() + self.COVER_WAIT_SECONDS
         parked = False
+        lifted = _ON_TOP.get() is None
         while True:
             cover = self._cover_at(x, y, focused.handle, own)
+            if cover and not lifted:
+                # Something always-on-top came up after the platform was put
+                # on top: on top again once, then look again.
+                lifted = True
+                hold_on_top(focused.handle)
+                continue
             if not cover:
                 if parked:
                     note_window_touch(f"下單格子被擋住，移開滑鼠後已清空（{self._cover_name(parked)}）")

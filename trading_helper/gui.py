@@ -158,7 +158,11 @@ from .windows import (
     EmergencyStopped,
     WindowController,
     WindowInfo,
+    operation_busy,
+    platforms_on_top,
+    release_left_on_top,
 )
+from . import windows as _windows_module
 
 
 class _CalibrationAbort:
@@ -303,6 +307,31 @@ def side_origin_panel(parent=None):
     except Exception:
         return None
     return None
+
+
+def side_started(app) -> bool:
+    """The run that just ended was started in 側邊快捷. Its own end shows
+    the main window again, minimised, and that showEvent clears
+    _side_fill_active - so its questions (重複進場, 再填入兩邊, 換算手數)
+    also look at _side_last_origin, kept until the main window is used."""
+    return (getattr(app, "_side_fill_active", False) is True
+            or getattr(app, "_side_last_origin", False) is True)
+
+
+def run_as_side(app, side: bool, launch) -> None:
+    """launch(); a run started again from a side-panel run's question is a
+    side-panel run too: the main window stays away and its 快訊 shows at the
+    bottom of the screen, not under the main window's 帳號進度
+    (使用者 2026-12-16)."""
+    if not side:
+        launch()
+        return
+    app._side_fill_active = True
+    try:
+        launch()
+    finally:
+        if not app._active_tasks and not app._fill_waiting_for_sheet:
+            app._side_fill_active = False
 
 
 BESIDE_GAP = 8
@@ -850,6 +879,8 @@ class _FloatingToast(QLabel):
         super().paintEvent(event)
 
 
+# Per 方案: the 場內 SL/TP points and fill a position was entered with.
+ENTERED_INTERNAL_KEY = "entered_internal_targets"
 ENTRY_DONE_TOAST_MS = 3000  # 進場完成快訊（電腦＋手機）：只瞄第一行點差
 
 
@@ -1651,6 +1682,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.emergency = EmergencyController(self._emergency_callback)
         self.emergency.on_commit.append(self._entry_started)
         self.windows = WindowController(self.emergency)
+        release_left_on_top()   # an operation cut short by LAB closing
         threading.Thread(target=self.windows.warm_ocr, daemon=True).start()
         self.automation = PlatformAutomation(
             self.store.data, self.windows, self.emergency, self.log,
@@ -1683,6 +1715,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         QTimer.singleShot(80, self._dock_top)
         self._startup_platform_check_pending = True
         QTimer.singleShot(350, self.read_sheet)
+        from . import close_time_note
+        close_time_note.load(None if QApplication.platformName() == "offscreen"
+                             else APP_DIR / "close-time-notes.json")
         QTimer.singleShot(4000, self._prewarm_profile_sheets)
         self._mobile_resume_timer = QTimer(self)
         self._mobile_resume_timer.setSingleShot(True)
@@ -1746,6 +1781,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         )
         self.operation_hint.setAlignment(Qt.AlignCenter)
         self.operation_hint.setMinimumHeight(32)
+        # Stays above the platform LAB puts on top during an operation.
+        _windows_module.KEEP_ABOVE_PLATFORM[:] = [int(self.operation_hint.winId())]
         self.operation_hint.setStyleSheet(
             "QLabel {"
             "background: rgba(20, 20, 20, 210);"
@@ -3633,10 +3670,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             again = box.addButton("再填入兩邊", QMessageBox.AcceptRole)
             box.addButton("關閉", QMessageBox.RejectRole)
             box.setDefaultButton(again)
+            # Read before exec(): while it is open the main window comes
+            # back (minimised) and that clears _side_fill_active.
+            side = side_started(self)
             box.exec()
             if box.clickedButton() is again:
                 # From 側邊快捷 it is filled again the side-panel way.
-                side = getattr(self, "_side_fill_active", False) is True
                 QTimer.singleShot(0, self.fill_both_from_side_panel if side else self.fill_both)
         else:
             QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message))
@@ -3644,7 +3683,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _show_duplicate_entry_decision(self, data: dict) -> None:
         """GUI-thread-only question, never an implicit send/retry."""
         request=data.get("request")
-        if getattr(self, "_side_fill_active", False) is not True:
+        side = side_started(self)
+        if not side:
             self.showNormal()
             self._dock_top()
             self.raise_()
@@ -3762,7 +3802,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     options.get("manual_reconciliation_confirmed",False)
                 ),
             )
-        self._start("重新確認進場",task)
+        run_as_side(self, side, lambda: self._start("重新確認進場",task))
 
     def _balance_context(self):
         return (self._trade_settings_context(), self._trading_day_now(),
@@ -3798,12 +3838,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             QMessageBox.information(self, "沒有自動重讀餘額", self.MANUAL_CASH_NOTE
                                     + "\n請先自己更新餘額與每日盈虧（或按旗子）後再進場。")
             return
-        self._balance_reentry_pending = dict(data=data, approved=approved,
+        side = side_started(self)
+        self._balance_reentry_pending = dict(data=data, approved=approved, side=side,
                                             context=self._balance_reentry_context(),
                                             input_texts={key: self.parameter_inputs[key].text()
                                                          for key in ("expected_sl_combined", "internal_entry_price")})
         self._pnl_from_start_pending = True
-        origin = "phone" if self._phone_started_fill() else "side" if getattr(self, "_side_fill_active", False) else "main"
+        origin = "phone" if self._phone_started_fill() else "side" if side else "main"
         self.read_internal_balance(origin)
         return self._balance_reentry_pending is not None
 
@@ -3843,11 +3884,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.log("重新讀取進場已取消：方案、平台、選項或數值已改變。")
             return
         request = pending["data"]["request"]
-        self._start("重新確認進場", lambda: self._fill_both_task(
+        run_as_side(self, pending.get("side") is True, lambda: self._start("重新確認進場", lambda: self._fill_both_task(
             request["internal_platform"], request["external_platform"], True,
             sync_sl_tp=request["sync_sl_tp"], draw_tv=request["draw_tv"],
             draw_internal=request["draw_internal"], fast_pair=request.get("fast_pair", False),
-            refreshed_confirmation=pending["approved"]))
+            refreshed_confirmation=pending["approved"])))
 
     def _store_ctrader_learned(self, data: dict[str, str]) -> None:
         """GUI thread: keep what a fill confirmed on a cTrader screen (its pip,
@@ -3993,7 +4034,42 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     self.reader.prewarm(config, tabs)
                 except Exception:
                     continue
+            self._read_close_notes_now(configs)
         threading.Thread(target=run, name="sheet-prewarm", daemon=True).start()
+
+    def _refresh_close_notes(self, names=None) -> None:
+        """Background, read only: each 方案's sheet note 「關單時間:」 again
+        (after 試算表設定 is saved). Tests never open real sheets."""
+        if QApplication.platformName() == "offscreen":
+            return
+        configs = []
+        for name in (names if names is not None else self.profiles.names()):
+            try:
+                data = self.store.data if name == self.profiles.active_name else self.profiles.load_profile(name)
+                configs.append(copy.deepcopy(data["sheet"]))
+            except Exception:
+                continue
+        threading.Thread(target=self._read_close_notes_now, args=(configs,),
+                         name="close-notes", daemon=True).start()
+
+    def _read_close_notes_now(self, configs) -> None:
+        """Worker thread: 運算區 B1／B4 and the firm tab's A28 of each sheet."""
+        from . import close_time_note
+        seen = set()
+        for config in configs:
+            key = close_time_note.sheet_key({"sheet": config})
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            old = close_time_note.note_for({"sheet": config}) or {}
+            entry = close_time_note.read_note(self.reader, config)
+            close_time_note.remember(key, entry)
+            if (old.get("status"), old.get("rule"), old.get("stage")) != (
+                    entry.get("status"), entry.get("rule"), entry.get("stage")):
+                what = {"ok": f"關單時間:{entry.get('rule')}", "missing": "備註沒寫關單時間",
+                        "invalid": f"關單時間格式不對（{entry.get('rule')}）",
+                        "error": f"讀取失敗（{entry.get('error', '')}）"}.get(entry.get("status"), "")
+                self.log(f"試算表備註（{entry.get('tab') or '—'}，{entry.get('stage') or '—'}）：{what}")
 
     def _prefetch_ctrader_tabs(self) -> None:
         """Background, read only: find the bound cTrader windows' Orders /
@@ -5896,9 +5972,28 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             else:self.profiles.update_other_profile(name,config)
         except Exception as exc:self.log(f"未能記錄上次止損點數：{exc}")
 
+    def _entered_internal_targets(self) -> dict:
+        """The 場內 SL/TP points and fill this 方案's position was entered
+        with (同步 SL/TP compares with them)."""
+        saved = self.store.data.get("ui", {}).get(ENTERED_INTERNAL_KEY, {})
+        value = saved.get(self.profiles.active_name) if isinstance(saved, dict) else None
+        return dict(value) if isinstance(value, dict) else {}
+
     def _record_trade_entry(self, entry) -> None:
+        if not isinstance(entry, dict):
+            return
+        targets = entry.get("internal_targets")
+        if isinstance(targets, dict) and entry.get("profile"):
+            # 同步 SL/TP changes 場內 first only when the program's values
+            # changed after this entry (使用者 2026-12-18).
+            ui = self.store.data.setdefault("ui", {})
+            ui.setdefault(ENTERED_INTERNAL_KEY, {})[str(entry["profile"])] = dict(targets)
+            try:
+                self.store.save()
+            except OSError as exc:
+                self.log(f"進場時的場內 SL/TP 沒有記下：{exc}")
         history = getattr(self, "close_history", None)
-        if history is None or not isinstance(entry, dict):
+        if history is None:
             return
         try:
             history.record_entry(entry["profile"], internal_dir=entry.get("internal_dir"),
@@ -6381,8 +6476,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 self.signals.operation_started.emit()
             self.signals.status.emit(name.upper())
             def run_broker_task() -> None:
+                # The platform being operated stays above every other window
+                # until the operation ends (an always-on-top window such as
+                # the Jarvis card made LAB stop without clicking, 2026-12-15).
+                # operation-busy.json for the same time: the Jarvis card
+                # moves away instead of coming up over the platform.
                 if broker_operation and isinstance(self.windows, WindowController):
-                    with self.windows.broker_window_session():
+                    with self.windows.broker_window_session(), platforms_on_top(), operation_busy(name):
+                        task()
+                elif name == "兩邊平倉":
+                    with platforms_on_top(), operation_busy(name):
                         task()
                 else:
                     task()
@@ -6998,9 +7101,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if verified and verified[0][0] != self._trade_settings_context():
             return
         meta = verified[1] if len(verified) > 1 else {}
+        self.ruler_sheet_values = values
+        self._remember_random_limit_lines(values, profile_name, sheet_url)
         if verified:
             self._sheet_read_pending = False
-        self.ruler_sheet_values = values
         self.ruler_sheet_status = error or ""
         if verified and verified[0][1] is not None:
             self._clear_verified_input_warnings(verified[0][1])
@@ -7209,19 +7313,46 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         return pending[1] if pending is not None and pending[0] == context else None
 
     def _current_expected_sl_warning_values(self, item: TradeInstruction | None = None) -> tuple[Decimal, Decimal] | None:
-        """Return original and adjusted SL distances when the latter is tighter."""
+        """Return original and adjusted SL distances when the latter is
+        tighter (手數可能增加), or farther than the suggestion range (原始 SL
+        再 −2.5 點; often the sheet changed and 預期止損 did not)."""
         item = item if item is not None else self.instruction
         if item is None or item.original_sl_points is None:
             return None
         original, adjusted = item.original_sl_points, item.expected_sl_points
-        if adjusted is None or abs(adjusted) >= abs(original) or abs(original) == 0:
+        if adjusted is None or abs(original) == 0:
             return None
-        return original, adjusted
+        if abs(adjusted) < abs(original) or TradingHelperApp._expected_sl_too_far(
+                original, adjusted, getattr(item, "point_multiplier", None)):
+            return original, adjusted
+        return None
+
+    @staticmethod
+    def _expected_sl_too_far(original, adjusted, scale=None) -> bool:
+        """預期止損比原始 SL 遠超過 2.5 點 (an index: × 點數倍數), the same
+        range the 「!」 suggests a new value from."""
+        try:
+            original, adjusted = Decimal(str(original)), Decimal(str(adjusted))
+            return abs(adjusted) - abs(original) > rule_numbers(scale)[2]
+        except (InvalidOperation, ValueError):
+            return False
+
+    @staticmethod
+    def _expected_sl_title(original, adjusted) -> str:
+        try:
+            far = abs(Decimal(str(adjusted))) > abs(Decimal(str(original)))
+        except (InvalidOperation, ValueError):
+            far = False
+        return "確認預期止損" if far else "確認止損與保證金"
 
     def _refresh_expected_sl_warning(self, *_args: object) -> None:
         values = self._expected_sl_warning_values()
         self.expected_sl_warning_badge.setVisible(values is not None)
         if values is not None:
+            self.expected_sl_warning_badge.setToolTip(
+                "預期止損比原始 SL 遠超過範圍，可能是試算表改過；按一下可重新隨機。"
+                if TradingHelperApp._expected_sl_title(*values) == "確認預期止損" else
+                "預期止損距離比原始 SL 短，手數可能增加；請留意保證金限額。")
             self._position_parameter_warnings()
 
     def _position_parameter_warnings(self) -> None:
@@ -7479,8 +7610,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._refresh_ruler()
 
     @staticmethod
-    def _expected_sl_message(original, adjusted, proposed) -> str:
+    def _expected_sl_message(original, adjusted, proposed, scale=None) -> str:
         """Same short text for the 「!」 and for 填入兩邊."""
+        if TradingHelperApp._expected_sl_title(original, adjusted) == "確認預期止損":
+            gap = abs(abs(Decimal(str(adjusted))) - abs(Decimal(str(original))))
+            text = (f"原始 SL：{original}；預期 SL：{adjusted}。\n"
+                    f"預期比原始遠了 {gap} 點，超過 {rule_numbers(scale)[2]} 點的範圍；"
+                    "可能是試算表改過，預期止損還沒跟著改。")
+            if proposed is not None:
+                bounds = widened_sl_range(Decimal(str(original)), scale=scale)
+                text += (f"\n\n建議重新隨機，改為 {proposed} 點"
+                         + (f"（{bounds[1]}～{bounds[0]} 之間）" if bounds else "") + "。")
+            return text
         text = (f"原始 SL：{original}；預期 SL：{adjusted}。\n"
                 "手數可能增加。請先確認保證金比例相關規則。\n"
                 "程式無法確認即時保證金限額；請在平台核對手數、可用保證金及考試商規則。")
@@ -7497,12 +7638,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         scale = getattr(getattr(self, "instruction", None), "point_multiplier", None)
         proposed = (choose_widened_sl(original, scale=scale)
                     if widened_sl_range(original, scale=scale) else None)
-        detail = self._expected_sl_message(original, adjusted, proposed)
+        detail = self._expected_sl_message(original, adjusted, proposed, scale=scale)
+        title = TradingHelperApp._expected_sl_title(original, adjusted)
         if proposed is None:
-            QMessageBox.warning(self, "確認止損與保證金", detail)
+            QMessageBox.warning(self, title, detail)
             return
         answer = QMessageBox.question(
-            self, "確認止損與保證金", detail,
+            self, title, detail,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             yes_text=f"改為 {proposed} 並更新", no_text="維持原值",
         )
@@ -7714,9 +7856,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 proposed = (choose_widened_sl(original, scale=scale)
                             if widened_sl_range(original, scale=scale) else None)
                 box = QMessageBox(self)
-                box.setWindowTitle("確認止損與保證金")
+                box.setWindowTitle(self._expected_sl_title(original, adjusted))
                 box.setIcon(QMessageBox.Question)
-                box.setText(self._expected_sl_message(original, adjusted, proposed))
+                box.setText(self._expected_sl_message(original, adjusted, proposed, scale=scale))
                 replace = (box.addButton(f"改為 {proposed} 並{action}", QMessageBox.AcceptRole)
                            if proposed is not None else None)
                 keep = box.addButton(("維持原值並" if proposed is not None else "繼續") + action,
@@ -8111,7 +8253,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if same and request is not None and role not in done and ready:
             self._contract_retry = (request[1], done | {role})
             self._flash_with_phone(message + "自動重新填入。", 6000, floating=True)
-            QTimer.singleShot(0, self, lambda: self._start_fill_worker(*request))
+            side = side_started(self)
+            QTimer.singleShot(0, self, lambda: run_as_side(
+                self, side, lambda: self._start_fill_worker(*request)))
             return
         self.signals.error.emit(
             message + "沒有送單；請確認後再操作一次。")
@@ -8350,9 +8494,44 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if (cfg.get("enabled") is not True or random_targets.ranges(cfg) is None
                     or random_targets.needs_new_draw(draw, raw, self._last_close_at())):
                 return raw
-            return random_targets.apply(raw, draw)
+            return random_targets.apply(raw, draw, self._random_keep(raw))
         except Exception:
             return raw
+
+    def _remember_random_limit_lines(self, values, profile_name, sheet_url) -> None:
+        """最大虧損 / 帳號獲利目標 of this 方案's sheet (they rarely change), so
+        a later read knows them before its own ruler cells come back. A new
+        read here: the drawn TP/SL again (最後一單 keeps the side at the line)."""
+        if not values:
+            return
+        floor, goal = random_targets.limit_lines(values)
+        self._random_limit_lines = ((profile_name, sheet_url), floor, goal)
+        if self._random_tpsl_on():
+            self._refresh_random_tpsl()
+
+    def _random_keep(self, raw) -> frozenset:
+        """最後一單: the side whose sheet TP/SL reaches 最大虧損 or 帳號獲利目標
+        keeps the sheet's value; the other side is still drawn."""
+        lines = self.__dict__.get("_random_limit_lines")
+        try:
+            here = (self.profiles.active_name, self.store.data["sheet"].get("spreadsheet_url", ""))
+        except Exception:
+            return frozenset()
+        if not lines or lines[0] != here:
+            return frozenset()
+        return random_targets.limit_sides(raw, lines[1], lines[2])
+
+    def _log_random_keep(self, raw, keep) -> None:
+        mark = (tuple(random_targets.basis(raw)), keep)
+        if not keep or self.__dict__.get("_random_keep_logged") == mark:
+            return
+        self._random_keep_logged = mark
+        parts = []
+        if "sl" in keep:
+            parts.append(f"止損打到會到最大虧損，止損用試算表的 {raw.internal.sl_points}")
+        if "tp" in keep:
+            parts.append(f"止盈打到會到帳號獲利目標，止盈用試算表的 {raw.internal.tp_points}")
+        self.log("隨機 TP/SL 點數（最後一單）：" + "；".join(parts) + "，這邊不隨機。")
 
     def _randomize_instruction(self, raw):
         """GUI thread: what trading uses - the drawn TP/SL when 隨機 is on and
@@ -8371,14 +8550,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if found is None:
             return raw
         draw = cfg.get("draw")
+        keep = self._random_keep(raw)
         if random_targets.needs_new_draw(draw, raw, self._last_close_at()):
             draw = cfg["draw"] = random_targets.new_draw(raw, found)
             self.save_config()
-            used = random_targets.apply(raw, draw)
+            used = random_targets.apply(raw, draw, keep)
             self.log(f"隨機 TP/SL 點數：場內止盈 {raw.internal.tp_points} → {used.internal.tp_points}，"
                      f"止損 {raw.internal.sl_points} → {used.internal.sl_points}（試算表不改）。")
+            self._log_random_keep(raw, keep)
             return used
-        return random_targets.apply(raw, draw)
+        self._log_random_keep(raw, keep)
+        return random_targets.apply(raw, draw, keep)
 
     def _refresh_random_tpsl(self) -> None:
         """Re-apply to the current sheet values (toggle, range saved, close)."""
@@ -8459,16 +8641,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _check_rest_close(self, now=None) -> None:
         """休市平倉: for EVERY 方案 that has it on (not only the active one),
-        at (rest start − its minutes) start a 10 s countdown."""
+        at (rest start − its minutes) start a 10 s countdown. The rest start
+        is the one the 齒輪 shows (the sheet note 「關單時間」 may be earlier)."""
         if self._rest_close_countdown is not None:
             return
         now = now or datetime.now(timezone.utc)
-        from .rest_reminders import rest_occurrences
         due_now = []
         soon = False
         for name, config in self._rest_close_schemes():
             lead = timedelta(minutes=rest_close_minutes(config))
-            for start in rest_occurrences({"enabled": True, "minutes": [60]}, now):
+            for start in rest_starts_for(config, now):
                 due = start - lead
                 soon = soon or due - timedelta(seconds=40) <= now < due
                 # The run time is part of the key: after 「取消這次」 a time
@@ -9866,7 +10048,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 f"{protection}：已核對",
             ] + ([result["price_gap"]] if result.get("price_gap") else []))
             if result.get("phone"):
-                self._push_trade_message(title, message)
+                # Same look as the two-side entry push (使用者 2026-12-18 v2).
+                from .entry_status_report import DIRECTION_WORDS
+                direction = str(result.get("internal_direction", "")).upper()
+                if result["role"] != "internal":
+                    direction = {"BUY": "SELL", "SELL": "BUY"}.get(direction, "")
+                word = DIRECTION_WORDS.get(direction, "")
+                checked = "止盈止損已核對" if result["role"] == "internal" else "SL／TP 已核對"
+                self._push_trade_message(
+                    f"{side}進場完成",
+                    " · ".join([" ".join(p for p in (side, word, str(result["entry"])) if p), checked]))
             else:
                 self.log(f"{title}：{message}".replace("\n", "；"))
             self._show_auto_entry_result({"title": title, "message": message, "success": True,
@@ -10203,11 +10394,21 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if success and switched_line:
                 report["message"] = (str(report.get("message") or "").rstrip("\n")
                                      + "\n" + switched_line)
+            # Sent only when the entry was started on the phone (remote_ui).
+            from .entry_status_report import entry_push
+            report["push"] = entry_push(entry, report, sync_requested=sync_sl_tp,
+                                        price=item.format_price)
             if success and not test_scenario:
                 from .entry_status_report import entry_spread
+                fills = (entry or {}).get("leg_fills") if isinstance(entry, dict) else None
+                internal_fill = (fills or {}).get("internal") if isinstance(fills, dict) else None
                 report["_trade_entry"] = dict(
                     profile=profile_name, internal_dir=item.internal_direction,
                     external_dir=item.external_direction, spread=entry_spread(entry),
+                    internal_targets=dict(
+                        sl=str(item.internal.sl_points), tp=str(item.internal.tp_points),
+                        entry=str((internal_fill or {}).get("price", "")
+                                  if isinstance(internal_fill, dict) else "")),
                     balance_before=(money(item.internal_balance)
                                     if getattr(item, "internal_balance", None) is not None else ""))
             if (
@@ -10460,7 +10661,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self, item: TradeInstruction, internal_platform: str,
         external_platform: str,
         entry_price_override: Decimal | None,
-        *, sync_sl_tp: bool = True,
+        *, sync_sl_tp: bool = True, entered_internal: dict | None = None,
     ) -> None:
         """Run the complete manual sync in the worker's timing report."""
         result = self.automation.sync_external_sl_tp(
@@ -10468,6 +10669,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             internal_platform=internal_platform,
             external_platform=external_platform,
             entry_price_override=entry_price_override,
+            **({"entered_internal": entered_internal} if entered_internal else {}),
         )
         if result:
             self.signals.external_price_result.emit(result)
@@ -10482,11 +10684,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 phone=self._phone_started_action("sync"))
             return
 
+        entered = self._entered_internal_targets() if internal_platform in PLATFORMS else {}
+
         def task() -> None:
             item = self._require_instruction()
             self._execute_manual_external_sl_tp(
                 item, internal_platform, external_platform,
-                self.manual_entry_price,
+                self.manual_entry_price, entered_internal=entered,
             )
 
         self._start("同步場外止盈止損", task, restore_after=False)
@@ -15503,12 +15707,75 @@ def rest_close_minutes(data) -> int:
     return value if type(value) is int and low <= value <= high else 15
 
 
-def next_rest_close_time(data, now):
-    """Next time the pre-close flatten runs: rest start − chosen minutes."""
+def _rest_points(data, now):
+    """[(rest start, note)] of this 方案: the platform rest, or the earlier
+    「關單時間」 of its sheet note (備註 A28); note = (firm time, label,
+    platform rest) when the note moved it."""
+    from .close_time_note import TAIPEI, entries_for, entry_label, firm_close
     from .rest_reminders import rest_occurrences
+    entries = entries_for(data) or []
+    points = []
+    for start in rest_occurrences({"enabled": True, "minutes": [60]}, now):
+        found = firm_close(entries, start) if entries else None
+        if found is None:
+            points.append((start, None))
+        else:
+            moment, entry = found
+            points.append((moment, (moment, entry_label(entry, moment.astimezone(TAIPEI).weekday()), start)))
+    return points
+
+
+def rest_close_plan(data, now):
+    """(run time, rest start, note) of the next 休市前平倉, or None."""
     lead = timedelta(minutes=rest_close_minutes(data))
-    times = sorted(t - lead for t in rest_occurrences({"enabled": True, "minutes": [60]}, now))
-    return next((t for t in times if t > now), None)
+    rows = sorted(((rest - lead, rest, note) for rest, note in _rest_points(data, now)),
+                  key=lambda row: row[0])
+    return next((row for row in rows if row[0] > now), None)
+
+
+def next_rest_close_time(data, now):
+    """Next time the pre-close flatten runs: rest start (or the sheet
+    note's earlier 關單時間) − chosen minutes."""
+    plan = rest_close_plan(data, now)
+    return plan[0] if plan else None
+
+
+def rest_starts_for(data, now):
+    """This 方案's rest starts with the sheet note applied (typed times)."""
+    return [rest for rest, _ in _rest_points(data, now)]
+
+
+def rest_close_suffix(data, now, when) -> str:
+    """After 「（休市前 N 分鐘）」: 「依備註 04:45 調整」 when the sheet note
+    moved this run, or why the note is not used; empty otherwise."""
+    from .close_time_note import TAIPEI, status_suffix
+    plan = rest_close_plan(data, now) if when is not None else None
+    if plan is not None and plan[0] == when and plan[2] is not None:
+        return f"依備註 {plan[2][0].astimezone(TAIPEI):%H:%M} 調整"
+    return status_suffix(data)
+
+
+def rest_close_notice(data, now) -> str:
+    """The line under 休市前平倉 (computer and phone): the sheet note or a
+    US holiday moved the next run earlier; empty when neither did."""
+    from .rest_reminders import early_close_for_moment, normal_rest_start
+    taipei = timezone(timedelta(hours=8))
+    when = next_rest_close_time(data, now)
+    if when is None:
+        return ""
+    plan = rest_close_plan(data, now)
+    if plan is not None and plan[0] == when and plan[2] is not None:
+        firm, label, start = plan[2]
+        return (f"● 備註關單：{label}，比平台休市 {start.astimezone(taipei):%H:%M} 早，"
+                f"{firm.astimezone(taipei):%m/%d} 改在 {when.astimezone(taipei):%H:%M} 平倉。")
+    rest = when + timedelta(minutes=rest_close_minutes(data))
+    special = early_close_for_moment(rest)
+    if special is None:
+        return ""
+    normal = normal_rest_start(rest).astimezone(taipei)
+    return (f"● {rest.astimezone(taipei):%m/%d} 美國假日（{special.name}），黃金通常提早休市 "
+            f"{rest.astimezone(taipei):%H:%M}（平常 {normal:%H:%M}），改在 {when.astimezone(taipei):%H:%M} 平倉。"
+            "時間以 CME 慣例推算，跟平台不同請在「自訂」改。")
 
 
 def rest_close_minutes_from_text(text, now, rest_starts=None):
@@ -16010,7 +16277,8 @@ class RestCloseSettingsDialog(ThemedDialog):
     def _save_custom_text(self) -> None:
         if self.custom_input.isHidden():
             return
-        minutes = rest_close_minutes_from_text(self.custom_input.text(), datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        minutes = rest_close_minutes_from_text(self.custom_input.text(), now, rest_starts_for(self._data(), now))
         if minutes is None:
             low, high = REST_CLOSE_CUSTOM_RANGE
             self.custom_error.setText(f"請填 {low}–{high} 分鐘，或休市前 4 小時內的時間（例如 05:40）；尚未套用。")
@@ -16023,7 +16291,8 @@ class RestCloseSettingsDialog(ThemedDialog):
         if self.time_input.isHidden():
             return
         text = self.time_input.text().strip()
-        minutes = rest_close_minutes_from_text(text, datetime.now(timezone.utc)) \
+        now = datetime.now(timezone.utc)
+        minutes = rest_close_minutes_from_text(text, now, rest_starts_for(self._data(), now)) \
             if (":" in text or "：" in text) else None
         if minutes is None:
             self.custom_error.setText("請填休市前 4 小時內的時間（例如 05:40）；尚未套用。")
@@ -16169,20 +16438,13 @@ class RestCloseSettingsDialog(ThemedDialog):
             if not self.custom_input.hasFocus():
                 self.custom_input.setText(str(minutes))
         self.run_label.setText(text)
-        from .rest_reminders import early_close_for_moment, normal_rest_start
-        rest = when + timedelta(minutes=minutes) if when else None
-        special = early_close_for_moment(rest) if rest else None
-        if special is not None:
-            normal = normal_rest_start(rest).astimezone(taipei)
-            self.holiday_note.setText(
-                f"● {rest.astimezone(taipei):%m/%d} 美國假日（{special.name}），黃金通常提早休市 "
-                f"{rest.astimezone(taipei):%H:%M}（平常 {normal:%H:%M}），改在 {when.astimezone(taipei):%H:%M} 平倉。"
-                "時間以 CME 慣例推算，跟平台不同請在「自訂」改。")
-        self.holiday_note.setVisible(special is not None)
+        notice = rest_close_notice(data, now)
+        self.holiday_note.setText(notice)
+        self.holiday_note.setVisible(bool(notice))
         self._refresh_profiles(now)
 
     def _profile_rows(self, now):
-        """[(time, name, minutes, on, active)] of every 方案, soonest first."""
+        """[(time, name, minutes, on, active, note)] of every 方案, soonest first."""
         profiles = getattr(self.app, "profiles", None)
         active = getattr(profiles, "active_name", "")
         names = profiles.names() if profiles is not None else []
@@ -16194,7 +16456,8 @@ class RestCloseSettingsDialog(ThemedDialog):
                 continue
             when = next_rest_close_time(config, now)
             rows.append((when, name, rest_close_minutes(config),
-                         config.get("ui", {}).get("rest_close_enabled") is True, name == active))
+                         config.get("ui", {}).get("rest_close_enabled") is True, name == active,
+                         rest_close_suffix(config, now, when)))
         far = datetime.max.replace(tzinfo=timezone.utc)
         return sorted(rows, key=lambda row: (row[0] or far, row[1]))
 
@@ -16209,7 +16472,7 @@ class RestCloseSettingsDialog(ThemedDialog):
         rows = self._profile_rows(now)
         grid.addWidget(QLabel("要執行休市平倉的方案（勾選就開啟，依執行順序）：", self.schedule_box), 0, 0, 1, 2)
         taipei = timezone(timedelta(hours=8))
-        for index, (when, name, minutes, on, active) in enumerate(rows, 1):
+        for index, (when, name, minutes, on, active, suffix) in enumerate(rows, 1):
             check = QCheckBox(f"{index}.  {name}" + ("（目前方案）" if active else ""), self.schedule_box)
             check.setObjectName("restCloseProfile")
             check.setChecked(on)
@@ -16218,7 +16481,8 @@ class RestCloseSettingsDialog(ThemedDialog):
             self.profile_checks[name] = check
             grid.addWidget(check, index, 0)
             moment = f"{when.astimezone(taipei):%m/%d %H:%M}" if when else "—"
-            label = QLabel(f"{moment}（休市前 {minutes} 分鐘）", self.schedule_box)
+            label = QLabel(f"{moment}（休市前 {minutes} 分鐘）" + (f"（{suffix}）" if suffix else ""),
+                           self.schedule_box)
             label.setStyleSheet("color:#c9c2d6;" if on else "color:#6f6980;")
             grid.addWidget(label, index, 1)
         foot = QLabel("不管目前開哪個方案，有勾的都會執行。", self.schedule_box)
@@ -16624,6 +16888,10 @@ class SettingsDialog(ThemedDialog):
             )
             self.app.store.data = self.draft
             self.app.save_config()
+            # 休市前平倉 follows the sheet note 「關單時間:」: read it again.
+            refresh = getattr(self.app, "_refresh_close_notes", None)
+            if callable(refresh):
+                refresh([self.app.profiles.active_name])
             self.accept()
         except Exception as exc:
             QMessageBox.critical(self, "設定", str(exc))

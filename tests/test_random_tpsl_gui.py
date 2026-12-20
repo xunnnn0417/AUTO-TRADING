@@ -76,6 +76,41 @@ class RandomTpSlTests(unittest.TestCase):
         self.assertEqual(third["basis"], random_targets.basis(changed))
         self.assertTrue(D("-5") <= self.w.instruction.internal.sl_points <= D("-4.85"))
 
+    def test_last_trade_side_at_the_line_is_not_drawn(self):
+        self.w.random_tpsl_checkbox.setChecked(True)
+        self.confirm()
+        raw = self.w.sheet_instruction
+        here = (self.w.profiles.active_name, self.w.store.data["sheet"].get("spreadsheet_url", ""))
+        # 止損 −6 × 0.4 手 = $240 takes 50,000 to 最大虧損 49,760: 止損 is the sheet's.
+        with patch.object(self.w, "log") as log:
+            self.w._remember_random_limit_lines({"運算區": {"F7": "49,760.00", "B9": "56000"}}, *here)
+        used = self.w.instruction
+        self.assertEqual((used.internal.sl_points, used.external.tp_points),
+                         (raw.internal.sl_points, raw.external.tp_points))
+        self.assertNotEqual(used.internal.tp_points, raw.internal.tp_points)        # 止盈 still drawn
+        self.assertEqual(self.w._random_preview(raw), used)
+        self.assertNotIn("<s>", self.w.data_labels["internal_sl"].text())
+        self.assertIn("<s>", self.w.data_labels["internal_tp"].text())
+        self.assertTrue(any("最後一單" in str(c.args[0]) and "最大虧損" in str(c.args[0])
+                            for c in log.call_args_list))
+        # 止盈 $400 reaching 帳號獲利目標 50,400: 止盈 is the sheet's, 止損 drawn.
+        self.w._remember_random_limit_lines({"運算區": {"F7": "40000", "B9": "50,400"}}, *here)
+        used = self.w.instruction
+        self.assertEqual((used.internal.tp_points, used.external.sl_points),
+                         (raw.internal.tp_points, raw.external.sl_points))
+        self.assertNotEqual(used.internal.sl_points, raw.internal.sl_points)
+        # Another 方案's lines are never used.
+        self.w._remember_random_limit_lines({"運算區": {"F7": "49760", "B9": "50400"}}, "別的方案", here[1])
+        used = self.w.instruction
+        self.assertNotEqual(used.internal.tp_points, raw.internal.tp_points)
+        self.assertNotEqual(used.internal.sl_points, raw.internal.sl_points)
+
+    def test_ruler_read_sets_the_lines_before_trading_may_go_on(self):
+        import inspect
+        source = inspect.getsource(gui.TradingHelperApp._show_ruler_sheet)
+        self.assertLess(source.index("_remember_random_limit_lines"),
+                        source.index("self._sheet_read_pending = False"))
+
     def test_wrong_percent_is_not_saved(self):
         dialog = gui.RestCloseSettingsDialog(self.w)
         self.addCleanup(dialog.deleteLater)

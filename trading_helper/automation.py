@@ -1596,6 +1596,7 @@ class PlatformAutomation:
         internal_platform: str,
         external_platform: str,
         entry_price_override: Decimal | None = None,
+        entered_internal: dict | None = None,
     ) -> dict[str, str] | None:
         self.emergency.guard()
         entry_price = (
@@ -1607,6 +1608,12 @@ class PlatformAutomation:
                 platform=internal_platform, role="internal",
             )
         )
+        if entered_internal and internal_targets_changed(
+                instruction, entered_internal, entry_price):
+            # The program's values (e.g. 每日獲利/虧損) changed after this
+            # entry: 場內 gets the new SL/TP first, then 場外 as always.
+            # Anything else leaves 場內 alone (使用者 2026-12-18).
+            self._update_internal_sl_tp(instruction, internal_platform, entry_price)
         sl_price, tp_price = instruction.estimated_prices(
             instruction.external_direction,
             instruction.external,
@@ -2039,6 +2046,45 @@ class PlatformAutomation:
             row_height = float(next_row["y"]) - float(first_row["y"])
             result["y"] = float(result["y"]) + row_height * row_index
         return result
+
+    def _update_internal_sl_tp(
+        self, instruction: TradeInstruction, internal_platform: str,
+        entry_price: Decimal,
+    ) -> None:
+        """場內 SL/TP to the program's new values, read back, before 場外 is
+        touched. Stops (場外 untouched too) unless exactly one 場內 position
+        with the sheet's direction and lot is there."""
+        from .demo_broker_port import DemoUiBrokerPort
+        sl, tp = instruction.estimated_prices(
+            instruction.internal_direction, instruction.internal, entry_price)
+        port = DemoUiBrokerPort(self, self.log)
+        positions = timed_call(
+            "讀取場內持倉", port.snapshot_positions, internal_platform, "internal",
+            platform=internal_platform, role="internal",
+        )
+        if len(positions) != 1:
+            raise AutomationError(
+                f"場內 {internal_platform} 讀到 {len(positions)} 筆持倉，不是剛好一筆；"
+                "場內和場外都沒有改。"
+            )
+        position = positions[0]
+        if (position.direction != instruction.internal_direction
+                or not _decimal_close(position.volume, instruction.internal.lot, Decimal("0.001"))):
+            raise AutomationError(
+                f"場內持倉（{position.direction} {_plain(position.volume)} 手）跟表上"
+                f"（{instruction.internal_direction} {_plain(instruction.internal.lot)} 手）不同；"
+                "場內和場外都沒有改。"
+            )
+        shown = f"SL {instruction.format_price(sl)}／TP {instruction.format_price(tp)}"
+        if position.sl == sl and position.tp == tp:
+            self.log(f"程式數值改過，場內已經是 {shown}，不用改；接著改場外。")
+            return
+        port.remember_verified_position_role(internal_platform, "internal", position)
+        timed_call("場內改 SL/TP", port.set_position_sl_tp, position, sl, tp,
+                   platform=internal_platform, role="internal")
+        timed_call("場內核對 SL/TP", port.verify_position_sl_tp, position, sl, tp,
+                   platform=internal_platform, role="internal")
+        self.log(f"程式數值改過：場內已改成 {shown} 並讀回核對；接著改場外。")
 
     def _read_internal_entry_price(
         self,
@@ -2569,6 +2615,22 @@ def _mt5_symbol_candidates(title, symbol) -> list[str]:
         if ok and token not in found:
             found.append(token)
     return found
+
+
+def internal_targets_changed(instruction: TradeInstruction, entered: dict,
+                             entry_price: Decimal) -> bool:
+    """True only when this is the position LAB entered (same 場內 fill price)
+    and the program's 場內 SL/TP points now differ from the ones it was
+    entered with. A missing or unreadable record never changes 場內."""
+    try:
+        sl = Decimal(str(entered["sl"]))
+        tp = Decimal(str(entered["tp"]))
+        fill = Decimal(str(entered["entry"]))
+    except (KeyError, TypeError, InvalidOperation):
+        return False
+    if entry_price is None or fill != Decimal(str(entry_price)):
+        return False
+    return (instruction.internal.sl_points, instruction.internal.tp_points) != (sl, tp)
 
 
 def _decimal_close(

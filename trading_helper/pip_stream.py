@@ -30,7 +30,11 @@ import time
 WIDTH, HEIGHT, FPS = 720, 400, 2
 IDLE_SECONDS = 60
 HOLD_SECONDS = 30 * 60   # while a phone's PiP is open but its player went quiet
-LIST_SEGMENTS = 3   # tiny playlist window: nothing to rewind to (lock-screen ±15 s)
+# Playlist window: room for the phone to play PIP_BEHIND (app.js) seconds
+# behind the newest picture. 3 s was too thin: every network hiccup ran the
+# player dry and iOS paused it (2026-12-14). The lock-screen ±15 s buttons
+# snap back to the live edge on the phone (pipLiveEdge).
+LIST_SEGMENTS = 8
 KEEP_SECONDS = 30  # old files stay on disk so a resumed player still finds them
 SEGMENT = re.compile(r"(live\.m3u8|seg\d{5,9}\.ts)")
 NUMBER = re.compile(r"seg(\d+)\.ts")
@@ -60,8 +64,12 @@ class PipStream:
         self.last_fetch = 0.0   # last playlist request from the phone's player
         self.writer = None
         self.hold = False        # a phone's PiP is open: wait longer before stopping
-        self.sequence = 0        # next segment number, continued across restarts
-        self.offset = 0.0        # stream seconds so far: time stamps never go back
+        # Segment numbers and time stamps start from the wall clock, so after a
+        # LAB restart they go on past the old stream's (same address, see
+        # remote_ui) instead of back to 0, which a player cannot join again.
+        now = time.time()
+        self.sequence = int(now * 2) % 1_000_000_000   # >1 a second: always past the old run's
+        self.offset = now % 36000   # restarts add to it; far below the 26 h MPEG-TS wrap
         self._started = 0.0
         self._last_tick = 0.0    # diagnostics: LAB too busy to draw the picture
 
