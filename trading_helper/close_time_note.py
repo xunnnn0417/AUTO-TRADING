@@ -8,6 +8,7 @@ the same way LAB finds the platform rest.
 """
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import threading
@@ -26,8 +27,13 @@ _ENTRY = re.compile(
     r"\s*[(（]\s*夏令\s*(\d{1,2})\s*[:：]\s*(\d{2})\s*[)）]")
 # A firm time only moves the rest of the same session (never a day back).
 SAME_SESSION = timedelta(hours=20)
+# How often the note is read again while LAB runs; sooner after a failed read.
+REREAD_SECONDS = 1800
+RETRY_SECONDS = 120
 
 _lock = threading.Lock()
+_numbers = itertools.count(1)       # every read gets the next number when it starts
+_newest: dict[str, int] = {}        # sheet -> number of the read in use
 _notes: dict[str, dict] = {}
 _path: Path | None = None
 
@@ -95,20 +101,21 @@ def entries_for_stage(rule: dict, stage) -> list:
 
 
 def firm_close(entries, rest_start: datetime):
-    """(time, entry) the firm closes before this platform rest, else None."""
-    local = rest_start.astimezone(TAIPEI)
-    day = local.date()
-    noon = datetime.combine(day, datetime.min.time(), TAIPEI).replace(hour=12)
-    summer = is_us_dst(noon)
+    """(time, entry) the firm closes before this platform rest, else None.
+    The session starts the day before: 「週五23:30」 is before Saturday's rest."""
+    rest_day = rest_start.astimezone(TAIPEI).date()
     best = None
     for entry in entries:
         days, winter_at, summer_at = entry
-        if day.weekday() not in days:
-            continue
-        hour, minute = summer_at if summer else winter_at
-        moment = noon.replace(hour=hour, minute=minute)
-        if rest_start - SAME_SESSION < moment < rest_start and (best is None or moment < best[0]):
-            best = (moment, entry)
+        for day, earliest in ((rest_day, 0), (rest_day - timedelta(days=1), 12)):
+            if day.weekday() not in days:
+                continue
+            noon = datetime.combine(day, datetime.min.time(), TAIPEI).replace(hour=12)
+            hour, minute = summer_at if is_us_dst(noon) else winter_at
+            moment = noon.replace(hour=hour, minute=minute)
+            if hour >= earliest and rest_start - SAME_SESSION < moment < rest_start and (
+                    best is None or moment < best[0]):
+                best = (moment, entry)
     return best
 
 
@@ -153,6 +160,52 @@ def remember(key: str, entry: dict) -> None:
             pass
 
 
+def read_number() -> int:
+    return next(_numbers)
+
+
+def is_newest(key: str, started: int) -> bool:
+    """Reads run side by side (a stalled one must not hold up the others): a
+    result counts only when no read started later was used already."""
+    with _lock:
+        if started < _newest.get(key, started):
+            return False
+        _newest[key] = started
+        return True
+
+
+def after_read(old, entry: dict) -> dict:
+    """What to keep after a read. A failed read (no network, sheet busy)
+    never throws away a note read before: that one stays in use, marked
+    "stale" until a read works again; a stage that was read still counts."""
+    if entry.get("status") != "error" or not old or old.get("status") in (None, "error"):
+        return dict(entry)
+    kept = dict(old, stale=entry.get("error") or "讀取失敗")
+    if entry.get("tab") and entry["tab"] == old.get("tab") and entry.get("stage"):
+        kept["stage"] = entry["stage"]
+    return kept
+
+
+def with_stage(old, tab, stage) -> dict | None:
+    """The kept note with the firm tab's stage just seen in another read of
+    the same sheet (B1, B4); None when nothing is new. Another firm tab:
+    its note must be read, the old one stays in use until then."""
+    tab, stage = str(tab or "").strip(), str(stage or "").strip()
+    if "階段" not in stage or tab.startswith("#"):      # "#N/A", "Loading..."
+        return None
+    if not old or not old.get("tab") or not tab or not stage or (tab, stage) == (old.get("tab"), old.get("stage")):
+        return None
+    return dict(old, stage=stage) if tab == old.get("tab") else dict(old, stale="平台換了，還沒讀到新備註")
+
+
+def needs_read(config, tried_at: float, now=None) -> bool:
+    """Is it time to read this sheet's note again?"""
+    now = time.time() if now is None else now
+    entry = note_for(config) or {}
+    wait = RETRY_SECONDS if entry.get("stale") or entry.get("status") in (None, "error") else REREAD_SECONDS
+    return now - tried_at >= wait
+
+
 def forget_all() -> None:
     with _lock:
         _notes.clear()
@@ -180,6 +233,8 @@ def read_note(reader, sheet_config: dict) -> dict:
     try:
         cells = reader.read_tabs_a1_values(sheet_config, {"運算區": ("B1", "B4")}).get("運算區", {})
         tab, stage = str(cells.get("B1", "")).strip(), str(cells.get("B4", "")).strip()
+        if tab.startswith("#") or stage.startswith("#") or stage.startswith("Loading"):
+            return dict(entry, status="error", error="運算區 B1／B4 還沒算好")
         entry.update(tab=tab, stage=stage)
         if not tab:
             return dict(entry, status="error", error="運算區 B1 沒有平台名稱")
@@ -200,5 +255,7 @@ def status_suffix(config) -> str:
     entry = note_for(config)
     if not entry:
         return ""
+    if entry.get("stale"):
+        return "備註讀取失敗，先用上次的"
     return {"missing": "備註沒寫關單時間", "invalid": "備註關單時間格式不對",
             "error": "備註讀取失敗"}.get(entry.get("status"), "")

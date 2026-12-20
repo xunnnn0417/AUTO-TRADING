@@ -879,7 +879,8 @@ class _FloatingToast(QLabel):
         super().paintEvent(event)
 
 
-# Per 方案: the 場內 SL/TP points and fill a position was entered with.
+# Per 方案: the 場內 SL/TP points LAB last set (at entry or by 同步) and the
+# position they are on.
 ENTERED_INTERNAL_KEY = "entered_internal_targets"
 ENTRY_DONE_TOAST_MS = 3000  # 進場完成快訊（電腦＋手機）：只瞄第一行點差
 
@@ -1235,6 +1236,28 @@ class _DayStartButton(QToolButton):
         return super().event(event)
 
 
+def _entry_internal_targets(item, entry) -> dict | None:
+    """The 場內 SL/TP points this entry used and the position they are on;
+    None when no 場內 fill was confirmed."""
+    entry = entry if isinstance(entry, dict) else {}
+    fills, legs = entry.get("leg_fills"), entry.get("confirmed_legs")
+    fill = fills.get("internal") if isinstance(fills, dict) else None
+    price = str(fill.get("price") or "").strip() if isinstance(fill, dict) else ""
+    if not price:
+        return None
+    ticket = legs.get("internal") if isinstance(legs, dict) else None
+    return dict(sl=str(item.internal.sl_points), tp=str(item.internal.tp_points),
+                entry=price, ticket=str(ticket or ""))
+
+
+def _trade_entry(profile, item, spread, targets) -> dict:
+    """What _record_trade_entry needs of a two-side entry."""
+    return dict(profile=profile, internal_dir=item.internal_direction,
+                external_dir=item.external_direction, spread=spread, internal_targets=targets,
+                balance_before=(money(item.internal_balance)
+                                if getattr(item, "internal_balance", None) is not None else ""))
+
+
 class UiSignals(QObject):
     log = Signal(str)
     status = Signal(str)
@@ -1282,6 +1305,8 @@ class UiSignals(QObject):
     entry_countdown = Signal(object)
     operation_hint_text = Signal(str)
     single_entry_done = Signal(object)
+    internal_targets_set = Signal(object)   # (方案, 場內 SL/TP record) while syncing
+    internal_targets_left = Signal(str)     # 場內 not changed and not as the program
     parameters_changed = Signal()  # a hand update really changed sheet values
     single_live_check = Signal(object)  # one-side (cTrader) position read back
     after_close_background = Signal(object)
@@ -1704,6 +1729,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.external_price_result.connect(self._show_external_price_result)
         self.signals.operation_hint_text.connect(self.set_operation_hint_text)
         self.signals.single_entry_done.connect(self._show_single_entry_done)
+        self.signals.internal_targets_set.connect(
+            lambda value: self._remember_internal_targets(*value))
+        self.signals.internal_targets_left.connect(
+            lambda text: self._flash_with_phone(text, 8000, floating=True))
         self.signals.remote_task_result.connect(self._other_device_sync_finished)
         self._build_operation_hint()
         self._dock_top()
@@ -4037,6 +4066,41 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._read_close_notes_now(configs)
         threading.Thread(target=run, name="sheet-prewarm", daemon=True).start()
 
+    def _keep_close_notes_fresh(self) -> None:
+        """休市平倉 check (timer): the 關單時間 of every 方案 that has it on is
+        read again now and then, soon after a read that failed - also when the
+        stage was changed in the sheet while LAB stayed open."""
+        from . import close_time_note
+        tried = self.__dict__.setdefault("_close_note_tried", {})
+        due, seen = [], set()
+        for name, config in self._rest_close_schemes():
+            key = close_time_note.sheet_key(config)
+            # First seen: the read at start-up (or after 設定) is on its way.
+            if key and key not in seen and close_time_note.needs_read(
+                    config, tried.setdefault(key, time.time())):
+                due.append(name)
+                tried[key] = time.time()
+            seen.add(key)
+        if due:
+            self._refresh_close_notes(due)
+
+    def _close_note_stage_seen(self, values) -> None:
+        """運算區 B1 / B4 of the sheet read just now: another stage (考試 /
+        真金) has its own 關單時間, so it counts right away."""
+        from . import close_time_note
+        calc = (values or {}).get("運算區") or {}
+        config = self.store.data
+        entry = close_time_note.with_stage(
+            close_time_note.note_for(config), calc.get("B1"), calc.get("B4"))
+        if entry is None:
+            return
+        key = close_time_note.sheet_key(config)
+        close_time_note.is_newest(key, close_time_note.read_number())
+        close_time_note.remember(key, entry)
+        self.log("試算表換了平台，重新讀取備註的關單時間。" if entry.get("stale")
+                 else f"試算表階段已是「{calc.get('B4')}」，關單時間跟著換。")
+        self._refresh_close_notes([self.profiles.active_name])
+
     def _refresh_close_notes(self, names=None) -> None:
         """Background, read only: each 方案's sheet note 「關單時間:」 again
         (after 試算表設定 is saved). Tests never open real sheets."""
@@ -4062,7 +4126,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 continue
             seen.add(key)
             old = close_time_note.note_for({"sheet": config}) or {}
+            started = close_time_note.read_number()
             entry = close_time_note.read_note(self.reader, config)
+            if not close_time_note.is_newest(key, started):
+                continue        # a later read or the stage just seen is in use
+            if entry.get("status") == "error" and old.get("rule"):
+                self.log(f"試算表備註讀取失敗，關單時間先用上次的「{old['rule']}」，等等再讀一次"
+                         f"（{entry.get('error', '')}）。")
+            entry = close_time_note.after_read(close_time_note.note_for({"sheet": config}), entry)
             close_time_note.remember(key, entry)
             if (old.get("status"), old.get("rule"), old.get("stage")) != (
                     entry.get("status"), entry.get("rule"), entry.get("stage")):
@@ -5973,33 +6044,49 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         except Exception as exc:self.log(f"未能記錄上次止損點數：{exc}")
 
     def _entered_internal_targets(self) -> dict:
-        """The 場內 SL/TP points and fill this 方案's position was entered
-        with (同步 SL/TP compares with them)."""
+        """What LAB last set this 方案's 場內 SL/TP to, and the position it is
+        on (同步 SL/TP compares with it)."""
         saved = self.store.data.get("ui", {}).get(ENTERED_INTERNAL_KEY, {})
-        value = saved.get(self.profiles.active_name) if isinstance(saved, dict) else None
-        return dict(value) if isinstance(value, dict) else {}
+        if isinstance(saved, dict) and "entry" not in saved:
+            saved = saved.get(self.profiles.active_name)     # kept by name before 12-21
+        return dict(saved) if isinstance(saved, dict) else {}
+
+    def _remember_internal_targets(self, profile, targets) -> None:
+        """Saved with that 方案 right away: a restart, another 方案 being open
+        or a new 方案 name must not lose it."""
+        if not isinstance(targets, dict) or not profile:
+            return
+        try:
+            if profile == self.profiles.active_name:
+                self.store.data.setdefault("ui", {})[ENTERED_INTERNAL_KEY] = dict(targets)
+                self.save_config()
+            else:
+                config = self.profiles.load_profile(profile)
+                config.setdefault("ui", {})[ENTERED_INTERNAL_KEY] = dict(targets)
+                self.profiles.update_other_profile(profile, config)
+        except (OSError, KeyError, ValueError) as exc:
+            self.log(f"場內 SL/TP 的紀錄沒有存到：{exc}")
 
     def _record_trade_entry(self, entry) -> None:
         if not isinstance(entry, dict):
             return
+        # 同步 SL/TP changes 場內 first only when the program's values
+        # changed after this entry (使用者 2026-12-18).
         targets = entry.get("internal_targets")
-        if isinstance(targets, dict) and entry.get("profile"):
-            # 同步 SL/TP changes 場內 first only when the program's values
-            # changed after this entry (使用者 2026-12-18).
-            ui = self.store.data.setdefault("ui", {})
-            ui.setdefault(ENTERED_INTERNAL_KEY, {})[str(entry["profile"])] = dict(targets)
-            try:
-                self.store.save()
-            except OSError as exc:
-                self.log(f"進場時的場內 SL/TP 沒有記下：{exc}")
+        self._remember_internal_targets(entry.get("profile"), targets)
         history = getattr(self, "close_history", None)
         if history is None:
+            return
+        # The same two fills reported again (人工核對 after a failed 同步).
+        ticket = str((targets or {}).get("ticket") or "")
+        if ticket and self.__dict__.get("_entry_row_for") == (entry.get("profile"), ticket):
             return
         try:
             history.record_entry(entry["profile"], internal_dir=entry.get("internal_dir"),
                                  external_dir=entry.get("external_dir"),
                                  balance_before=entry.get("balance_before") or "",
                                  spread=entry.get("spread") or "")
+            self._entry_row_for = (entry.get("profile"), ticket)
             view = getattr(self, "close_history_view", None)
             if view is not None and view.isVisible():
                 view.refresh()
@@ -6009,8 +6096,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _show_auto_entry_result(self, report: dict) -> None:
         """Show a topmost entry result and any explicitly approved next action."""
         self._remember_successful_expected_sl(report)
-        if report.get("success"):
-            self._record_trade_entry(report.get("_trade_entry"))
+        # Also when something after the fills failed (e.g. 場外 SL/TP): the
+        # positions are there, and the next 同步 needs to know 場內.
+        if report.get("_trade_entry"):
+            self._record_trade_entry(report["_trade_entry"])
+        elif report.get("_internal_entry"):
+            self._remember_internal_targets(*report["_internal_entry"])
         earlier = getattr(self, "_auto_entry_receipt", None)
         if earlier is not None:
             earlier.close()
@@ -6200,6 +6291,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             port,journal,self.emergency.guard,self.log,
             timing_store=getattr(self,"phase_timing_store",None),
         )
+        trade_entry=None
         if action=="close":
             role=request["confirmed_role"]
             closed=flow.run_single_leg_close_test(
@@ -6239,6 +6331,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 + ("\nTradingView 繪圖已完成。"
                    if request.get("draw_tv") else "")
             )
+            from .automation import internal_record
+            from .entry_status_report import entry_spread
+            trade_entry=_trade_entry(
+                request["profile_name"],item,
+                entry_spread({"leg_fills":{
+                    side:{"price":str(pos.entry_price),"direction":pos.direction}
+                    for side,pos in (("internal",internal),("external",external))}}),
+                internal_record(item,internal))
         signal=getattr(
             getattr(self,"signals",None),"auto_entry_result",None
         )
@@ -6248,6 +6348,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 "single_confirmed_role":None,
                 "internal_platform":internal_platform,
                 "external_platform":external_platform,
+                **({"_trade_entry":trade_entry} if trade_entry else {}),
             })
         self.log(f"使用者選取的異常處理完成：{title}。")
 
@@ -7102,7 +7203,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         meta = verified[1] if len(verified) > 1 else {}
         self.ruler_sheet_values = values
-        self._remember_random_limit_lines(values, profile_name, sheet_url)
+        self._remember_random_limit_lines(
+            values, profile_name, sheet_url, verified[0][1] if verified else None)
+        self._close_note_stage_seen(values)
         if verified:
             self._sheet_read_pending = False
         self.ruler_sheet_status = error or ""
@@ -7955,8 +8058,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         if self.emergency.event.is_set() or context != self._trade_settings_context():
             self._margin_wait_token = None
+            self.__dict__.pop("_random_lines_wait", None)
             self.log("已取消這次填入：等待期間方案或設定變了。")
             return
+        if started is None:
+            self._margin_wait_token = None      # a fresh start, not a price wait
         self._start_fill_worker(roles, platforms, _wait_started=started)
 
     def _margin_check_for_fill(self, roles: tuple[str, ...], *, price=None, price_source=""):
@@ -8109,11 +8215,50 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         threading.Thread(target=work, daemon=True, name="margin-day-high").start()
         return state
 
+    RANDOM_LINES_WAIT_SECONDS = 8.0
+
+    def _random_lines_ready(self, roles, platforms) -> bool:
+        """隨機 TP/SL: never fill before 最大虧損 / 帳號獲利目標 of this sheet
+        read are known - the last trade would be drawn just short of the line.
+        Still being read: wait and go on by itself; not readable: ask."""
+        state = self._random_limit_state()
+        started = self.__dict__.pop("_random_lines_wait", None)
+        if not state:
+            return True
+        now = time.monotonic()
+        started = now if started is None else started
+        if state == "reading" and now - started < self.RANDOM_LINES_WAIT_SECONDS:
+            token = self._margin_wait_token = object()
+            context = self._trade_settings_context()
+
+            def again() -> None:
+                if self.__dict__.get("_margin_wait_token") is token:
+                    self._random_lines_wait = started
+                self._resume_margin_wait(token, context, roles, platforms, None)
+
+            QTimer.singleShot(150, self, again)
+            return False
+        self.log("最大虧損／帳號目標沒有讀到，這次沒有填入。")
+        box = QMessageBox(self)
+        box.setWindowTitle("隨機 TP/SL 點數")
+        box.setIcon(QMessageBox.Warning)
+        box.setText("最大虧損／帳號目標沒有讀到，這次先不填入。")
+        box.setInformativeText("不知道是不是最後一單，隨機可能會差一點打不到線。重新讀取後再按一次填入；"
+                               "一直讀不到就先關掉隨機 TP/SL。")
+        again = box.addButton("重新讀取", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is again:
+            self.read_sheet()
+        return False
+
     def _start_fill_worker(self, roles: tuple[str, ...],
                            platforms: dict[str, str], *, _wait_started=None) -> None:
         if _wait_started is None:
             if self.__dict__.get("_margin_wait_token") is not None:
                 return          # this click is already waiting for the price
+        if _wait_started is None and not self._random_lines_ready(roles, platforms):
+            return
         margin = self._margin_check_for_fill(roles)
         if margin is not None and margin.state in ("noprice", "changed"):
             # 準備好才開始：MT5 即時價剛連上（約 1 秒）、或 槓桿／手數 那次讀取
@@ -8498,28 +8643,53 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         except Exception:
             return raw
 
-    def _remember_random_limit_lines(self, values, profile_name, sheet_url) -> None:
+    def _remember_random_limit_lines(self, values, profile_name, sheet_url, item=None) -> None:
         """最大虧損 / 帳號獲利目標 of this 方案's sheet (they rarely change), so
         a later read knows them before its own ruler cells come back. A new
-        read here: the drawn TP/SL again (最後一單 keeps the side at the line)."""
-        if not values:
+        read here: the drawn TP/SL again (最後一單 keeps the side at the line).
+        `item`: the trade values of the same read (see _random_limit_state)."""
+        ok = random_targets.limit_lines_read(values)
+        if item is not None:
+            self._random_limit_read = (item, ok)
+        if not ok:
             return
         floor, goal = random_targets.limit_lines(values)
         self._random_limit_lines = ((profile_name, sheet_url), floor, goal)
-        if self._random_tpsl_on():
+        if self._random_tpsl_on() and profile_name == self.profiles.active_name:
+            # Kept with the 方案: after a restart the numbers of an open trade
+            # must be the same before (or without) the next read.
+            cfg = self._random_tpsl_config(create=True)
+            lines = random_targets.lines_to_keep(sheet_url, floor, goal)
+            if cfg.get("lines") != lines:
+                cfg["lines"] = lines
+                self.save_config()
             self._refresh_random_tpsl()
+
+    def _random_limit_state(self) -> str:
+        """Are 最大虧損 / 帳號獲利目標 known for the values about to be traded?
+        "" yes (or 隨機 is not used), "reading", or "failed"."""
+        raw = getattr(self, "sheet_instruction", None)
+        if raw is None or not self._random_tpsl_on() or self._random_tpsl_unconfirmed():
+            return ""
+        read = self.__dict__.get("_random_limit_read")
+        if read is None or read[0] != raw:
+            return "reading"
+        return "" if read[1] else "failed"
 
     def _random_keep(self, raw) -> frozenset:
         """最後一單: the side whose sheet TP/SL reaches 最大虧損 or 帳號獲利目標
         keeps the sheet's value; the other side is still drawn."""
         lines = self.__dict__.get("_random_limit_lines")
         try:
-            here = (self.profiles.active_name, self.store.data["sheet"].get("spreadsheet_url", ""))
+            url = self.store.data["sheet"].get("spreadsheet_url", "")
+            here = (self.profiles.active_name, url)
+            if lines and lines[0] == here:
+                return random_targets.limit_sides(raw, lines[1], lines[2])
+            kept = random_targets.kept_lines(
+                random_targets.config(self.store.data.get("ui", {})), url)
         except Exception:
             return frozenset()
-        if not lines or lines[0] != here:
-            return frozenset()
-        return random_targets.limit_sides(raw, lines[1], lines[2])
+        return random_targets.limit_sides(raw, *kept)
 
     def _log_random_keep(self, raw, keep) -> None:
         mark = (tuple(random_targets.basis(raw)), keep)
@@ -8553,6 +8723,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         keep = self._random_keep(raw)
         if random_targets.needs_new_draw(draw, raw, self._last_close_at()):
             draw = cfg["draw"] = random_targets.new_draw(raw, found)
+            lines = self.__dict__.get("_random_limit_lines")
+            if lines and lines[0][0] == self.profiles.active_name:
+                cfg["lines"] = random_targets.lines_to_keep(lines[0][1], *lines[1:])
             self.save_config()
             used = random_targets.apply(raw, draw, keep)
             self.log(f"隨機 TP/SL 點數：場內止盈 {raw.internal.tp_points} → {used.internal.tp_points}，"
@@ -8645,6 +8818,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         is the one the 齒輪 shows (the sheet note 「關單時間」 may be earlier)."""
         if self._rest_close_countdown is not None:
             return
+        self._keep_close_notes_fresh()
         now = now or datetime.now(timezone.utc)
         due_now = []
         soon = False
@@ -9923,6 +10097,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                       internal_direction=item.internal_direction,
                       other_device=request.get("other_device", True))
         if role == "internal":
+            from .automation import internal_record
+            result["internal_targets"] = internal_record(item, pos)
             # The 場外 prices to type on the other device: in that broker's
             # own prices (an index is quoted differently there) when the gap
             # was measured on this 方案's own 場外 MT5 and it is a real
@@ -10025,6 +10201,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 profile=profile,
                 internal_dir=direction if role == "internal" else other,
                 external_dir=direction if role == "external" else other,
+                internal_targets=result.get("internal_targets"),
                 balance_before=money(sheet) if sheet is not None else ""))
         single = getattr(self, "single_live", None)
         if target and single is not None:
@@ -10398,19 +10575,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             from .entry_status_report import entry_push
             report["push"] = entry_push(entry, report, sync_requested=sync_sl_tp,
                                         price=item.format_price)
-            if success and not test_scenario:
+            if not test_scenario:
                 from .entry_status_report import entry_spread
-                fills = (entry or {}).get("leg_fills") if isinstance(entry, dict) else None
-                internal_fill = (fills or {}).get("internal") if isinstance(fills, dict) else None
-                report["_trade_entry"] = dict(
-                    profile=profile_name, internal_dir=item.internal_direction,
-                    external_dir=item.external_direction, spread=entry_spread(entry),
-                    internal_targets=dict(
-                        sl=str(item.internal.sl_points), tp=str(item.internal.tp_points),
-                        entry=str((internal_fill or {}).get("price", "")
-                                  if isinstance(internal_fill, dict) else "")),
-                    balance_before=(money(item.internal_balance)
-                                    if getattr(item, "internal_balance", None) is not None else ""))
+                legs = (entry or {}).get("confirmed_legs")
+                legs = legs if isinstance(legs, dict) else {}
+                targets = _entry_internal_targets(item, entry)
+                if success or (legs.get("internal") and legs.get("external")):
+                    report["_trade_entry"] = _trade_entry(
+                        profile_name, item, entry_spread(entry), targets)
+                elif targets:
+                    report["_internal_entry"] = (profile_name, targets)
             if (
                 success and not test_scenario
                 and item.expected_sl_points is not None
@@ -10663,13 +10837,22 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         entry_price_override: Decimal | None,
         *, sync_sl_tp: bool = True, entered_internal: dict | None = None,
     ) -> None:
-        """Run the complete manual sync in the worker's timing report."""
+        """Run the complete manual sync in the worker's timing report.
+        entered_internal: None when 場內 is not on this computer."""
+        options = {}
+        if entered_internal is not None:
+            profile = self.profiles.active_name
+            options = dict(
+                entered_internal=entered_internal,
+                remember_internal=lambda targets: self.signals.internal_targets_set.emit(
+                    (profile, targets)),
+                internal_left=self.signals.internal_targets_left.emit)
         result = self.automation.sync_external_sl_tp(
             item,
             internal_platform=internal_platform,
             external_platform=external_platform,
             entry_price_override=entry_price_override,
-            **({"entered_internal": entered_internal} if entered_internal else {}),
+            **options,
         )
         if result:
             self.signals.external_price_result.emit(result)
@@ -10684,7 +10867,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 phone=self._phone_started_action("sync"))
             return
 
-        entered = self._entered_internal_targets() if internal_platform in PLATFORMS else {}
+        entered = self._entered_internal_targets() if internal_platform in PLATFORMS else None
 
         def task() -> None:
             item = self._require_instruction()
@@ -10698,11 +10881,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def sync_external_sl_tp_with_entry_price(self, entry_price: Decimal) -> None:
         internal_platform = self.internal_platform.currentText()
         external_platform = self.external_platform.currentText()
+        entered = self._entered_internal_targets() if internal_platform in PLATFORMS else None
 
         def task() -> None:
             item = self._require_instruction()
             self._execute_manual_external_sl_tp(
                 item, internal_platform, external_platform, entry_price,
+                entered_internal=entered,
             )
 
         self._start("同步到場外", task, restore_after=False)

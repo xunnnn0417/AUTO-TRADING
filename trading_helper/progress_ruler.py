@@ -178,7 +178,7 @@ SHEET_RULER_REFERENCES = {
 #   loss = 單次虧損上限金額 B15 − 每日止損少抓 E17 (or the random SL J8 when I2 = 是)
 #   win  = 獲利目標 B8 ÷ 獲利一致性次數 E12 (when E12 > 1)
 SHEET_NORMAL_TRADE_REFERENCES = {
-    "運算區": ("B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16"),
+    "運算區": ("B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16", "B1", "B4"),
     "主要計算區": ("I2", "J8", "B6"),
 }
 

@@ -155,6 +155,7 @@ class AutoEntryOptionTests(unittest.TestCase):
             _entry_sl_ready=lambda:True,
             auto_entry_on_fill_both=button,_start=run,_fill_both_task=fill,
             _after_close_user_action=lambda: None,
+            _random_lines_ready=lambda *_a: True,
             # Sheet without the margin rows: no check, task unchanged.
             _margin_check_for_fill=lambda roles: None,
             _with_margin_reminder=lambda task, check: task,

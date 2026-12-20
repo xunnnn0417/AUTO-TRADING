@@ -13,6 +13,7 @@ trade so the positions do not all look the same. The sheet is never written.
 
 Per 方案 in ui["random_tpsl"]:
   enabled, confirmed, tp_up, tp_down, sl_down (percent strings),
+  lines = {sheet, floor, goal} of the last good read,
   draw = {basis: [4 sheet points], tp: factor, sl: factor, at: epoch seconds}.
 """
 from __future__ import annotations
@@ -100,16 +101,41 @@ def limit_lines(values) -> tuple[Decimal | None, Decimal | None]:
     calc = values.get("運算區") if isinstance(values, dict) else None
     if not isinstance(calc, dict):
         return None, None
-
-    def number(cell):
-        try:
-            value = Decimal(str(calc.get(cell, "")).replace(",", "").strip())
-        except (InvalidOperation, ValueError):
-            return None
-        return value if value.is_finite() else None
-    floor, goal = number("F7"), number("B9")
+    floor, goal = _line_number(calc.get("F7", "")), _line_number(calc.get("B9", ""))
     return (floor if floor is not None and floor >= 0 else None,
             goal if goal is not None and goal > 0 else None)
+
+
+def limit_lines_read(values) -> bool:
+    """Were both cells really read? 最大虧損 must be a number. An empty
+    帳號獲利目標 is an answer (none, e.g. 真金); a formula error, "Loading..."
+    or a missing cell is not."""
+    calc = values.get("運算區") if isinstance(values, dict) else None
+    if not isinstance(calc, dict) or "F7" not in calc or "B9" not in calc:
+        return False
+    return (_line_number(calc["F7"]) is not None
+            and (not str(calc["B9"]).strip() or _line_number(calc["B9"]) is not None))
+
+
+def _line_number(text) -> Decimal | None:
+    try:
+        value = Decimal(str(text).replace(",", "").replace("$", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return value if value.is_finite() else None
+
+
+def lines_to_keep(sheet_url, floor, goal) -> dict:
+    return {"sheet": str(sheet_url or ""), "floor": "" if floor is None else str(floor),
+            "goal": "" if goal is None else str(goal)}
+
+
+def kept_lines(cfg: dict, sheet_url) -> tuple[Decimal | None, Decimal | None]:
+    """The lines of the last good read of this same sheet (a restart)."""
+    saved = cfg.get("lines")
+    if not isinstance(saved, dict) or saved.get("sheet") != str(sheet_url or ""):
+        return None, None
+    return limit_lines({"運算區": {"F7": saved.get("floor", ""), "B9": saved.get("goal", "")}})
 
 
 def limit_sides(item, floor, goal) -> frozenset:

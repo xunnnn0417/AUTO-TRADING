@@ -103,6 +103,141 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(ctn.note_for(CONFIG)["rule"], "週六04:45(夏令03:45)")
 
 
+class KeepTests(unittest.TestCase):
+    """One failed read, or a stage changed in the sheet, must not move the close."""
+    RULE = "考試週六04:45(夏令03:45)；真金每天04:30(夏令03:30)"
+    NOTE = "關單時間:" + RULE
+
+    def setUp(self):
+        import tempfile
+        from types import SimpleNamespace as NS
+        from trading_helper import gui
+        self.gui, self.logs = gui, []
+        self.path = Path(tempfile.mkdtemp()) / "n.json"
+        ctn.load(self.path)
+        self.addCleanup(ctn.load, None)
+        self.asked = []
+        App = gui.TradingHelperApp
+        self.app = NS(log=self.logs.append, store=NS(data=CONFIG), profiles=NS(active_name="A"),
+                      _refresh_close_notes=lambda names=None: self.asked.append(names),
+                      _rest_close_schemes=lambda: [("A", CONFIG)])
+        self.read = lambda reader: (setattr(self.app, "reader", reader),
+                                    App._read_close_notes_now(self.app, [CONFIG["sheet"]]))
+        self.seen = lambda tab, stage: App._close_note_stage_seen(
+            self.app, {"運算區": {"B1": tab, "B4": stage}})
+        self.fresh = lambda: App._keep_close_notes_fresh(self.app)
+
+    def when(self):
+        friday = datetime(2027, 6, 11, 12, 0, tzinfo=TPE)
+        return self.gui.next_rest_close_time(CONFIG, friday).astimezone(TPE).strftime("%m/%d %H:%M")
+
+    def test_a_failed_read_keeps_the_last_good_time_also_after_a_restart(self):
+        self.read(FakeReader())
+        good = self.when()
+        self.assertEqual(good, "06/12 03:07")
+        self.read(FakeReader(fail=True))
+        self.read(FakeReader(fail=True))
+        self.assertEqual((self.when(), ctn.status_suffix(CONFIG)), (good, "備註讀取失敗，先用上次的"))
+        ctn.load(self.path)
+        self.assertEqual(self.when(), good)
+        self.assertTrue(any("先用上次的" in text for text in self.logs))
+        self.read(FakeReader())
+        self.assertEqual((self.when(), ctn.status_suffix(CONFIG)), (good, ""))
+
+    def test_a_note_really_removed_is_still_followed(self):
+        self.read(FakeReader())
+        self.read(FakeReader(note="沒寫"))
+        self.assertEqual((self.when(), ctn.status_suffix(CONFIG)), ("06/12 04:22", "備註沒寫關單時間"))
+
+    def test_first_read_failing_is_an_error_until_it_works(self):
+        self.read(FakeReader(fail=True))
+        self.assertEqual(ctn.status_suffix(CONFIG), "備註讀取失敗")
+        self.read(FakeReader())
+        self.assertEqual(self.when(), "06/12 03:07")
+
+    def test_the_stage_counts_as_soon_as_lab_reads_the_sheet(self):
+        self.read(FakeReader(note=self.NOTE))
+        self.assertEqual(self.when(), "06/12 03:07")
+        self.seen("Lark Funding_一階段", "第一階段")
+        self.assertEqual(self.asked, [])
+        self.seen("Lark Funding_一階段", "真金階段")
+        self.assertEqual((self.when(), self.asked), ("06/12 02:52", [["A"]]))
+        self.seen("Lark Funding_一階段", "真金階段")
+        self.assertEqual(len(self.asked), 1)
+        for unread in ("", "#N/A", "Loading..."):                # cells not read: nothing
+            self.seen("Lark Funding_一階段", unread)
+            self.seen("", unread)
+        self.assertEqual(self.when(), "06/12 02:52")
+
+    def test_a_stalled_read_neither_holds_up_nor_undoes_a_later_one(self):
+        import threading
+        go, inside = threading.Event(), threading.Event()
+        self.addCleanup(go.set)
+        self.read(FakeReader(note=self.NOTE))
+
+        class Stalled(FakeReader):
+            def read_a1_values(reader, config, cells):
+                inside.set()
+                go.wait(10)
+                return FakeReader.read_a1_values(reader, config, cells)
+        stalled = threading.Thread(target=self.read, args=(Stalled(note=self.NOTE),), daemon=True)
+        stalled.start()
+        self.assertTrue(inside.wait(5))
+        self.read(FakeReader(stage="真金階段", note=self.NOTE))          # not held up
+        self.assertEqual(self.when(), "06/12 02:52")
+        go.set()
+        stalled.join(5)
+        self.assertEqual(self.when(), "06/12 02:52")                     # the old answer is dropped
+
+    def test_cells_still_calculating_are_a_failed_read(self):
+        self.read(FakeReader(stage="真金階段", note=self.NOTE))
+        for bad in ("#N/A", "Loading..."):
+            self.read(FakeReader(stage=bad, note=self.NOTE))
+            self.assertEqual((self.when(), ctn.status_suffix(CONFIG)), ("06/12 02:52", "備註讀取失敗，先用上次的"))
+
+    def test_another_firm_tab_is_read_before_it_counts(self):
+        self.read(FakeReader(note=self.NOTE))
+        self.seen("別家_一階段", "真金階段")
+        self.assertEqual((self.when(), self.asked), ("06/12 03:07", [["A"]]))
+        self.read(FakeReader(tab="別家_一階段", stage="真金階段", note="關單時間:無"))
+        self.assertEqual((self.when(), ctn.status_suffix(CONFIG)), ("06/12 04:22", ""))
+
+    def test_read_again_now_and_then_and_soon_after_a_failure(self):
+        from unittest.mock import patch
+        clock = [1000.0]
+        with patch.object(self.gui.time, "time", lambda: clock[0]):
+            self.read(FakeReader())
+            self.fresh()
+            clock[0] += ctn.REREAD_SECONDS - 1
+            self.fresh()
+            self.assertEqual(self.asked, [])
+            clock[0] += 1
+            self.fresh()
+            self.fresh()
+            self.assertEqual(self.asked, [["A"]])
+            self.read(FakeReader(fail=True))
+            clock[0] += ctn.RETRY_SECONDS
+            self.fresh()
+            self.assertEqual(self.asked, [["A"], ["A"]])
+
+    def test_the_timer_and_the_sheet_read_use_them(self):
+        import inspect
+        App = self.gui.TradingHelperApp
+        self.assertIn("self._keep_close_notes_fresh()", inspect.getsource(App._check_rest_close))
+        self.assertIn("self._close_note_stage_seen(values)", inspect.getsource(App._show_ruler_sheet))
+        from trading_helper.progress_ruler import SHEET_NORMAL_TRADE_REFERENCES
+        self.assertTrue({"B1", "B4"} <= set(SHEET_NORMAL_TRADE_REFERENCES["運算區"]))
+
+    def test_a_close_the_evening_before_belongs_to_the_next_rest(self):
+        friday_night = ctn.parse_rule("週五23:30(夏令22:30)")["exam"]
+        rest = datetime(2027, 6, 12, 5, 0, tzinfo=TPE)
+        self.assertEqual(ctn.firm_close(friday_night, rest)[0], datetime(2027, 6, 11, 22, 30, tzinfo=TPE))
+        self.assertIsNone(ctn.firm_close(friday_night, rest - timedelta(days=1)))
+        # A morning time is never taken from the day before (early US close at 01:00).
+        morning = ctn.parse_rule("每天06:00(夏令04:45)")["exam"]
+        self.assertIsNone(ctn.firm_close(morning, datetime(2027, 7, 6, 1, 0, tzinfo=TPE)))
+
+
 class ScheduleTests(unittest.TestCase):
     """The real schedule functions every caller uses (timer, 齒輪, 手機)."""
 

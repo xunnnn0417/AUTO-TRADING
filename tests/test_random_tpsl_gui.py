@@ -99,11 +99,93 @@ class RandomTpSlTests(unittest.TestCase):
         self.assertEqual((used.internal.tp_points, used.external.sl_points),
                          (raw.internal.tp_points, raw.external.sl_points))
         self.assertNotEqual(used.internal.sl_points, raw.internal.sl_points)
-        # Another 方案's lines are never used.
+        # Another 方案's lines are never used: this one's last read stays.
         self.w._remember_random_limit_lines({"運算區": {"F7": "49760", "B9": "50400"}}, "別的方案", here[1])
-        used = self.w.instruction
-        self.assertNotEqual(used.internal.tp_points, raw.internal.tp_points)
-        self.assertNotEqual(used.internal.sl_points, raw.internal.sl_points)
+        self.assertEqual(self.w.instruction, used)
+        self.assertEqual(random_targets.config(self.w.store.data["ui"])["lines"]["floor"], "40000")
+
+    def ruler(self, values, error=""):
+        """The second half of a sheet read (the ruler cells) comes back."""
+        w = self.w
+        w._show_ruler_sheet((values, error, w.profiles.active_name,
+                             w.store.data["sheet"].get("spreadsheet_url", ""),
+                             (w._trade_settings_context(), w.sheet_instruction), {"reason": ""}))
+
+    def press(self):
+        """填入: (was it started, the box that was shown)."""
+        shown = []
+        with patch.object(self.w, "_margin_check_for_fill", return_value=None), \
+                patch.object(self.w, "_start") as start, patch.object(self.w, "read_sheet") as read, \
+                patch.object(gui.QMessageBox, "exec", lambda box: shown.append(box._primary_text.text())):
+            self.w._start_fill_worker(("internal", "external"), {"internal": "cTrader", "external": "MT5"})
+        read.assert_not_called()
+        return start.call_count, shown
+
+    LINES = {"運算區": {"F7": "49,760.00", "B9": "56000"}}        # 止損 reaches 最大虧損
+
+    def test_no_fill_while_the_lines_of_this_read_are_not_known(self):
+        self.assertEqual(self.press(), (1, []))                  # 隨機 off: as always
+        self.w.random_tpsl_checkbox.setChecked(True)
+        self.confirm()
+        for bad in (None, {"運算區": {"F7": "#REF!", "B9": "56000"}}, {"運算區": {"B9": "56000"}},
+                    {"運算區": {"F7": "", "B9": "56000"}}, {"運算區": {"F7": "Loading...", "B9": "56000"}},
+                    {"運算區": {"F7": "49760", "B9": "Loading..."}}):
+            with self.subTest(values=bad):
+                self.ruler(bad, "" if bad else "timeout")
+                started, shown = self.press()
+                self.assertEqual(started, 0)
+                self.assertIn("最大虧損／帳號目標沒有讀到", shown[0])
+        self.ruler(self.LINES)
+        self.assertEqual(self.press(), (1, []))
+        self.assertEqual(self.w.instruction.internal.sl_points, D("-6"))
+        self.ruler({"運算區": {"F7": "$49,760", "B9": ""}})
+        self.assertEqual(self.w.instruction.internal.sl_points, D("-6"))
+        self.ruler({"運算區": {"F7": "40000", "B9": ""}})          # no 帳號目標 (真金): an answer
+        self.assertEqual(self.press(), (1, []))
+
+    def test_pressed_before_the_lines_come_back_goes_on_by_itself(self):
+        self.w.random_tpsl_checkbox.setChecked(True)
+        self.confirm()
+        self.ruler({"運算區": {"F7": "40000", "B9": "56000"}})
+        raw = self.w.sheet_instruction
+        newer = raw.__class__(**{**raw.__dict__, "internal_balance": D("49999")})
+        self.w.instruction = newer
+        self.w._show_instruction(newer)                          # the next read, ruler not back yet
+        with patch.object(gui.QTimer, "singleShot") as later:
+            self.assertEqual(self.press(), (0, []))
+            self.assertEqual(self.press(), (0, []))              # one wait only
+            go_on = [c.args[2] for c in later.call_args_list if c.args[0] == 150]
+            self.assertEqual(len(go_on), 1)
+            self.ruler({"運算區": {"F7": "49759", "B9": "56000"}})
+        with patch.object(self.w, "_margin_check_for_fill", return_value=None), \
+                patch.object(self.w, "_start") as start:
+            go_on[0]()
+        start.assert_called_once()
+        self.assertEqual(self.w.instruction.internal.sl_points, D("-6"))     # last trade: not drawn
+
+    def test_waiting_for_the_lines_ends_with_the_question(self):
+        self.w.random_tpsl_checkbox.setChecked(True)
+        self.confirm()
+        self.w._random_limit_read = None
+        with patch.object(gui.QTimer, "singleShot"), patch.object(gui.time, "monotonic", lambda: 100.0):
+            self.assertEqual(self.press(), (0, []))
+        self.w._margin_wait_token = None
+        self.w._random_lines_wait = 100.0
+        with patch.object(gui.time, "monotonic", lambda: 100.0 + self.w.RANDOM_LINES_WAIT_SECONDS):
+            started, shown = self.press()
+        self.assertEqual((started, len(shown)), (0, 1))
+
+    def test_an_open_trade_keeps_its_numbers_after_a_restart_without_a_read(self):
+        self.w.random_tpsl_checkbox.setChecked(True)
+        self.confirm()
+        self.ruler(self.LINES)
+        before = self.w.instruction
+        self.assertEqual(before.internal.sl_points, D("-6"))
+        self.w.__dict__.pop("_random_limit_lines")               # what a restart forgets
+        self.w._refresh_random_tpsl()
+        self.assertEqual(self.w.instruction, before)
+        self.w.store.data["sheet"]["spreadsheet_url"] = "https://x/d/OTHER/edit"
+        self.assertEqual(self.w._random_keep(self.w.sheet_instruction), frozenset())
 
     def test_ruler_read_sets_the_lines_before_trading_may_go_on(self):
         import inspect

@@ -293,8 +293,8 @@ class RulerGui(unittest.TestCase):
         # The optional normal-trade cells are read in the same request,
         # and so are the margin cells (槓桿 B31 with 手數 E8 / 餘額 C6).
         tabs = dict(v for v in observed if v[1] != ("A12", "A20", "E12"))
-        self.assertEqual(tabs["運算區"][:13], ("B2", "F7", "F6", "B9", "C20", "B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16"))
-        self.assertEqual(tabs["運算區"][13:], ("A31", "B31", "A32", "B32", "A33", "B33", "B43"))
+        self.assertEqual(tabs["運算區"][:15], ("B2", "F7", "F6", "B9", "C20", "B15", "E17", "B8", "E12", "B3", "B7", "B24", "E16", "B1", "B4"))
+        self.assertEqual(tabs["運算區"][15:], ("A31", "B31", "A32", "B32", "A33", "B33", "B43"))
         self.assertIn("E8", tabs["主要計算區"])
         self.assertIn("C6", tabs["主要計算區"])
         self.assertEqual(

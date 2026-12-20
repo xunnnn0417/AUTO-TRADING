@@ -53,6 +53,25 @@ def _same_account_identity(current: DemoAccount, expected: DemoAccount) -> bool:
     )
 
 
+def canonical_symbol(raw: str) -> str:
+    s=str(raw).strip().upper()
+    # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
+    if s=="GOLD" or s=="XAUUSD" or (
+        s.startswith("XAUUSD") and s[6:7] in (".","+","-")
+    ):
+        return "XAUUSD"
+    index=index_product(s)
+    if index is not None:
+        # NAS100 / USTEC / US100 (+ broker suffix) are one index.
+        return index.code
+    return s
+
+
+def same_symbol(first: str, second: str) -> bool:
+    """GOLD = XAUUSD(+suffix), NAS100 = USTEC…; any other code exactly."""
+    return canonical_symbol(first)==canonical_symbol(second)
+
+
 def _store_leg_fill(entry: dict, role: str, pos) -> None:
     fills=dict(entry.get("leg_fills",{}))
     fills[role]={"price":str(pos.entry_price),"direction":str(pos.direction)}
@@ -526,18 +545,6 @@ class AutoEntryWorkflow:
                            symbol: str) -> None:
         if not pos.ticket or pos.ticket in {"0","-"}:
             raise RecoveryRequired("找不到可靠的成交持倉識別碼。")
-        def canonical_symbol(raw: str) -> str:
-            s=str(raw).strip().upper()
-            # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
-            if s=="GOLD" or s=="XAUUSD" or (
-                s.startswith("XAUUSD") and s[6:7] in (".","+","-")
-            ):
-                return "XAUUSD"
-            index=index_product(s)
-            if index is not None:
-                # NAS100 / USTEC / US100 (+ broker suffix) are one index.
-                return index.code
-            return s
         problems=[]
         if pos.platform != platform:
             problems.append(f"平台 {pos.platform}（應為 {platform}）")
@@ -545,7 +552,7 @@ class AutoEntryWorkflow:
             problems.append(f"帳號 {pos.account_id}（應為 {account.account_id}）")
         if pos.direction != direction:
             problems.append(f"方向 {pos.direction}（應為 {direction}）")
-        if canonical_symbol(pos.symbol)!=canonical_symbol(symbol):
+        if not same_symbol(pos.symbol,symbol):
             problems.append(f"商品 {pos.symbol}（應為 {symbol}）")
         if pos.volume != volume:
             problems.append(f"手數 {pos.volume}（應為 {volume}）")
