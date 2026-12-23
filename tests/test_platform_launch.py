@@ -638,8 +638,8 @@ class OpenPlatformsTests(unittest.TestCase):
         self.assertEqual(notes, ["平台正在開啟中"])
 
     def test_binding_shows_the_account(self):
-        self.w.store.data["platforms"]["cTrader"].setdefault("account_number", {})["internal"] = "5096123"
-        self.assertEqual(self.w._binding_text("cTrader", "internal", "cTrader"), "cTrader・帳號 5096123")
+        self.w.store.data["platforms"]["cTrader"].setdefault("account_number", {})["internal"] = "1234567"
+        self.assertEqual(self.w._binding_text("cTrader", "internal", "cTrader"), "cTrader・帳號 1234567")
         self.w.store.data["platforms"]["cTrader"]["account_number"]["internal"] = ""
         self.assertEqual(self.w._binding_text("cTrader", "internal", "cTrader"), "cTrader・還沒讀到帳號")
         self.w.store.data["platforms"].setdefault("MT5", {}).setdefault("account_number", {})["external"] = ""

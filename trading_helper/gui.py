@@ -13365,7 +13365,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.log(f"已啟用自動化後續步驟：「{label}」；未通過安全核對會停止。")
 
     def _binding_text(self, platform: str, role: str, pattern: str) -> str:
-        """「cTrader・帳號 5096123」: the bound account next to the rule."""
+        """「cTrader・帳號 1234567」: the bound account next to the rule."""
         if not pattern:
             return "尚未綁定"
         settings = self.store.data.get("platforms", {}).get(platform, {})
