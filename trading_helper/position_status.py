@@ -165,7 +165,7 @@ def phone(value) -> dict | None:
     if not value:
         return None
     return {"word": value["word"], "color": value["color"], "held": value["held"] is True,
-            "at": round(value["at"]) if value["at"] else None,
+            "at": round(value["at"]) if value["at"] else None, "clock": value.get("clock") or "",
             "entry_at": round(value["entry_at"]) if value.get("entry_at") else None,
             "entered": value.get("entered") or ""}
 

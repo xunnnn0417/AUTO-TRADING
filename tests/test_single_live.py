@@ -474,7 +474,7 @@ class ViewOnlyGridTests(unittest.TestCase):
         # 真金 one side closed, no position left: cTrader shows no Positions
         # list, only 'Nothing to close' - the closed position must still end.
         from trading_helper.windows import AutomationError
-        account = SimpleNamespace(account_id="5011291")
+        account = SimpleNamespace(account_id="5000001")
         port = self.no_list_port("Nothing to close")
         self.assertEqual(port._ctrader_positions("cTrader", "internal", account), ())
         port = self.no_list_port("Close   1")                       # a position is there
@@ -596,14 +596,14 @@ if __name__ == "__main__":
 
 class OneWindowAccountCheckTests(unittest.TestCase):
     def test_single_ctrader_window_of_another_account_is_not_read(self):
-        # Only 測試's cTrader (10125710) is open; 真金 is bound to 5011291.
+        # Only 測試's cTrader (10000003) is open; 真金 is bound to 5000001.
         from trading_helper.windows import AutomationError, WindowController, WindowInfo
         controller = WindowController.__new__(WindowController)
         controller.emergency = SimpleNamespace(guard=lambda: None)
         win = WindowInfo(handle=5, title="測試 - cTrader 5.10.22", left=0, top=0, right=800, bottom=600)
         with patch.object(WindowController, "find_all", return_value=[win]), \
              patch.object(WindowController, "_broker_main_title", return_value=".*cTrader"), \
-             patch("trading_helper.windows._display_ctrader_account", return_value="10125710"):
+             patch("trading_helper.windows._display_ctrader_account", return_value="10000003"):
             with self.assertRaises(AutomationError):
                 controller.find_broker_main_for_display("cTrader", platform="cTrader",
-                                                        expected_account="5011291")
+                                                        expected_account="5000001")

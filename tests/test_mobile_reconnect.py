@@ -20,13 +20,15 @@ class MobileReconnectTests(unittest.TestCase):
             var socketFresh=true, probeAt=0, pairingRequired=false;
             var connecting=false, dirty={}, draftContext='', draftNeedsReview=false;
             var heldDrafts=new Map(), inFlightDraft=null, draftTimer=null;
-            var healthCalls=0, retries=0, closes=0, messages=[];
+            var healthCalls=0, retries=0, closes=0, connects=0, messages=[];
+            var connectingAt=0, tries=0, lostWhy='open', retryDelay=500;
             var WebSocket={OPEN:1};
             var socket={readyState:1,send(m){messages.push(JSON.parse(m));},close(){closes++;}};
             var document={hidden:false};
             function pipActive(){return false;}
             function health(){healthCalls++;}
             function retryConnection(){retries++;}
+            function connect(){connects++;connecting=true;connectingAt=now;probeAt=0;tries++;}
             function clearTimeout(){}
         ''')
         script = ASSETS['/app.js'][1]
@@ -51,8 +53,31 @@ class MobileReconnectTests(unittest.TestCase):
         self.assertFalse(self.evaluate('connected()').toBool())
         self.evaluate('now+=1500;connectionTick();')
         self.assertEqual(self.evaluate('messages.length').toInt(), 1)
-        self.evaluate('now+=8000;connectionTick();')
-        self.assertEqual(self.evaluate('closes').toInt(), 1)
+        self.assertEqual(self.evaluate('connects').toInt(), 0)
+        # No answer for 5 s: replaced (an iPhone may never report a close()).
+        self.evaluate('now+=3500;connectionTick();')
+        self.assertEqual(self.evaluate('connects').toInt(), 1)
+        self.assertEqual(self.evaluate('lostWhy').toString(), 'silent')
+
+    def test_a_step_that_hangs_is_replaced_by_itself(self):
+        # 使用者 2026-12-22: after a refresh 重新連線 had to be pressed.
+        self.evaluate('socket=null;connecting=true;connectingAt=now;tries=1;now+=7900;connectionTick();')
+        self.assertEqual(self.evaluate('connects').toInt(), 0)      # 6 s limit of its own + 2 s
+        self.evaluate('now+=200;connectionTick();')
+        self.assertEqual(self.evaluate('connects').toInt(), 1)
+        self.assertEqual(self.evaluate('lostWhy').toString(), 'stuck')
+
+    def test_coming_back_to_the_page_reconnects_at_once(self):
+        self.evaluate('socket=null;retryDelay=3000;connectionTick(true);')
+        self.assertEqual(self.evaluate('connects').toInt(), 1)
+        self.assertEqual(self.evaluate('retryDelay').toInt(), 500)
+        # A step left hanging while away is not waited for either.
+        self.evaluate('now+=2600;connectionTick(true);')
+        self.assertEqual(self.evaluate('connects').toInt(), 2)
+
+    def test_a_slow_line_gets_more_time_with_every_try(self):
+        limits = [self.evaluate(f'tries={n};stepLimit()').toInt() for n in (1, 2, 3, 9)]
+        self.assertEqual(limits, [6000, 8000, 10000, 10000])
 
     def test_foreground_resume_requires_a_snapshot_and_does_not_duplicate_probe(self):
         self.evaluate('connectionTick(true);connectionTick(true);')

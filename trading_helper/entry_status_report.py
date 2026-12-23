@@ -101,6 +101,36 @@ def entry_spread_line(entry: dict) -> str:
 DIRECTION_WORDS = {"BUY": "買入", "SELL": "賣出"}
 
 
+def _leg_text(fills: dict, role: str, price=None) -> str:
+    """「場內 買入 3628.11」, "" without a fill price."""
+    from decimal import Decimal, InvalidOperation
+    label = "場內" if role == "internal" else "場外"
+    fill = fills.get(role)
+    if not isinstance(fill, dict) or not str(fill.get("price") or "").strip():
+        return ""
+    value = str(fill["price"]).strip()
+    if price is not None:
+        try:
+            value = price(Decimal(value))
+        except (InvalidOperation, TypeError, ValueError):
+            pass
+    word = DIRECTION_WORDS.get(str(fill.get("direction", "")).upper(), "")
+    return " ".join(part for part in (label, word, value) if part)
+
+
+def both_entered_push(entry: dict | None, price=None) -> dict[str, str]:
+    """Said the moment both fills are confirmed; the SL／TP sync takes some
+    seconds more. Only when that does not go well is there another push."""
+    entry = entry if isinstance(entry, dict) else {}
+    fills = entry.get("leg_fills")
+    fills = fills if isinstance(fills, dict) else {}
+    legs = " · ".join(part for part in (_leg_text(fills, "internal", price),
+                                        _leg_text(fills, "external", price)) if part)
+    spread = entry_spread(entry)
+    second = " · ".join(part for part in (f"點差 {spread}" if spread else "", "SL／TP 同步中，沒同步好才會再通知") if part)
+    return dict(title="兩邊已進場", body="\n".join(part for part in (legs, second) if part))
+
+
 def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
                price=None) -> dict[str, str]:
     """The phone push for an entry started on the phone: the person may be
@@ -108,7 +138,6 @@ def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
     title, one or two lines joined by ·), and sent whether or not the entry
     succeeded (使用者 2026-12-18 定案 v2). ``price`` formats a fill price
     like the product's other prices; the platform's own text otherwise."""
-    from decimal import Decimal, InvalidOperation
     entry = entry if isinstance(entry, dict) else {}
     fills = entry.get("leg_fills")
     fills = fills if isinstance(fills, dict) else {}
@@ -122,18 +151,7 @@ def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
     external = success or both or bool(str(confirmed.get("external") or "").strip())
 
     def leg(role: str) -> str:
-        label = "場內" if role == "internal" else "場外"
-        fill = fills.get(role)
-        if not isinstance(fill, dict) or not str(fill.get("price") or "").strip():
-            return ""
-        value = str(fill["price"]).strip()
-        if price is not None:
-            try:
-                value = price(Decimal(value))
-            except (InvalidOperation, TypeError, ValueError):
-                pass
-        word = DIRECTION_WORDS.get(str(fill.get("direction", "")).upper(), "")
-        return " ".join(part for part in (label, word, value) if part)
+        return _leg_text(fills, role, price)
 
     legs = " · ".join(part for part in (leg("internal"), leg("external")) if part)
     title = str(report.get("title") or "")

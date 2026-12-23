@@ -274,6 +274,8 @@ class PhysicalMouseGuard:
         listeners = getattr(self.emergency, "on_commit", None)
         if isinstance(listeners, list):
             listeners.append(self._block_escape)
+        if entry_committed(self.emergency):
+            self._block_escape()    # started after the first press: not told of it
         self._timer = threading.Timer(self.maximum_seconds, self._watchdog)
         self._timer.daemon = True
         self._timer.start()

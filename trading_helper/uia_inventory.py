@@ -10,6 +10,14 @@ SYMBOL_DESCRIPTION_ID = (
     'Apps_TradeApp_SymbolQuickInfo_SymbolQuickInfoTemplates__TextBlock_Description_AId'
 )
 PLACE_ORDER_ID = 'Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId'
+# cTrader 5.12.11 (2026-12-21) renamed the real Place order Button. Each
+# accepted Button id with its exact two native parents (read-only UIA on
+# the user's cTrader); a Button with another id or parents is never clicked.
+PLACE_ORDER_TARGETS = {
+    PLACE_ORDER_ID: ('AspPlaceOrderButton_AId', 'PropertySectionView_AId'),
+    'Button_PlaceOrder_AId': ('Button_PlaceOrder_AId', 'PropertySectionView_AId'),
+}
+PLACE_ORDER_IDS = tuple(PLACE_ORDER_TARGETS)
 
 
 def fresh_controls(root, control_types=FORM_TYPES, *, text_ids=(), text_names=None, button_ids=None):

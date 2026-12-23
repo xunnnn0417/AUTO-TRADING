@@ -50,6 +50,26 @@ def find_ffmpeg() -> str:
     return sorted(hits)[-1] if hits else ""
 
 
+_JOB: list = []        # Windows job: its programs end together with LAB
+
+
+def _end_with_lab(proc) -> None:
+    """LAB killed or crashed: Windows ends ffmpeg too (its silent audio has no
+    end, so each time one was left running for good)."""
+    try:
+        import win32job
+        if not _JOB:
+            job = win32job.CreateJobObject(None, "")
+            kind = win32job.JobObjectExtendedLimitInformation
+            limits = win32job.QueryInformationJobObject(job, kind)
+            limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            win32job.SetInformationJobObject(job, kind, limits)
+            _JOB.append(job)
+        win32job.AssignProcessToJobObject(_JOB[0], int(proc._handle))
+    except Exception:
+        pass        # the stream works without it
+
+
 class PipStream:
     """render() -> raw BGRA bytes of WIDTH x HEIGHT (called on the GUI thread)."""
 
@@ -99,18 +119,18 @@ class PipStream:
         self.last_request = now
         if not self.running:
             self.start()
-        target = os.path.join(self.dir, name)
-        if name == "live.m3u8":
-            # First request after a start: wait briefly for the first segments.
-            deadline = time.monotonic() + 4
-            while not os.path.exists(target) and time.monotonic() < deadline and self.running:
-                self.tick()
-                time.sleep(0.1)
         try:
-            with open(target, "rb") as handle:
+            with open(os.path.join(self.dir, name), "rb") as handle:
                 return handle.read()
         except OSError:
             return None
+
+    def starting(self, token: str, name: str) -> bool:
+        """The playlist right after a start: ffmpeg has not written it yet, ask
+        again shortly. (read() used to sleep here on the GUI thread: LAB and
+        everything pressed on the phone stood still 2-5 s, 2026-12-22.)"""
+        return (name == "live.m3u8" and token == self.token and self.running
+                and time.monotonic() - self._started < 4)
 
     def start(self) -> None:
         self.stop()
@@ -134,6 +154,7 @@ class PipStream:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, creationflags=flags)
+        _end_with_lab(self.proc)
         self._started = time.monotonic()
         self._last_tick = 0.0
         self.frames = queue.Queue(maxsize=2)
@@ -230,20 +251,23 @@ class PipStream:
             self._started = 0.0
 
     def stop(self) -> None:
+        """Ended at once: the silent audio has no end, so ffmpeg never ended by
+        itself and every stop held LAB's window for the 2 s it was given."""
         proc, self.proc = self.proc, None
         if proc is not None:
             try:
                 self.frames.put_nowait(None)
             except queue.Full:
                 pass
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
+            proc.kill()
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                pass
+            try:
+                proc.stdin.close()      # after it ended: never waits for the writer
+            except (OSError, ValueError):
+                pass
             self._carry_on()
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)

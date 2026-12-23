@@ -27,6 +27,7 @@ from PySide6.QtWebSockets import QWebSocketServer
 COOKIE = "helper_remote"
 MAX_MESSAGE = 16_384
 SESSION_SECONDS = 180 * 24 * 60 * 60
+RESULT_FRESH_SECONDS = 600      # an older result is a line on the phone, no box
 _native_tls_ready = False
 
 
@@ -104,7 +105,7 @@ class RemoteStore:
             self.db.execute("ALTER TABLE devices ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
         self.db.execute(
             "UPDATE operations SET status='unknown',result=? WHERE status='running'",
-            (json.dumps({"message": "電腦程式曾中斷，請核對結果；不會重送。"}),))
+            (json.dumps({"message": "電腦程式曾中斷，請核對結果；不會重送。", "at": time.time()}),))
         self.db.commit()
 
     def setting(self, key: str, default="") -> str:
@@ -214,7 +215,8 @@ class RemoteStore:
     def finish(self, device: str, identifier: str, status: str, result: dict):
         with self.db:
             self.db.execute("UPDATE operations SET status=?,result=? WHERE device=? AND id=?",
-                            (status, json.dumps(result, ensure_ascii=False), device, identifier))
+                            (status, json.dumps(dict(result, at=time.time()), ensure_ascii=False),
+                             device, identifier))
 
     def latest(self, device: str) -> dict | None:
         row = self.db.execute("SELECT id FROM operations WHERE device=? ORDER BY created DESC LIMIT 1",
@@ -222,6 +224,10 @@ class RemoteStore:
         result = self.operation(device, row[0]) if row else None
         if result:
             result.pop("digest", None)
+            # Sent again with every state: only a result this fresh may pop up
+            # (a page opened hours later showed an old 「操作已停止」 again).
+            at = result["result"].pop("at", None)
+            result["fresh"] = isinstance(at, (int, float)) and time.time() - at < RESULT_FRESH_SECONDS
         return result
 
 
@@ -555,12 +561,7 @@ class MobileServer(QObject):
             if method == "GET" and live and not length:
                 # The random path token is only sent to paired phones over the
                 # authenticated WebSocket; iOS's player may not send the cookie.
-                body = self.pip_stream.read(*live.groups()) if self.pip_stream else None
-                if body is None:
-                    self._respond(sock, 404, b"Not found")
-                else:
-                    self._respond(sock, 200, body, "application/vnd.apple.mpegurl"
-                                  if live.group(2).endswith(".m3u8") else "video/mp2t")
+                self._answer_pip(sock, *live.groups())
                 return
             if method == "GET" and path in self.assets and not length:
                 content_type, content = self.assets[path]
@@ -571,6 +572,20 @@ class MobileServer(QObject):
             self._respond(sock, 400, b"Invalid request")
         except (sqlite3.Error, OSError):
             self._respond(sock, 503, "手機連線儲存失敗，請在電腦確認。".encode("utf-8"))
+
+    def _answer_pip(self, sock, token, name, again=False):
+        if sock not in self.pending:
+            return                      # the player gave up meanwhile
+        stream = self.pip_stream
+        # again: only while that same ffmpeg is starting, never one more start.
+        body = stream.read(token, name) if stream and (not again or stream.starting(token, name)) else None
+        if body is None and stream and stream.starting(token, name):
+            QTimer.singleShot(100, sock, lambda: self._answer_pip(sock, token, name, again=True))
+        elif body is None:
+            self._respond(sock, 404, b"Not found")
+        else:
+            self._respond(sock, 200, body, "application/vnd.apple.mpegurl"
+                          if name.endswith(".m3u8") else "video/mp2t")
 
     def _new_passkey_challenge(self, purpose: str, device: str = "") -> str:
         from .passkey import b64url_encode
@@ -746,6 +761,17 @@ class MobileServer(QObject):
                     from . import pip_diag
                     pip_diag.note("phone_pip_event", reason=reason, active=payload.get("active") is True,
                                   hidden=payload.get("hidden") is True)
+                return
+            if payload.get("type") == "connect_note":
+                # Display diagnostics only: how long the phone was without the
+                # computer, and whether 「重新連線」 had to be pressed.
+                why = payload.get("why")
+                if (all(type(payload.get(k)) is int and 0 <= payload[k] <= 3_600_000 for k in ("ms", "tries"))
+                        and why in ("open", "closed", "denied", "silent", "stuck", "session_late",
+                                    "session_failed", "socket_late")):
+                    from . import pip_diag
+                    pip_diag.note("phone_ready", ms=payload["ms"], tries=payload["tries"], why=why,
+                                  by_hand=payload.get("by_hand") is True)
                 return
             if payload.get("type") == "pip_artwork":
                 silent, active = payload.get("on") is True, payload.get("active") is True

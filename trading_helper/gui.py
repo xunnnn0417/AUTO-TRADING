@@ -96,6 +96,7 @@ from .expected_sl_adjustment import (
     widened_sl_range,
 )
 from .config import APP_DIR
+from .rest_close_retry import LOOK_AHEAD, RestCloseRetry
 from .waiting_text import set_waiting_label
 from . import crash_log
 from . import random_targets
@@ -491,6 +492,7 @@ class ThemedMessageBox(ThemedDialog):
         self._standard_by_button: dict[QPushButton, object] = {}
         self._button_by_standard: dict[int, QPushButton] = {}
         self._buttons: list[QPushButton] = []
+        self._reject_buttons: list[QPushButton] = []
         self._body = QVBoxLayout(self)
         self._body.setContentsMargins(18, 14, 18, 12)
         self._body.setSpacing(13)
@@ -635,6 +637,8 @@ class ThemedMessageBox(ThemedDialog):
             lambda checked=False, target=button: self._on_message_button(target)
         )
         self._buttons.append(button)
+        if role == QtMessageBox.RejectRole:
+            self._reject_buttons.append(button)
         self._button_layout.addWidget(button)      # after the stretch: right side
         return button
 
@@ -644,6 +648,12 @@ class ThemedMessageBox(ThemedDialog):
 
     def clickedButton(self) -> QPushButton | None:
         return self._clicked_button
+
+    def said_no(self) -> bool:
+        """Closed (X, Esc), answered with its 取消／否, or a notice with only
+        one button: whoever answered it knows nothing goes on."""
+        button = self._clicked_button
+        return button is None or len(self._buttons) == 1 or button in self._reject_buttons
 
     def setDefaultButton(self, button_or_standard) -> None:
         button = (
@@ -1250,12 +1260,13 @@ def _entry_internal_targets(item, entry) -> dict | None:
                 entry=price, ticket=str(ticket or ""))
 
 
-def _trade_entry(profile, item, spread, targets) -> dict:
-    """What _record_trade_entry needs of a two-side entry."""
-    return dict(profile=profile, internal_dir=item.internal_direction,
-                external_dir=item.external_direction, spread=spread, internal_targets=targets,
-                balance_before=(money(item.internal_balance)
-                                if getattr(item, "internal_balance", None) is not None else ""))
+def _trade_entry(profile, item, spread, targets, tickets=None, half=False, at=None) -> dict:
+    """What _record_trade_entry needs of a two-side entry (half: it stopped
+    with one side filled)."""
+    from .half_entry import trade_entry
+    balance = getattr(item, "internal_balance", None)
+    return trade_entry(profile, item, spread, targets, money(balance) if balance is not None else "",
+                       tickets, half, at)
 
 
 class UiSignals(QObject):
@@ -1289,6 +1300,7 @@ class UiSignals(QObject):
     auto_entry_result = Signal(object)
     remote_task_result = Signal(object)
     close_both_result = Signal(str)
+    close_half = Signal(str)       # one side closed, the other not yet
     platform_launch_note = Signal(str)
     product_sl_note = Signal(str)   # 換商品後新抽的預期止損（快訊）
     platform_launch_progress = Signal(object)
@@ -1644,6 +1656,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.status.connect(self._set_status)
         self.signals.error.connect(self._show_error)
         self.signals.close_both_result.connect(self._show_close_both_result)
+        self.signals.close_half.connect(self._show_close_half)
         self.signals.platform_launch_note.connect(self._show_platform_launch_note)
         self.signals.product_sl_note.connect(self._show_platform_launch_note)
         self.signals.platform_launch_progress.connect(self._show_platform_launch_progress)
@@ -1673,7 +1686,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._rest_close_countdown = None
         self._rest_close_timer = QTimer(self)
         self._rest_close_timer.setInterval(15_000)
-        self._rest_close_timer.timeout.connect(self._check_rest_close)
+        # Not inside the timer's own event: Windows does not let a timer fire
+        # again while a box opened from it is still up, and the next try is due.
+        self._rest_close_timer.timeout.connect(
+            lambda: QTimer.singleShot(0, self, lambda: self._check_rest_close()))
+        self._rest_close_retry = RestCloseRetry(
+            None if QApplication.platformName() == "offscreen" else APP_DIR / "rest-close-again.json")
+        self._rest_close_done.update(self._rest_close_retry.cancelled)
+        self._rest_close_looks: dict[str, int] = {}
         self._rest_close_timer.start()
         # Holidays: each one told ONCE, also across restarts (kept on disk a
         # few days); the same 15 s timer keeps checking for new ones.
@@ -1707,6 +1727,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.emergency = EmergencyController(self._emergency_callback)
         self.emergency.on_commit.append(self._entry_started)
         self.windows = WindowController(self.emergency)
+        self.windows.cover_told = self._say_covered
         release_left_on_top()   # an operation cut short by LAB closing
         threading.Thread(target=self.windows.warm_ocr, daemon=True).start()
         self.automation = PlatformAutomation(
@@ -1795,6 +1816,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         here it is finished, never stopped half way."""
         word = "平倉" if getattr(self, "_active_task_name", "") == "兩邊平倉" else "進場"
         self.signals.operation_hint_text.emit(f"正在{word}｜完成前不能停止")
+
+    def _say_covered(self, name) -> None:
+        """Any thread: a click waits because of 「name」 / it is gone ('')."""
+        running = getattr(self.emergency, "committed", False) is True
+        if name:
+            text = f"平台被「{name}」擋住，請把它移開" + ("" if running else "｜按 ESC 或右鍵停止")
+        else:
+            text = "操作進行中｜完成前不能停止" if running else self.OPERATION_HINT
+        self.signals.operation_hint_text.emit(text)
 
     def _build_operation_hint(self) -> None:
         self._operation_restore_geometry = None
@@ -5138,6 +5168,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         """TP/SL hit: read the new balance with 「~」 (P/L follows), press
         更新, and once the sheet is re-read tell the phone how many trades
         are left - the same words as on 帳號進度."""
+        from .half_entry import closed_in_mt5, own_side_only
+        _info = own_side_only(self, _info)
         opened_in = str((_info or {}).get("profile") or "")
         outcome = (_info or {}).get("outcome")
         name = opened_in or self.profiles.active_name
@@ -5156,6 +5188,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             # MT5's own deals of a close the helper made (一鍵／休市前平倉):
             # kept for the 本筆盈虧 of that close's card.
             self._keep_close_pnl(name, _info)
+        if outcome is None and closed_in_mt5(self, name, _info):
+            return
         if helper_close and outcome is None:
             self.log("持倉是一鍵平倉關掉的：平倉結果後再讀場內餘額。")
             return
@@ -5231,6 +5265,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 and previous.get("balance") and not previous.get("balance_recovery_pending")):
             self.log("本筆平倉結果已更新，保留圖卡資料，不重複讀取餘額。")
             return
+        if outcome in ("tp", "sl", "closed") and not same_result:
+            self._say_closed_now(card)
         if opened_in and opened_in != self.profiles.active_name:
             # The balance belongs to the 方案 that opened the trade: update it
             # in the background with that 方案's own binding and sheet - the
@@ -5243,6 +5279,54 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         self._after_close_outcome = outcome
         self._after_close_update()
+
+    def _say_closed_now(self, card) -> None:
+        """A close is shown on the computer and the phone page the moment it
+        is noticed. The phone notice waits for the balance (_after_close_notice):
+        one per close, not two (使用者 2026-12-23), after CLOSE_PUSH_WAIT_MS on
+        its own. Not when there is no balance to read: that notice then comes
+        at once."""
+        name = card["profile"]
+        try:
+            internal = (self.internal_platform.currentText() if name == self.profiles.active_name
+                        else self._profile_config(name).get("ui", {}).get("internal_platform"))
+        except Exception:
+            return
+        if internal not in ("cTrader", "MT5") or is_test_profile(name) or name not in self.profiles.names():
+            return
+        from .live_pnl_view import closed_clock
+        from .trade_pnl import notice_line
+        side = "場內" if card.get("side") == "internal" else "場外"
+        title = {"tp": f"{side}止盈 · 已平倉", "sl": f"{side}止損 · 已平倉"}.get(card.get("outcome"), f"{side}已平倉")
+        body = "\n".join(part for part in (
+            f"{name} · {closed_clock(card)}", notice_line(card),
+            ("" if card.get("internal_closed_confirmed_at") else "場內平倉確認中 · ") + "餘額更新中") if part)
+        self._send_held_close(name)         # an earlier close still waiting
+        item = self.__dict__.setdefault("_held_closes", {})[name] = (card.get("close_id"), title, body)
+        QTimer.singleShot(self.CLOSE_PUSH_WAIT_MS, self, lambda: self._send_held_close(name, item))
+        if not getattr(self, "_active_tasks", 0):
+            # Never over a platform LAB is working in; the card shows it anyway.
+            self._flash_with_phone(f"{title}\n{body}", 6000, logged=True, floating=True)
+
+    def _send_held_close(self, name, item=None) -> None:
+        held = self.__dict__.get("_held_closes", {})
+        if name in held and item in (None, held[name]):
+            _close_id, title, body = held.pop(name)
+            self._push_trade_message(title, body)
+
+    def _join_held_close(self, card) -> bool:
+        """True: this notice also tells the close that was waiting for it."""
+        held = self.__dict__.get("_held_closes", {})
+        if card is None:                    # nobody knows whose it is: the closes first
+            for name in list(held):
+                self._send_held_close(name)
+            return False
+        name = card.get("profile")
+        if name in held and held[name][0] == card.get("close_id"):
+            del held[name]
+            return True
+        self._send_held_close(name)
+        return False
 
     # ---- after a TP / SL close ---------------------------------------------
     SAME_BALANCE_RETRIES = 5      # 5 more reads, 3 s apart: about 15 s
@@ -5653,6 +5737,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         batch = self.__dict__.get('_close_result_batch')
         if (card and batch and card.get('close_id') in batch['ids']
                 and card.get('close_reason') in ('手動平倉','休市前平倉')):
+            self._join_held_close(card)
             daily_end = title in (self._daily_end_copy('', 'profit')[0], self._daily_end_copy('', 'loss')[0])
             self._update_close_result_batch(card, body, attention=title if daily_end else '', confirm=daily_end)
             return
@@ -5663,8 +5748,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if card.get("shown_notice") == shown:
                 return
             card["shown_notice"] = shown
+        self._send_close_push()         # not about its balance: the result first
+        joined = self._join_held_close(card)
         presentation = result_presentation(result)
-        self._push_trade_message(title, (presentation["label"] + "\n" if presentation else "") + body)
+        if presentation:
+            from .live_pnl_view import closed_clock
+            clock = closed_clock(result)
+            if clock:       # 平倉時間 on the notice too, computer and phone
+                presentation["label"] += " · " + clock
+        whose = f"{card['profile']} · " if joined and card["profile"] not in body else ""
+        self._push_trade_message(title, (whose + presentation["label"] + "\n" if presentation else "") + body)
         box = QMessageBox(None)
         box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         box.setIcon(QMessageBox.Information)
@@ -5707,9 +5800,50 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         finally:
             self._side_action_active = previous
 
+    # One phone notice per close (使用者 2026-12-23): the result waits for the
+    # balance, which is read back 8–25 s later. No longer than this: before
+    # the result card may go (AFTER_CLOSE_CARD_SECONDS).
+    CLOSE_PUSH_WAIT_MS = 28000
+
+    def _close_push_can_wait(self, text, profiles) -> bool:
+        """Everything is closed and every 方案 gets a balance notice; anything
+        to check is told at once, on its own."""
+        from .close_both import close_result_status
+        if not profiles or any(close_result_status(line) == "review" for line in text.splitlines() if line.strip()):
+            return False
+        try:
+            return all(not is_test_profile(name) and name in self.profiles.names()
+                       and self._profile_config(name).get("ui", {}).get("internal_platform") in ("cTrader", "MT5")
+                       for name in profiles)
+        except Exception:
+            return False
+
+    def _send_close_push(self, batch=None) -> None:
+        """The waiting result, with every balance known by now."""
+        batch = batch if batch is not None else self.__dict__.get('_close_result_batch') or {}
+        if not batch.pop('waiting', False):
+            return
+        from .live_pnl_view import closed_clock
+        rows, told = [], batch['told']
+        for row in batch['body'].splitlines():
+            name = row.split('｜', 1)[0]
+            detail, attention, card = told.get(name, ('', '', None))
+            clock = closed_clock(card) if card else ''
+            rows.append(row + (' · ' + clock if clock else ''))
+            if detail and len(batch['profiles']) > 1:       # a phone notice is short: the money only
+                detail = '\n'.join(detail.splitlines()[:2] + ([attention] if attention else []))
+            if name in batch['profiles']:
+                rows.append(detail or '餘額與每日盈虧更新中…')
+        self._push_trade_message(batch['title'], '\n'.join(rows))
+
     def _update_close_result_batch(self, card, detail, *, attention='', confirm=False):
         batch = self._close_result_batch
-        self._push_trade_message(batch['title'], detail)
+        if batch.get('waiting'):
+            batch['told'][card['profile']] = (detail, attention, card)
+            if all(name in batch['told'] for name in batch['profiles']):
+                self._send_close_push(batch)
+        else:
+            self._push_trade_message(batch['title'], detail)
         if card.get('balance_verified') and not card.get('balance_recovery_pending'):
             state = '餘額與每日盈虧已更新、讀回確認'
         elif card.get('balance_status') == 'open':
@@ -5734,14 +5868,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._publish_balance_note('phone', body, duration=6000)
             self._show_close_result_toast(batch, body)
 
-    def _push_trade_message(self, title, body) -> None:
+    def _push_trade_message(self, title, body, tag="", ttl=0) -> None:
+        """ttl: seconds it is still delivered to a phone without a connection
+        (0: ten minutes)."""
         self.log(f"{title}：{body}".replace("\n", "；"))
         remote = getattr(self, "remote_controller", None)
         server = getattr(remote, "server", None)
         notifications = getattr(server, "notifications", None)
         if notifications is not None:
             try:
-                notifications.notify_all(title, body)
+                notifications.notify_all(title, body, **({"tag": tag} if tag else {}),
+                                         **({"ttl": ttl} if ttl else {}))
             except Exception as exc:
                 self.log(f"手機通知沒送出：{exc}")
 
@@ -6077,15 +6214,20 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         history = getattr(self, "close_history", None)
         if history is None:
             return
-        # The same two fills reported again (人工核對 after a failed 同步).
         ticket = str((targets or {}).get("ticket") or "")
+        from .half_entry import for_record, joined
+        if joined(self, entry):         # the other side was added: the same row
+            self._entry_row_for = (entry.get("profile"), ticket)
+            return
+        # The same two fills reported again (人工核對 after a failed 同步).
         if ticket and self.__dict__.get("_entry_row_for") == (entry.get("profile"), ticket):
             return
         try:
             history.record_entry(entry["profile"], internal_dir=entry.get("internal_dir"),
                                  external_dir=entry.get("external_dir"),
                                  balance_before=entry.get("balance_before") or "",
-                                 spread=entry.get("spread") or "")
+                                 spread=entry.get("spread") or "",
+                                 **(for_record(self, entry) if entry.get("half") else {}))
             self._entry_row_for = (entry.get("profile"), ticket)
             view = getattr(self, "close_history_view", None)
             if view is not None and view.isVisible():
@@ -6100,8 +6242,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # positions are there, and the next 同步 needs to know 場內.
         if report.get("_trade_entry"):
             self._record_trade_entry(report["_trade_entry"])
-        elif report.get("_internal_entry"):
-            self._remember_internal_targets(*report["_internal_entry"])
+        if report.get("_half_closed"):
+            from .half_entry import closed
+            closed(self, report["_half_closed"])
         earlier = getattr(self, "_auto_entry_receipt", None)
         if earlier is not None:
             earlier.close()
@@ -6291,7 +6434,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             port,journal,self.emergency.guard,self.log,
             timing_store=getattr(self,"phase_timing_store",None),
         )
-        trade_entry=None
+        trade_entry=half_closed=None
         if action=="close":
             role=request["confirmed_role"]
             closed=flow.run_single_leg_close_test(
@@ -6303,6 +6446,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 require_other_empty=True,
                 operation="user",
             )
+            half_closed=dict(profile=request["profile_name"],role=role,ticket=closed.ticket,
+                             platforms=dict(internal=internal_platform,external=external_platform))
             title="已平倉並確認兩邊皆無持倉"
             message=(
                 f"已確認關閉 {role} 的訂單 {closed.ticket}。"
@@ -6338,7 +6483,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 entry_spread({"leg_fills":{
                     side:{"price":str(pos.entry_price),"direction":pos.direction}
                     for side,pos in (("internal",internal),("external",external))}}),
-                internal_record(item,internal))
+                internal_record(item,internal),
+                tickets=dict(internal=internal.ticket,external=external.ticket))
         signal=getattr(
             getattr(self,"signals",None),"auto_entry_result",None
         )
@@ -6349,6 +6495,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 "internal_platform":internal_platform,
                 "external_platform":external_platform,
                 **({"_trade_entry":trade_entry} if trade_entry else {}),
+                **({"_half_closed":half_closed} if half_closed else {}),
             })
         self.log(f"使用者選取的異常處理完成：{title}。")
 
@@ -6583,10 +6730,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # operation-busy.json for the same time: the Jarvis card
                 # moves away instead of coming up over the platform.
                 if broker_operation and isinstance(self.windows, WindowController):
-                    with self.windows.broker_window_session(), platforms_on_top(), operation_busy(name):
+                    with self.windows.broker_window_session(), operation_busy(name), platforms_on_top():
                         task()
                 elif name == "兩邊平倉":
-                    with platforms_on_top(), operation_busy(name):
+                    with operation_busy(name), platforms_on_top():
                         task()
                 else:
                     task()
@@ -8820,8 +8967,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         self._keep_close_notes_fresh()
         now = now or datetime.now(timezone.utc)
+        self._rest_close_look_ahead(now)
         due_now = []
-        soon = False
+        soon = self._rest_close_retry.soon(now)
         for name, config in self._rest_close_schemes():
             lead = timedelta(minutes=rest_close_minutes(config))
             for start in rest_starts_for(config, now):
@@ -8834,6 +8982,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # flattens late, and each run time runs once per 方案.
                 if due <= now < due + timedelta(seconds=90) and key not in self._rest_close_done:
                     self._rest_close_done.add(key)
+                    self._rest_close_retry.begin(name, start, now, key)
+                    self._rest_close_half_told = ""
                     due_now.append(name)
         inventory = getattr(self, "_close_inventory", None)
         if soon and not due_now and inventory is not None and not inventory.running:
@@ -8845,40 +8995,200 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             due_now = self._rest_close_holding(due_now)
         if due_now:
             self._start_rest_close_countdown(schemes=due_now)
+            return
+        again = self._rest_close_again(now)
+        if again:
+            self._start_rest_close_countdown(schemes=again, again=True)
+
+    def _rest_close_again(self, now) -> list:
+        """方案 whose 休市平倉 did not get everything closed and that are tried
+        again now (every minute until shortly before the rest)."""
+        retry = self._rest_close_retry
+        if not retry.rows:
+            return []
+        configs = dict(self._rest_close_schemes())
+        for name, row in list(retry.rows.items()):
+            config = configs.get(name)
+            if config is not None:          # the sheet's 關單時間 was changed meanwhile
+                starts = [at for at in rest_starts_for(config, now)
+                          if at > now and abs(at - row["start"]) < timedelta(hours=12)]
+                if starts:
+                    retry.move(name, min(starts, key=lambda at: abs(at - row["start"])))
+            if config is None or row["start"] - timedelta(minutes=rest_close_minutes(config)) > now:
+                retry.drop([name])          # switched off, or moved later: a new run
+        if not self.can_update():
+            return []
+        over = retry.over(now)
+        if over:
+            states = self._rest_close_states(over)
+            waiting = [name for name in over if states[name] == "unsure" and not retry.rows[name]["held"]
+                       and now < retry.rows[name]["start"] - timedelta(seconds=45)]
+            if waiting:                 # not read lately: known at the next look
+                self._rest_close_read_now()
+                over = [name for name in over if name not in waiting]
+            left = [name for name in over if states[name] in ("held", "unread")
+                    or (states[name] != "empty" and (retry.rows[name]["held"] or states[name] == "unsure"))]
+            retry.drop(over)
+            if left:
+                self._rest_close_notice("快休市了，還沒確認平掉",
+                                        "、".join(left) + " 的持倉還沒確認平掉，快休市了，不會再試。\n"
+                                        "請現在到平台看一下，還在就自己平倉。")
+        due = retry.due(now)
+        if not due:
+            return []
+        states, empty, ready = self._rest_close_states(due), [], []
+        for name in due:
+            state, row = states[name], retry.rows[name]
+            if state == "empty":
+                # A list can be empty for a moment while it refreshes: gone
+                # only when the look a minute later says so too.
+                if row["empty"] or not row["held"]:
+                    empty.append(name)
+                else:
+                    retry.postpone(name, now, empty=True)
+            elif state == "not_open":
+                retry.postpone(name, now)       # looked, nothing to do yet: quietly
+            elif state == "unsure" and (row["empty"] or not row["held"]):
+                self._rest_close_read_now()     # read too long ago: at the next look (15 s)
+            else:
+                ready.append(name)
+        if empty:
+            retry.drop(empty)
+            self._flash_with_phone("休市平倉：" + "、".join(empty) + " 已經沒有持倉，不用再試了。",
+                                   5000, logged=True, floating=True)
+            self.log("休市平倉：" + "、".join(empty) + " 已經沒有持倉，不用再試了。")
+        for name in ready:
+            retry.postpone(name, now, held=True)
+        # Not calibrated was said already and only the user can change it. With
+        # others to close it still goes along: one that shares an account with
+        # them must hold them back (close_groups).
+        return ready if any(not self._rest_close_blockers(configs[name]) for name in ready) else []
+
+    def _rest_close_read_now(self) -> None:
+        inventory = getattr(self, "_close_inventory", None)
+        if inventory is not None and not inventory.running:
+            inventory.tick(force=True)
+
+    def _rest_close_blockers(self, config) -> list:
+        """Missing calibration that really keeps a side from closing (cTrader's
+        「全部平倉」 is found without it)."""
+        from .close_both import missing_calibration
+        return [f"{label}：{missing_calibration(platform, points)}" for _role, label, platform, points
+                in self._close_both_sides_plan(rest_scope=True, config=config)[0]
+                if platform != "cTrader" and missing_calibration(platform, points)]
+
+    def _rest_close_notice(self, title, body) -> None:
+        """A box that stays, on the phone too, and a push that still arrives
+        when the phone was without a connection for a while."""
+        self._push_trade_message(title, body, ttl=3600)
+        self._show_close_result_box(dict(title=title, body=body, rest=True, side=False,
+                                         profiles=[], updates={}, ids=set()), body)
+
+    def _rest_close_look_ahead(self, now) -> None:
+        """Ten minutes before 休市平倉: what would keep it from closing and only
+        the user can change is said while there is still time. Only looks."""
+        for name, config in self._rest_close_schemes():
+            lead = timedelta(minutes=rest_close_minutes(config))
+            for start in rest_starts_for(config, now):
+                due = start - lead
+                key = "look@" + name + "@" + due.isoformat()
+                if not due - LOOK_AHEAD <= now < due - timedelta(seconds=45) or key in self._rest_close_done:
+                    continue
+                try:
+                    trouble = self._rest_close_trouble(name, config)
+                except Exception as exc:
+                    self.log(f"休市平倉前的檢查沒有完成：{exc}")
+                    trouble = []
+                if trouble is None:
+                    continue                    # not read yet: at the next look
+                # Three looks in a row: one read that failed is nothing.
+                self._rest_close_looks[key] = self._rest_close_looks.get(key, 0) + 1 if trouble else 0
+                if self._rest_close_looks[key] < 3:
+                    continue
+                self._rest_close_done.add(key)          # said once
+                clock = due.astimezone(timezone(timedelta(hours=8)))
+                self._rest_close_notice(
+                    "休市平倉可能會平不掉",
+                    f"{name} · {clock:%H:%M} 要休市平倉，但是現在：\n" + "\n".join(trouble)
+                    + "\n請先處理好，不然到時候兩邊都不會平。")
+
+    def _rest_close_trouble(self, name, config):
+        """What is in the way of closing this 方案 now; [] nothing (or no
+        position), None: its positions were not read lately."""
+        inventory = getattr(self, "_close_inventory", None)
+        if inventory is None:
+            return []
+        snap = inventory.cache.snapshot([(name, self._profile_config(name))], self._trading_day_now())
+        if not snap["ready"]:
+            return None
+        history = getattr(self, "close_history", None)
+        if not snap["rows"] and not (snap["unknown"] and history is not None and history.open_entry(name)):
+            return []
+        trouble = self._rest_close_blockers(config)
+        closed = snap.get("not_open", {}).get(name, ())
+        trouble += [f"{side}：" + ("平台沒有開" if side in closed else "讀不到持倉")
+                    for side in snap.get("unread_sides", {}).get(name, ())]
+        if not self.windows._interactive_desktop():
+            trouble.append("電腦是鎖定畫面，LAB 沒辦法按平台")
+        return trouble
+
+    def _rest_close_outcome(self, text, now=None):
+        """After a 休市平倉 run: (what happens next, the same as last time)."""
+        from .close_both import close_result_status
+        now = now or datetime.now(timezone.utc)
+        retry, groups = self._rest_close_retry, {}
+        for line in text.splitlines():
+            side = re.match(r"(.+?)｜(場內|場外)[ ：]", line)     # 「…｜場內：已緊急停止」 names no platform
+            if side:
+                groups.setdefault(side.group(1), []).append(line)
+        closed = any(close_result_status(line) == "closed" for line in text.splitlines())
+        # Once something was pressed the user cannot stop it any more: a stop
+        # then is not the user's, and what is left is tried again.
+        stopped = "已緊急停止" in text and not closed and not re.search("已按|按了", text)
+        trying, last, same, ended = [], [], not closed, []
+        for name, lines in groups.items():
+            row = retry.rows.get(name)
+            if row is None:
+                continue
+            if all(close_result_status(line) != "review" for line in lines):
+                retry.drop([name])
+            elif stopped:
+                ended.append(name)
+                retry.drop([name], cancelled=True)
+            elif retry.time_left(name, now):
+                trying.append(name)
+                same = same and row["text"] == "\n".join(lines)
+                retry.postpone(name, now, held=True, text="\n".join(lines))
+            else:
+                retry.drop([name])
+                last.append(name)
+        if stopped:
+            return "已停止，" + "、".join(ended) + " 這次休市不會再自動平倉。", False
+        notes = []
+        if trying:
+            until = max(retry.until(name) for name in trying).astimezone(timezone(timedelta(hours=8)))
+            notes.append(f"一分鐘後自動再試，試到 {until:%H:%M}；不想再試，倒數時按「不要再試」。")
+        if last:
+            notes.append(("、".join(last) + "：" if trying else "")
+                         + "快休市了，不會再試；請現在到平台自己平倉。")
+        return "\n".join(notes), bool(trying) and not last and same
 
     def _rest_close_holding(self, names):
         """The due 方案 minus those just read as holding nothing on both
         sides. Not read lately / not sure -> kept (the countdown runs)."""
-        inventory = getattr(self, "_close_inventory", None)
-        if inventory is None:
-            return list(names)
-        keep, empty, not_open = [], [], []
-        try:
-            day = self._trading_day_now()
-        except Exception:
-            return list(names)
-        for name in names:
-            try:
-                snap = inventory.cache.snapshot([(name, self._profile_config(name))], day)
-            except Exception:
-                keep.append(name)
-                continue
-            if not snap["ready"] or snap["rows"]:
-                keep.append(name)
-            elif not snap["unknown"]:
-                empty.append(name)
-            elif (snap.get("unread_sides", {}).get(name)
-                  and set(snap["unread_sides"][name]) <= set(snap.get("not_open", {}).get(name, ()))):
-                # Every unread side's platform is not open: nothing there can
-                # be closed now (the close would only report 「未找到綁定視窗」).
-                not_open.append(name)
-            else:
-                keep.append(name)
+        states = self._rest_close_states(names)
+        keep = [name for name in names if states[name] in ("held", "unsure", "unread")]
+        empty, not_open = ([name for name in names if states[name] == word] for word in ("empty", "not_open"))
+        retry, now = self._rest_close_retry, datetime.now(timezone.utc)
+        retry.drop(empty)
+        for name in not_open:
+            retry.postpone(name, now, held=False)
         texts = []
         if empty:
             texts.append("休市平倉：" + "、".join(empty) + " 沒有持倉，這次不用平倉。")
         if not_open:
-            texts.append("休市平倉：" + "、".join(not_open) + " 的平台沒開，沒辦法確認持倉，這次沒處理。")
+            texts.append("休市平倉：" + "、".join(not_open)
+                         + " 的平台沒開，沒辦法確認持倉，這次沒處理；休市前平台打開了會再看一次。")
         for text in texts:
             self.log(text)
         if not_open or (texts and not keep):
@@ -8888,7 +9198,38 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 pass
         return keep
 
-    def _start_rest_close_countdown(self, seconds: int = 10, schemes=None) -> None:
+    def _rest_close_states(self, names) -> dict:
+        """方案 -> "held", "unsure" (not read lately), "unread" (its platform
+        is open, the positions cannot be read), "empty", "not_open"."""
+        states = dict.fromkeys(names, "unsure")
+        inventory = getattr(self, "_close_inventory", None)
+        if inventory is None:
+            return states
+        try:
+            day = self._trading_day_now()
+        except Exception:
+            return states
+        for name in names:
+            try:
+                snap = inventory.cache.snapshot([(name, self._profile_config(name))], day)
+            except Exception:
+                continue
+            if not snap["ready"]:
+                continue
+            if snap["rows"]:
+                states[name] = "held"
+            elif not snap["unknown"]:
+                states[name] = "empty"
+            elif (snap.get("unread_sides", {}).get(name)
+                  and set(snap["unread_sides"][name]) <= set(snap.get("not_open", {}).get(name, ()))):
+                # Every unread side's platform is not open: nothing there can
+                # be closed now (the close would only report 「未找到綁定視窗」).
+                states[name] = "not_open"
+            else:
+                states[name] = "unread"
+        return states
+
+    def _start_rest_close_countdown(self, seconds: int = 10, schemes=None, again: bool = False) -> None:
         schemes = list(schemes or [getattr(getattr(self, "profiles", None), "active_name", "")])
         box = QMessageBox(None)
         box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
@@ -8897,13 +9238,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         box.setIcon(QMessageBox.Warning)
         box.setInformativeText("方案：" + "、".join(schemes)
                                + "\n將依序平掉各方案場內、場外兩邊的全部持倉。不想平倉請按取消。")
-        cancel = box.addButton("取消這次", QMessageBox.RejectRole)
+        words = ("不要再試", "休市平倉再試一次，") if again else ("取消這次", "休市平倉 ")
+        cancel = box.addButton(words[0], QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         remaining = [seconds]
 
         def tick() -> None:
-            box.setText(f"休市平倉 {remaining[0]} 秒後執行")
-            cancel.setText(f"取消這次（{remaining[0]}）")
+            box.setText(f"{words[1]}{remaining[0]} 秒後執行")
+            cancel.setText(f"{words[0]}（{remaining[0]}）")
             if remaining[0] <= 0:
                 timer.stop()
                 box._clicked_button = None
@@ -8923,7 +9265,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             timer.stop()
             self._rest_close_countdown = None
         if box.clickedButton() is cancel or remaining[0] > 0:
-            self.log("休市平倉：使用者取消了這一次。")
+            self._rest_close_retry.drop(schemes, cancelled=True)
+            self.log("休市平倉：使用者按了不要再試。" if again else "休市平倉：使用者取消了這一次。")
             return
         self.log("休市平倉：倒數結束，開始平倉。")
         self.run_rest_close(schemes)
@@ -8932,7 +9275,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         """Close each listed 方案 in turn, each with its own bindings,
         calibration and scope - whichever 方案 is open right now."""
         if not self.can_update():
-            QMessageBox.warning(self, "休市平倉", "目前正在執行其他操作，這次休市平倉沒有執行。")
+            now, retry = datetime.now(timezone.utc), self._rest_close_retry
+            again = [name for name in schemes if name in retry.rows and retry.time_left(name, now)]
+            for name in again:
+                retry.postpone(name, now)
+            text = "目前正在執行其他操作，這次休市平倉沒有執行"
+            if again:       # nothing to press: it goes on by itself
+                self.log(f"休市平倉：{text}，一分鐘後再試。")
+                self._flash_with_phone(f"{text}，一分鐘後自動再試。", 6000, logged=True, floating=True)
+            else:
+                QMessageBox.warning(self, "休市平倉", text + "。")
             return
         from types import SimpleNamespace
         # Never reuse the 共用帳戶 table of an earlier 選方案平倉.
@@ -9815,77 +10167,143 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.entry_countdown_label = "倒數進場"
 
     def _run_close_both_sides(self, plan, results, before_click=None) -> None:
-        import pyautogui
-        from .close_both import close_ctrader, close_mt5, verify_ctrader_account
+        """Each 方案 both sides or neither (使用者 2026-12-22; close_together)."""
+        from .close_both import close_groups, close_sides, close_together
         from .mouse_guard import PhysicalMouseGuard
-        # Every side is pressed first (one right after the other: the shortest
-        # time without a hedge), then each is checked for 「平乾淨了」.
-        later = []                              # (label, confirm) in plan order
-        with PhysicalMouseGuard(self.emergency):
-            for entry in plan:
-                role, label, platform, points = entry[:4]
-                context = entry[4] if len(entry) > 4 else None
+        aliases = getattr(self, "_close_account_aliases", {})
+
+        def account(entry):
+            data = (entry[4] if len(entry) > 4 and entry[4] is not None else self).store.data
+            bound = data.get("platforms", {}).get(entry[2], {})
+            number = bound.get("account_number", {}).get(entry[0], "")
+            if not number:      # MT5: only its window title has the number
+                title = re.search(r"\d{5,}", str(bound.get("window_title", {}).get(entry[0], "")))
+                number = title.group() if title else ""
+            return (entry[2], str(number)) if number else None
+
+        def half(entry, text, waiting) -> None:
+            from .close_both import _side_state, short_reason
+            side = f"{entry[1]} {entry[2]}"
+            line = (f"{side} 按了平倉但讀不到有沒有平掉，另一邊先等它的結果；請看一下平台。"
+                    if waiting and _side_state(text) == "pressed" else
+                    f"{side} 按了平倉但還沒平掉，另一邊先不平，等它平掉才接著平；請看一下平台。" if waiting else
+                    f"{side} 還沒平（{short_reason(text)}），正在再試，請看一下平台。")
+            self.log(f"兩邊平倉：{line}")
+            self.signals.operation_hint_text.emit(
+                f"{side} 還沒平，" + ("先等它平掉" if waiting else "正在再試") + "｜完成前不能停止")
+            self.signals.close_half.emit(line)
+        done = {}                               # label -> result text
+        sides = close_sides(plan, account, aliases)
+        for group in close_groups(plan, account, aliases):
+            try:
                 self.emergency.guard()
-                pending = []
-                try:
-                    main = _bound_broker_main(context or self, platform, role, display_only=True)
-                    if platform == "cTrader":
-                        data = (context or self).store.data
-                        verify_account = lambda window, data=data, role=role: verify_ctrader_account(self.windows, window, data, role)
-                        from .demo_broker_port import recent_ctrader_has_position
-                        expected = (data.get("platforms", {}).get("cTrader", {})
-                                    .get("account_number", {}).get(role, ""))
-                        text = close_ctrader(self.windows, main, points, self.windows.list_windows,
-                                             process_id_for_window, self.emergency,
-                                             lambda x, y: pyautogui.click(x, y),
-                                             before_click=before_click, verify_account=verify_account,
-                                             confirm_later=pending,
-                                             focus_first=recent_ctrader_has_position(
-                                                 getattr(main, "handle", None), expected))
-                    else:
-                        # Both precheck and readback belong to this plan's
-                        # account, including a plan that is not on screen.
-                        from types import SimpleNamespace
-                        automation = SimpleNamespace(config=(context or self).store.data,
-                                                     windows=self.windows, emergency=self.emergency)
-                        port = DemoUiBrokerPort(automation, self.log)
-                        reader = (lambda p=platform, r=role, port=port, main=main:
-                                  port.snapshot_positions(p, r, _window=main, allow_pending_orders=True))
-                        text = close_mt5(
-                            self.windows, main, points, process_id_for_window,
-                            self.emergency, lambda x, y: pyautogui.click(x, y), pyautogui.press,
-                            read_positions=reader, before_click=before_click, confirm_later=pending)
-                except EmergencyStopped:
-                    for done_label, done_text, done_confirm in later:
-                        # pressed before the stop: never silently left out
-                        results.append(f"{done_label} " + (
-                            "已按平倉，但因緊急停止沒有確認，請到平台核對。" if done_confirm is not None
-                            else done_text))
-                    results.append(f"{label}：已緊急停止，沒有繼續。")
-                    self.signals.close_both_result.emit("\n".join(results))
-                    raise
-                except Exception as exc:
-                    text = f"{platform}：沒有完成——{exc}"
-                    pending = []
-                later.append((label, text, pending[0] if pending else None))
-        for label, text, confirm in later:
-            if confirm is not None:
-                try:
-                    text = confirm()
-                except Exception as exc:
-                    text = f"已按平倉，但沒辦法確認——{exc}，請到平台核對。"
+                close_together(
+                    group, done, check=lambda entry: self._close_one_side(entry, check=True),
+                    press=lambda entry, prepared: self._close_one_side(
+                        entry, prepared=prepared, before_click=before_click),
+                    mouse=lambda: PhysicalMouseGuard(self.emergency), half=half,
+                    look=lambda entry: self._close_one_side(entry, look=True), sides=sides)
+            except EmergencyStopped:
+                results += [f"{entry[1]} {done[entry[1]]}" if entry[1] in done
+                            else f"{entry[1]}：已緊急停止，沒有繼續。" for entry in plan]
+                self.signals.close_both_result.emit("\n".join(results))
+                raise
+            except Exception as exc:
+                for entry in group:
+                    done.setdefault(entry[1], f"{entry[2]}：沒有完成——{exc}")
+        for entry in plan:
+            label, text = entry[1], done[entry[1]]
             results.append(f"{label} {text}")
             self.log(f"兩邊平倉：{label} {text}")
-            for alias in getattr(self, "_close_account_aliases", {}).get(label, []):
+            for alias in aliases.get(label, []):
                 results.append(f"{alias} {text}（共用帳戶，同一執行結果）")
         self.signals.close_both_result.emit("\n".join(results))
 
+    def _close_one_side(self, entry, *, check=False, look=False, prepared=False, before_click=None):
+        """check: can this side be closed right now ('' / 「無持倉」 / raises)?
+        look: "closed" / "open" / "unknown", only read (nothing is brought up).
+        Else close it: (result text, its 「平乾淨了嗎」 check or None).
+        prepared: that check was passed a moment ago."""
+        import pyautogui
+        from .close_both import (close_ctrader, close_mt5, look_ctrader, look_mt5, missing_calibration,
+                                 ready_ctrader, ready_mt5, verify_ctrader_account)
+        role, label, platform, points = entry[:4]
+        context = entry[4] if len(entry) > 4 else None
+
+        def told(name, side=f"{label} {platform}") -> None:
+            running = getattr(self.emergency, "committed", False) is True
+            if name:
+                text = (f"{side} 的平倉按鈕被「{name}」擋住，等它讓開"
+                        + ("" if running else "｜按 ESC 或右鍵停止"))
+                self.log(f"兩邊平倉：{text}")
+            else:
+                text = "正在平倉｜完成前不能停止" if running else self.OPERATION_HINT
+            self.signals.operation_hint_text.emit(text)
+        self.emergency.guard()
+        clear = self.windows.close_click_guard(told)
+        if check and platform != "cTrader" and missing_calibration(platform, points):
+            raise AutomationError(missing_calibration(platform, points))
+        main = _bound_broker_main(context or self, platform, role, display_only=True)
+        data = (context or self).store.data
+        pending = []
+        if platform == "cTrader":
+            verify_account = lambda window: verify_ctrader_account(self.windows, window, data, role)
+            if check:
+                return ready_ctrader(self.windows, main, verify_account, clear)
+            if look:
+                return look_ctrader(main, verify_account)
+            from .demo_broker_port import recent_ctrader_has_position
+            expected = (data.get("platforms", {}).get("cTrader", {})
+                        .get("account_number", {}).get(role, ""))
+            text = close_ctrader(self.windows, main, points, self.windows.list_windows,
+                                 process_id_for_window, self.emergency,
+                                 lambda x, y: pyautogui.click(x, y),
+                                 before_click=before_click, verify_account=verify_account,
+                                 confirm_later=pending, clear=clear,
+                                 focus_first=prepared or recent_ctrader_has_position(
+                                     getattr(main, "handle", None), expected))
+        else:
+            # Both precheck and readback belong to this plan's
+            # account, including a plan that is not on screen.
+            from types import SimpleNamespace
+            automation = SimpleNamespace(config=data, windows=self.windows, emergency=self.emergency)
+            port = DemoUiBrokerPort(automation, self.log)
+            reader = lambda: port.snapshot_positions(platform, role, _window=main, allow_pending_orders=True)
+            if check:
+                return ready_mt5(self.windows, main, points, reader, clear)
+            if look:
+                return look_mt5(reader)
+            text = close_mt5(
+                self.windows, main, points, process_id_for_window,
+                self.emergency, lambda x, y: pyautogui.click(x, y), pyautogui.press,
+                read_positions=reader, before_click=before_click, confirm_later=pending,
+                clear=clear, tab_ready=prepared)
+        return text, (pending[0] if pending else None)
+
+    def _show_close_half(self, text: str) -> None:
+        """One side closed, the other not yet: known at once, not at the end."""
+        # 休市平倉 comes back every minute: the same words are pushed once.
+        if not (getattr(self, "_close_both_rest", False) and text == getattr(self, "_rest_close_half_told", "")):
+            self._push_trade_message("還有一邊沒平掉", text, ttl=3600)
+        if getattr(self, "_close_both_rest", False):
+            self._rest_close_half_told = text
+        self._flash_with_phone(text, 8000, logged=True, floating=True)
+
     def _show_close_both_result(self, text: str) -> None:
-        from .close_both import format_close_results, close_result_status
+        from .close_both import format_close_results, close_result_status, close_result_title
         single = getattr(self, "_close_both_sides_shown", 2) == 1
         rest = getattr(self, "_close_both_rest", False)
         self._close_both_rest = False
-        title = "休市前平倉結果" if rest else "平倉結果" if single else "兩邊平倉結果"
+        title = close_result_title(
+            text, "休市前平倉結果" if rest else "平倉結果" if single else "兩邊平倉結果")
+        note, same = self._rest_close_outcome(text) if rest else ("", False)
+        waits = False
+        if same:
+            # The box and the push of the last try say exactly this already.
+            self._close_both_phone = self._close_both_from_side = False
+            self.log(f"{title}：又試了一次，結果一樣。{note}")
+            self._flash_with_phone(f"{title}：又試了一次，還是一樣。\n{note}", 6000, logged=True, floating=True)
+            return
         closed_profiles = list(dict.fromkeys(
             line.rsplit("｜", 1)[0] if "｜" in line else self.profiles.active_name
             for line in text.splitlines() if close_result_status(line) == "closed"))
@@ -9908,7 +10326,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         from .close_both import compact_close_results
         full = format_close_results(text, self.profiles.active_name)
         body = compact_close_results(text, self.profiles.active_name)
-        self._push_trade_message(title, full)
+        if note:
+            body += "\n\n" + note
+            self._push_trade_message(title, body.replace("\n\n", "\n"), ttl=3600)
+        elif waits := self._close_push_can_wait(text, closed_profiles):
+            self.log(f"{title}：{full}".replace("\n", "；"))
+        else:
+            self._push_trade_message(title, full)
         self._close_both_phone = False
         from_side = getattr(self, "_close_both_from_side", False) is True
         self._close_both_from_side = False
@@ -9917,7 +10341,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                      profiles=closed_profiles, updates={},
                      ids={cards[n]['close_id'] for n in closed_profiles
                           if n in cards and cards[n].get('close_id')})
+        earlier = self.__dict__.get('_close_result_batch') or {}
+        if rest and earlier.get('rest') and not earlier.get('profiles') and earlier.get('box'):
+            earlier['box'].done(0)          # this result takes its place
+        self._send_close_push()             # an earlier 平倉 still waiting
         self._close_result_batch = batch
+        if waits:
+            batch.update(waiting=True, told={})
+            QTimer.singleShot(self.CLOSE_PUSH_WAIT_MS, self, lambda: self._send_close_push(batch))
         if closed_profiles:
             body += "\n\n餘額與每日盈虧更新中…"
             self._close_both_balance_tries = 20
@@ -10579,12 +11010,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 from .entry_status_report import entry_spread
                 legs = (entry or {}).get("confirmed_legs")
                 legs = legs if isinstance(legs, dict) else {}
-                targets = _entry_internal_targets(item, entry)
-                if success or (legs.get("internal") and legs.get("external")):
+                filled = [role for role in ("internal", "external") if legs.get(role)]
+                if success or filled:
+                    # One side only: a row too, so 持倉中 has its time.
                     report["_trade_entry"] = _trade_entry(
-                        profile_name, item, entry_spread(entry), targets)
-                elif targets:
-                    report["_internal_entry"] = (profile_name, targets)
+                        profile_name, item, entry_spread(entry), _entry_internal_targets(item, entry),
+                        tickets=legs, half=not success and len(filled) == 1,
+                        at=getattr(flow, "first_sent_at", None))
             if (
                 success and not test_scenario
                 and item.expected_sl_points is not None
@@ -13488,6 +13920,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             quote.stop()
         self._mobile_resume_timer.stop()
         remote = getattr(self, "remote_controller", None)
+        self._send_close_push()
+        self._join_held_close(None)
         if remote is not None:
             remote.stop()
         self.save_ui_state()

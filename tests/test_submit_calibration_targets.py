@@ -75,6 +75,19 @@ class SubmitCalibrationTests(unittest.TestCase):
         ],B)
         self.assertFalse(report.candidates)
 
+    def test_ctrader_5_12_11_submit_candidate(self):
+        new=c("Button","Button_PlaceOrder_AId",(1471,720,1867,743),name="Place order",
+              ancestors=("Custom Button_PlaceOrder_AId","Custom PropertySectionView_AId"))
+        report=match_all("cTrader",(("order_submit_button","實際送單"),),[known_volume(),new],B)
+        self.assertEqual(report.candidates["order_submit_button"].rect,(1471,720,1867,743))
+        self.assertIn("Button_PlaceOrder_AId",report.as_text())
+        # The new name under the old parent (or another panel) is not it.
+        for parents in (("Custom AspPlaceOrderButton_AId","Custom PropertySectionView_AId"),
+                        ("Custom SymbolSelector_AId",)):
+            wrong=c("Button","Button_PlaceOrder_AId",(1471,720,1867,743),ancestors=parents)
+            self.assertFalse(match_all("cTrader",(("order_submit_button","送單"),),
+                                       [known_volume(),wrong],B).candidates)
+
     def test_multiple_submit_buttons_fail_closed(self):
         report=match_all("cTrader",(("order_submit_button","送單"),),[
             known_volume(), known_submit(),

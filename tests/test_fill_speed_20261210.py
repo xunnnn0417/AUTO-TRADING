@@ -105,8 +105,8 @@ class EmptyCtraderNoTabFlipTests(unittest.TestCase):
 
 class FilledPositionMessageTests(unittest.TestCase):
     def test_says_which_part_differs(self):
-        account = DemoAccount("cTrader", "10125710", "", None, True)
-        position = Position("t1", "10125710", "cTrader", "DE40", "SELL", D("1.5"), D("25881.5"))
+        account = DemoAccount("cTrader", "10000003", "", None, True)
+        position = Position("t1", "10000003", "cTrader", "DE40", "SELL", D("1.5"), D("25881.5"))
         with self.assertRaises(AutomationError) as caught:
             AutoEntryWorkflow._validate_position(position, "cTrader", "SELL", D("1.4"),
                                                  account, "GER40")

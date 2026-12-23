@@ -100,7 +100,12 @@ class FastPairSafetyTests(unittest.TestCase):
             [x[1] for x in self.port.events if x[0]=="submit"],
             ["internal","external"]
         )
-        self.assertFalse(any(x[0]=="confirm" for x in self.port.events))
+        # Read only since 2026-12-22: was the first order filled? The second
+        # one is never called filled.
+        self.assertEqual([x for x in self.port.events if x[0]=="confirm"],[("confirm","internal")])
+        entry=self.journal.entry(self.workflow.last_key)
+        self.assertEqual(entry["status"],"attention_required")
+        self.assertEqual(list(entry["confirmed_legs"]),["internal"])
     def test_bad_form_and_existing_positions_block_both_clicks(self):
         self.port.bad_form=True
         with self.assertRaises(AutomationError):

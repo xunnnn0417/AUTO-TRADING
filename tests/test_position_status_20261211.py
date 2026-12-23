@@ -240,7 +240,7 @@ class PhoneTests(mobile.MobileDesktopAdapterTests):
         revision = self.controller.server.revision
         self.assertEqual(self.controller.server.state["position_status"],
                          {"word": "沒有持倉", "color": ps.IDLE_COLOR, "held": False, "at": round(NOW - 372.4),
-                          "entry_at": None, "entered": ""})
+                          "clock": "", "entry_at": None, "entered": ""})
         with patch.object(ps, "status", return_value=dict(status, held=True, word="持倉中", at=None)):
             self.w._refresh_position_status()
         self.controller.tick()

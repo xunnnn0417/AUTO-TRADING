@@ -1129,7 +1129,7 @@ class SideQuickPanel(QWidget):
                 bottom = area.bottom() - gap
             column_right, column_y, column_left = right, y, extra_left
             overflow = []
-            for box in self.beside_notices(extra):
+            for box in boxes:
                 box.adjustSize()
                 size = box.frameGeometry().size()
                 if column_y + size.height() <= bottom + 1 - reserve or column_y == y and not overflow and not events:
@@ -1312,8 +1312,14 @@ class SideQuickPanel(QWidget):
         # Windows can deliver the native resize/move after set_collapsed has
         # already parked the old size. Re-evaluate once that geometry settles.
         timer = getattr(self, '_dock_timer', None)
-        if timer is not None and self.isVisible() and not self._handle_dragging:
+        if timer is not None and self.isVisible() and not self._handle_dragging and not self._sliding():
             timer.start(0)
+
+    def _sliding(self) -> bool:
+        """Dragged up / down along the edge: every move docks already, so the
+        move it causes must not dock (and lay out the column) a second time."""
+        return ((getattr(self, '_collapse_press', None) is not None and getattr(self, '_collapse_moved', False))
+                or (getattr(self, '_handle_press', None) is not None and getattr(self, '_edge_moved', False)))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1469,6 +1475,7 @@ class SideQuickPanel(QWidget):
                     self._y = self.y()
                     self.app.store.data['ui']['side_panel_y'] = self._y
                     self.app.save_ui_state()
+                    self._schedule_dock()   # settle once, as a move would have
                 else:
                     self.set_collapsed(True)
                 return True
@@ -1501,6 +1508,7 @@ class SideQuickPanel(QWidget):
                 self._y = self.y()
                 self.app.store.data['ui']['side_panel_y'] = self._y
                 self.app.save_ui_state()
+                self._schedule_dock()   # settle once, as a move would have
                 return True
             if event.type() == QEvent.MouseMove and self._handle_press is not None:
                 self._handle_pointer = event.globalPosition().toPoint()

@@ -20,8 +20,11 @@ class CloseFollowupTests(unittest.TestCase):
                 with patch.object(gui.QTimer,'singleShot') as later,patch.object(self.w,'_push_trade_message') as push, \
                      patch.object(self.w,'_publish_balance_note') as toast:
                     self.w._show_close_both_result('場內 cTrader：已平倉，並確認無剩餘持倉。')
+                    push.assert_not_called()                # waits for the balance: one notice
+                    self.w._send_close_push()
+                    self.w._send_close_push()
                 push.assert_called_once()
-                self.assertIn('確認無剩餘持倉',push.call_args.args[1])
+                self.assertIn('場內已平倉',push.call_args.args[1])
                 self.assertTrue(any(c.args[-1]==self.w._balance_after_close_both for c in later.call_args_list))
                 if rest:
                     box=self.w._close_result_batch['box']

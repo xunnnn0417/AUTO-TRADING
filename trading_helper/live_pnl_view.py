@@ -87,10 +87,32 @@ def side_color(label):
     return SIDE_LONG if label.endswith("｜多") else SIDE_SHORT if label.endswith("｜空") else "#d8d2e6"
 
 
+def closed_clock(card, now=None) -> str:
+    """「15:27:09」: when this close was confirmed, else when it was noticed."""
+    for key in ("internal_closed_confirmed_at", "observed_at"):
+        at = (card or {}).get(key)
+        if isinstance(at, (int, float)) and math.isfinite(at) and at > 0:
+            break
+    else:
+        return ""
+    zone = timezone(timedelta(hours=8))
+    try:
+        stamp = datetime.fromtimestamp(at, zone)
+    except (OverflowError, OSError, ValueError):
+        return ""
+    today = datetime.fromtimestamp(time.time() if now is None else now, zone).date()
+    return stamp.strftime("%H:%M:%S" if stamp.date() == today else "%m/%d %H:%M:%S")
+
+
 def closed_time_text(card, now=None):
     at = card.get("internal_closed_confirmed_at")
     if not isinstance(at, (int, float)) or not math.isfinite(at) or at <= 0:
-        return card.get("closure_note", "")
+        # 場內 not confirmed yet: the time the close was noticed is known.
+        note, clock = card.get("closure_note", ""), closed_clock(card, now)
+        if not clock:
+            return note
+        side = "場內" if card.get("side") == "internal" else "場外"
+        return f"{side}平倉 {clock}" + (f" · {note}" if note else "")
     now = time.time() if now is None else now
     seconds = max(0, int(now - at))
     if seconds < 60:
@@ -267,6 +289,10 @@ class LivePnlBar(QWidget):
         footer = closed_time_text(card)
         if footer:
             font = QFont(FONT, 8)
+            if QFontMetrics(font).horizontalAdvance(footer) > w:
+                # Too narrow for both: 「尚待確認／仍有持倉」 matters more than
+                # the clock (距上次平倉 shows that one too).
+                footer = card.get("closure_note") or footer
             footer = QFontMetrics(font).elidedText(footer, Qt.ElideRight, int(w))
             self._text(p, QRectF(0, y, w, 18), footer, "#a39cad", size=8, align=self.closed_time_align)
 

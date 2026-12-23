@@ -90,7 +90,8 @@ class IncidentChoiceTests(unittest.TestCase):
                 observed=[]
                 def dismiss_warning():
                     box=next(w for w in self.app.topLevelWidgets()
-                             if isinstance(w,gui.ThemedMessageBox) and w.isVisible())
+                             if isinstance(w,gui.ThemedMessageBox) and w.isVisible()
+                             and w.parentWidget() is dialog)   # not one an earlier test left open
                     observed.append((box.parentWidget(),box.windowFlags(),box.windowModality()))
                     box._buttons[0].click()
                 QTimer.singleShot(0,dismiss_warning)

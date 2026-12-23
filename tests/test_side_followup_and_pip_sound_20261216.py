@@ -272,7 +272,7 @@ class OperationBusyFileTests(unittest.TestCase):
 
     def test_every_platform_operation_writes_it(self):
         source = inspect.getsource(TradingHelperApp._start)
-        self.assertIn("platforms_on_top(), operation_busy(name):", source)
+        self.assertIn("operation_busy(name), platforms_on_top():", source)
         self.assertEqual(source.count("operation_busy(name)"), 2)
 
 

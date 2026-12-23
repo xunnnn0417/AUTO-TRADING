@@ -363,7 +363,7 @@ class AppWiringTests(unittest.TestCase):
     def test_a_filled_internal_is_remembered_even_when_the_rest_failed(self):
         want = dict(sl="-6", tp="10", entry="4100", ticket="Tinternal")
         for ok, legs, rows in ((True, ("internal", "external"), 1),
-                               (False, ("internal", "external"), 1), (False, ("internal",), 0)):
+                               (False, ("internal", "external"), 1), (False, ("internal",), 1)):     # one side: a row since 12-22
             with self.subTest(ok=ok, legs=legs):
                 self.w.store.data["ui"].pop(gui.ENTERED_INTERNAL_KEY, None)
                 self.w.__dict__.pop("_entry_row_for", None)

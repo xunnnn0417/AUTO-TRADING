@@ -287,7 +287,7 @@ def lot_for_contract(lot, sheet, real) -> Decimal | None:
 
 
 def learned_contract(raw, account) -> Decimal | None:
-    """A remembered platform contract ("10@5011291") when it was checked
+    """A remembered platform contract ("10@1234567") when it was checked
     on this same bound account (another account: not trusted)."""
     value, _, tag = str(raw or "").partition("@")
     if not value or tag.strip() != str(account or "").strip():

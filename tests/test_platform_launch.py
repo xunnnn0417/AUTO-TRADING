@@ -643,7 +643,7 @@ class OpenPlatformsTests(unittest.TestCase):
         self.w.store.data["platforms"]["cTrader"]["account_number"]["internal"] = ""
         self.assertEqual(self.w._binding_text("cTrader", "internal", "cTrader"), "cTrader・還沒讀到帳號")
         self.w.store.data["platforms"].setdefault("MT5", {}).setdefault("account_number", {})["external"] = ""
-        self.assertIn("帳號 7344549", self.w._binding_text("MT5", "external", r"7344549.*Bybit\-Live"))
+        self.assertIn("帳號 7000002", self.w._binding_text("MT5", "external", r"7000002.*Bybit\-Live"))
         self.assertEqual(self.w._binding_text("cTrader", "internal", ""), "尚未綁定")
 
     def test_binding_receipt_lines(self):

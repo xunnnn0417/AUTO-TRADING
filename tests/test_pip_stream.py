@@ -111,8 +111,30 @@ class PipStreamTests(unittest.TestCase):
             self.assertTrue(stream.read(stream.token, segment))
         finally:
             folder = stream.dir
-            stream.stop()
+            began = time.monotonic()
+            proc = stream.proc
+            stream.stop()                       # LAB's window is not held up
+            took = time.monotonic() - began
+        self.assertLess(took, 0.5)
+        self.assertIsNotNone(proc.poll())       # no ffmpeg left behind
         self.assertFalse(os.path.exists(folder))
+
+
+class PipStreamNeverHoldsLabTests(unittest.TestCase):
+    def test_the_first_playlist_request_does_not_wait(self):
+        stream = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        with patch("trading_helper.pip_stream.subprocess.Popen") as popen,\
+                patch("trading_helper.pip_stream.threading.Thread"):
+            popen.return_value.poll.return_value = None
+            began = time.monotonic()
+            self.assertIsNone(stream.read(stream.token, "live.m3u8"))
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertTrue(stream.starting(stream.token, "live.m3u8"))
+            self.assertFalse(stream.starting("0" * 32, "live.m3u8"))
+            self.assertFalse(stream.starting(stream.token, "seg00001.ts"))
+            stream._started -= 4
+            self.assertFalse(stream.starting(stream.token, "live.m3u8"))
+            stream.stop()
 
 
 class PipStreamRouteTests(unittest.TestCase):
@@ -138,6 +160,9 @@ class PipStreamRouteTests(unittest.TestCase):
         class Fake:
             def read(self, token, name):
                 return b"#EXTM3U" if token == "a" * 32 else None
+
+            def starting(self, token, name):
+                return False
         self.server.pip_stream = Fake()
         status, headers, body = self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")
         self.assertEqual((status, body), (200, b"#EXTM3U"))
@@ -145,6 +170,35 @@ class PipStreamRouteTests(unittest.TestCase):
         self.assertIn("media-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(self.http(path="/pip/live/" + "b" * 32 + "/live.m3u8")[0], 404)
         self.assertEqual(self.http(path="/pip/live/" + "a" * 32 + "/x.ts")[0], 404)
+
+    def test_a_stream_still_starting_answers_as_soon_as_it_is_there(self):
+        asked = []
+        class Fake:
+            def read(self, token, name):
+                asked.append(name)
+                return b"#EXTM3U" if len(asked) > 3 else None
+
+            def starting(self, token, name):
+                return True
+        self.server.pip_stream = Fake()
+        status, _headers, body = self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")
+        self.assertEqual((status, body, len(asked)), (200, b"#EXTM3U", 4))
+
+    def test_an_ffmpeg_that_ends_at_once_is_started_once_per_request(self):
+        starts = []
+        class Fake:
+            running = False
+            def read(self, token, name):
+                starts.append(name)
+                self.running = len(starts) == 1     # alive for the first look only
+                return None
+
+            def starting(self, token, name):
+                was, self.running = self.running, False
+                return was
+        self.server.pip_stream = Fake()
+        self.assertEqual(self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")[0], 404)
+        self.assertEqual(len(starts), 1)
 
     def test_long_segment_names_reach_the_stream(self):
         """Segment numbers come from the wall clock now (up to 9 digits)."""
