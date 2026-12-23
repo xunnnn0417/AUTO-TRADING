@@ -179,14 +179,21 @@ def holiday_events(now):
     """US holidays near now that change gold trading (shown even when the
     休市提醒 is off): early closes and whole days without trading."""
     from .market_holidays import CLOSED, TAIPEI as TPE, upcoming_special
-    from .rest_reminders import rest_occurrences
+    from .rest_reminders import early_close_for_moment, rest_occurrences
     rows = []
     starts = rest_occurrences({'enabled': True, 'minutes': [60]}, now)
     for day in upcoming_special(now):
         if day.kind == CLOSED:
             when = datetime.combine(day.ny_date, datetime.min.time(), TPE).replace(hour=12)
+            # The session before it: 聖誕節前夕 already stops early itself.
+            before = max((t for t in starts if when - timedelta(days=4) < t < when), default=None)
+            last = ''
+            if before is not None:
+                last = (f'；前一盤 {format_event_time(before)} 就提早休市，有開休市平倉的方案會跟著提早'
+                        if early_close_for_moment(before) is not None else
+                        f'；前一盤 {format_event_time(before)} 照常休市')
             rows.append(CalendarEvent(when.astimezone(UTC), '本機', f'黃金整天休市（{day.name}）',
-                                      '休市提醒', '美國假日，這天黃金通常整天不開盤；前一天照常休市平倉。'))
+                                      '休市提醒', f'美國假日，這天黃金通常整天不開盤{last}。'))
             continue
         close = day.close_at()
         if close is not None and any(abs((t - close).total_seconds()) < 60 for t in starts):

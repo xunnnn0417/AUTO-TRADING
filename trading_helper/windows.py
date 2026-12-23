@@ -52,7 +52,11 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 WS_POPUP = 0x80000000
 LWA_COLORKEY = 0x00000001
-HWND_TOPMOST = -1
+# As pointers: a plain -1 / -2 reaches 64-bit Windows as 0xFFFFFFFF, which it
+# answers with 「invalid window handle」 (1400) and does nothing. Until
+# 2026-12-22 no platform was ever really put on top: cTrader coming up again
+# over MT5's order window left an entry with only 場內 (twice).
+HWND_TOPMOST = wintypes.HWND(-1)
 SW_SHOWNOACTIVATE = 4
 WM_PAINT = 0x000F
 WM_DESTROY = 0x0002
@@ -63,6 +67,303 @@ KEYEVENTF_KEYUP = 0x0002
 VK_LSHIFT = 0xA0
 VK_LMENU = 0xA4
 VK_RIGHT = 0x27
+HWND_NOTOPMOST = wintypes.HWND(-2)
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+SWP_KEEP_PLACE = 0x0001 | 0x0002 | 0x0010   # no size, no move, no activation
+SWP_ASYNCWINDOWPOS = 0x4000   # do not wait for the window's own program
+WINDOW_ANSWER_MS = 300        # a program busy longer than this is not waited for
+
+# The platform LAB operates stays above every other window during that one
+# operation (2026-12-15): an always-on-top window (the Jarvis card) sat on
+# the order box and LAB had to stop without clicking. Given back right after,
+# also when the operation fails or is stopped.
+_ON_TOP: ContextVar = ContextVar("platforms_on_top", default=None)
+# LAB's own operation hint (「按 ESC 或右鍵取消」, the countdowns) stays above
+# the platform it puts on top: native handles, set once by the main window.
+KEEP_ABOVE_PLATFORM: list = []
+
+
+def _on_top_file():
+    from .config import APP_DIR
+    return APP_DIR / "diagnostics" / "platforms-on-top.json"
+
+
+def _window_pid_of(handle: int) -> int:
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(int(handle), ctypes.byref(pid))
+    return int(pid.value)
+
+
+# Every window LAB put on top and has not yet SEEN given back: handle -> its
+# program. Windows now and then says a window was given back and leaves it on
+# top, and a busy program does it later: such a window stays listed (also on
+# disk), is asked again, and the next operation knows that LAB put it there.
+_OURS: dict = {}
+_OPERATIONS: list = []        # the running operations' _Held
+_OURS_LOCK = threading.RLock()
+_GIVING_BACK = {"on": False, "until": 0.0}      # the background thread
+GIVE_BACK_SECONDS = 120.0
+
+
+def _remember_on_top() -> None:
+    """On disk while held: LAB closing in the middle of an operation must not
+    leave a platform above everything (release_left_on_top at next start)."""
+    try:
+        import json
+        path = _on_top_file()
+        ours = [[handle, pid] for handle, pid in _OURS.items()]
+        if ours:
+            path.write_text(json.dumps(ours), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _is_topmost(handle: int) -> bool:
+    try:
+        return bool(user32.GetWindowLongW(int(handle), GWL_EXSTYLE) & WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+class _Held(dict):
+    """Windows one operation put on top: handle -> its program (0: it was on
+    top before LAB, left that way). 「now」: the one being operated."""
+    now = 0
+
+
+def _answers(handle: int) -> bool:
+    """Its program is handling messages right now. Placing a window waits for
+    that program, so a busy one is asked without waiting instead."""
+    try:
+        reply = ctypes.c_size_t()
+        return bool(user32.SendMessageTimeoutW(
+            int(handle), 0, 0, 0, 0x0002, WINDOW_ANSWER_MS, ctypes.byref(reply)))   # SMTO_ABORTIFHUNG
+    except Exception:
+        return False
+
+
+def _place(handle: int, where, wait: bool = True) -> bool:
+    """True: done now. False: its program does it when it gets to it."""
+    now = wait and _answers(handle)
+    user32.SetWindowPos(int(handle), where, 0, 0, 0, 0,
+                        SWP_KEEP_PLACE if now else SWP_KEEP_PLACE | SWP_ASYNCWINDOWPOS)
+    return now
+
+
+def window_at(x: int, y: int) -> int:
+    """The top-level window a click at (x, y) reaches (0: unknown)."""
+    try:
+        hit = int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0)
+        return int(user32.GetAncestor(hit, GA_ROOT) or hit) if hit else 0
+    except Exception:
+        return 0
+
+
+def hold_on_top(handle, again: bool = False) -> None:
+    """Inside platforms_on_top(): the platform window LAB operates goes above
+    every other window, and the OTHER platform is given back at that moment:
+    two platforms on top at once could still cover each other. again: it is
+    the one already, but something came up over it. No activation, size or
+    position change. Outside platforms_on_top(): nothing."""
+    held = _ON_TOP.get()
+    if held is None or not handle:
+        return
+    handle = int(handle)
+    if held.now == handle and not again:
+        return
+    pid = _window_pid_of(handle)
+    if handle not in held:
+        with _OURS_LOCK:
+            # Already above all by the user's own choice: leave it that way after.
+            theirs = _is_topmost(handle) and _OURS.get(handle) != (pid or -1)
+            held[handle] = 0 if theirs else (pid or -1)
+            if not theirs:
+                _OURS[handle] = held[handle]
+                _remember_on_top()
+    held.now = handle
+    for other, owner in held.items():
+        if other != handle and owner and owner != pid:
+            _place(other, HWND_NOTOPMOST, wait=False)
+    for _ in range(10):
+        # Windows now and then answers yes and does nothing (measured: while
+        # other programs change the order too): seen, then asked again.
+        if not _place(handle, HWND_TOPMOST) or _is_topmost(handle):
+            break
+        time.sleep(0.01)
+    for own in KEEP_ABOVE_PLATFORM:
+        if user32.IsWindowVisible(own):
+            # LAB's own window thread may be busy: never wait for it here.
+            _place(own, HWND_TOPMOST, wait=False)
+
+
+def _unused() -> list:
+    """Windows of ours that no running operation is using (it gives its own
+    back at its end). Call with _OURS_LOCK."""
+    return [handle for handle in _OURS if not any(held.get(handle) for held in _OPERATIONS)]
+
+
+def _let_go(first: bool = False, again=()) -> set:
+    """Ask for every unused window of ours (first) or only for those in again,
+    and forget the ones seen given back (or closed). Returns those whose
+    program answers and that are on top all the same: again next time. A busy
+    program has the request waiting already. Never waits longer than _answers()."""
+    with _OURS_LOCK:
+        asked = _unused()
+        for handle in asked:
+            if user32.IsWindow(handle) and (first or handle in again):
+                if not first and not _OPERATIONS:
+                    # Asked the same way again it often stays; on top once more
+                    # and then given back is what Windows follows. Never while
+                    # LAB operates: it would come over the other platform.
+                    _place(handle, HWND_TOPMOST, wait=False)
+                _place(handle, HWND_NOTOPMOST, wait=False)
+    answered = {handle for handle in asked if user32.IsWindow(handle) and _answers(handle)}
+    refused = {handle for handle in answered if _is_topmost(handle)}
+    closed = {handle for handle in asked if not user32.IsWindow(handle)}
+    with _OURS_LOCK:
+        for handle in ((answered - refused) | closed) & set(_unused()):
+            del _OURS[handle]
+        _remember_on_top()
+    return refused
+
+
+def _give_back() -> None:
+    refused = _let_go(first=True)
+    with _OURS_LOCK:
+        if not _unused():
+            return
+        _GIVING_BACK["until"] = time.monotonic() + GIVE_BACK_SECONDS
+        if _GIVING_BACK["on"]:
+            return
+        _GIVING_BACK["on"] = True
+    threading.Thread(target=_give_back_later, args=(refused,), name="platforms-give-back", daemon=True).start()
+
+
+def _give_back_later(refused: set) -> None:
+    """Not seen given back at once: looked after here, nothing waits for it.
+    Still not after all that: the next operation or the next start does it."""
+    gap = 0.03
+    while True:
+        time.sleep(gap)
+        gap = min(gap * 2, 1.0)
+        try:
+            refused = _let_go(again=refused)
+        except Exception:
+            pass
+        with _OURS_LOCK:
+            if not _unused() or time.monotonic() > _GIVING_BACK["until"]:
+                _GIVING_BACK["on"] = False
+                return
+
+
+@contextmanager
+def platforms_on_top():
+    """One LAB operation on the platforms (entry, SL/TP sync, closing): each
+    platform window it brings forward stays on top until the operation ends."""
+    if _ON_TOP.get() is not None:
+        yield
+        return
+    held = _Held()
+    token = _ON_TOP.set(held)
+    with _OURS_LOCK:
+        _OPERATIONS.append(held)
+    try:
+        yield
+    finally:
+        _ON_TOP.reset(token)
+        with _OURS_LOCK:
+            _OPERATIONS[:] = [other for other in _OPERATIONS if other is not held]
+        if any(held.values()):
+            _give_back()
+
+
+BUSY_SECONDS = 15     # operation-busy.json: valid this long after each renewal
+BUSY_RENEW = 5        # renewed this often while LAB operates the platforms
+_BUSY_LOCK = threading.Lock()
+_BUSY = {"count": 0, "what": "", "stop": None}
+
+
+def _busy_file():
+    from .config import APP_DIR
+    return APP_DIR / "operation-busy.json"
+
+
+def _write_busy() -> None:
+    try:
+        import json
+        import os
+        path = _busy_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps({"until": round(time.time() + BUSY_SECONDS, 1), "by": "LAB",
+                                    "what": _BUSY["what"], "pid": os.getpid()},
+                                   ensure_ascii=False), encoding="utf-8")
+        os.replace(temp, path)
+    except Exception:
+        pass
+
+
+@contextmanager
+def operation_busy(what: str = ""):
+    """While LAB operates the platforms (entry with its countdown, SL/TP
+    sync, closing): operation-busy.json in LAB's own folder says so, so other
+    programs on this computer - the Jarvis card (使用者 2026-12-16) - keep
+    out of the boxes LAB clicks. Renewed every BUSY_RENEW s with 「until」
+    BUSY_SECONDS ahead; removed when the last operation ends. LAB closing
+    mid-way leaves a file that expires by itself."""
+    with _BUSY_LOCK:
+        _BUSY["count"] += 1
+        first = _BUSY["count"] == 1
+        if first:
+            _BUSY["what"] = str(what or "")
+            stop = _BUSY["stop"] = threading.Event()
+            _write_busy()
+
+            def renew() -> None:
+                while not stop.wait(BUSY_RENEW):
+                    with _BUSY_LOCK:
+                        if stop.is_set():
+                            return
+                        _write_busy()
+
+            threading.Thread(target=renew, name="operation-busy", daemon=True).start()
+    try:
+        yield
+    finally:
+        with _BUSY_LOCK:
+            _BUSY["count"] -= 1
+            if _BUSY["count"] <= 0:
+                _BUSY["count"] = 0
+                if _BUSY["stop"] is not None:
+                    _BUSY["stop"].set()
+                    _BUSY["stop"] = None
+                try:
+                    _busy_file().unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+
+def release_left_on_top() -> None:
+    """At start-up: give back what an operation cut short by LAB closing left
+    on top. Only windows LAB put there (same window, same program)."""
+    try:
+        import json
+        path = _on_top_file()
+        if not path.exists():
+            return
+        left = json.loads(path.read_text(encoding="utf-8"))
+        with _OURS_LOCK:
+            _OURS.update({int(handle): int(pid) for handle, pid in left
+                          if user32.IsWindow(int(handle)) and _is_topmost(int(handle))
+                          and _window_pid_of(int(handle)) == int(pid)})
+            _remember_on_top()
+        if _OURS:
+            _give_back()
+    except Exception:
+        pass
 
 
 class PAINTSTRUCT(ctypes.Structure):
@@ -834,6 +1135,11 @@ class WindowController:
         raise AutomationError("無法辨識滑鼠游標下方的視窗。")
 
     def focus(self, window: WindowInfo) -> WindowInfo:
+        focused = self._focus_now(window)
+        hold_on_top(focused.handle)   # only during an operation: platforms_on_top()
+        return focused
+
+    def _focus_now(self, window: WindowInfo) -> WindowInfo:
         self.emergency.guard()
         minimized=bool(user32.IsIconic(window.handle))
         # Most fill/verify operations target one already-active window.
@@ -1698,42 +2004,116 @@ class WindowController:
     # notification, a cTrader tooltip left by the mouse on an (i), another
     # program. The click would land on it (a notification even opens its app).
     COVER_WAIT_SECONDS = 5.0
+    # 平倉 waits longer: giving up leaves a position open, and a Windows
+    # notification (nothing can be put above it) goes away by itself.
+    CLOSE_COVER_SECONDS = 15.0
+    # This click's own limit (submit_once); None: COVER_WAIT_SECONDS, and once
+    # an order was sent CLOSE_COVER_SECONDS: giving up then leaves one side
+    # alone, or both without their SL／TP.
+    cover_seconds = None
+    cover_told = None       # told(name / "") for the clicks that bring none
+    # On a busy computer the look itself took up to 50 ms: what it says is then
+    # already old. 平倉 clicks only right after a quick one.
+    QUICK_LOOK_SECONDS = 0.005
     _COVER_LABELS = {"shellexperiencehost.exe": "Windows 通知",
                      "line.exe": "LINE", "linelauncher.exe": "LINE"}
 
-    def _wait_point_clear(self, focused: WindowInfo, x: int, y: int) -> None:
+    def _wait_point_clear(self, focused: WindowInfo, x: int, y: int, *, inside=None,
+                          seconds=None, what: str = "下單格子", told=None, quick: bool = False,
+                          park: bool = True) -> bool:
         """Before every calibrated click: what is at (x, y) must be the
         platform. Its own windows (MT5 order window, a dropdown) are meant to
         be there; only its tooltip is in the way. Anything covering it: move
         the mouse off (a tooltip closes, a hovered notification stops being
         held open) and wait; still covered after COVER_WAIT_SECONDS: stop
-        without clicking."""
+        without clicking. inside: the platform's menu / question the point is
+        in (0: not there any more); it must still be open. told(name / ""):
+        waiting because of name / over. quick: the last look must have been a
+        quick one (at most 5 more looks), and another window of the platform
+        itself lying there goes below (not refused: the button may be in it).
+        park=False: leave the mouse where it is (an open menu). True: something was in the way for a
+        while (what was read before may have changed)."""
         try:
             if not user32.IsWindow(focused.handle):
-                return
+                return False
             own = self._window_pid(focused.handle)
         except Exception:
-            return
-        deadline = time.monotonic() + self.COVER_WAIT_SECONDS
-        parked = False
+            return False
+        limit = seconds if seconds is not None else self.cover_seconds
+        if limit is None:
+            limit = (self.CLOSE_COVER_SECONDS if getattr(self.emergency, "committed", False) is True
+                     else self.COVER_WAIT_SECONDS)
+        told = told or self.cover_told
+        target = focused.handle if inside is None else inside
+        deadline = time.monotonic() + limit
+        parked, slow, lifted = False, 0, False
         while True:
-            cover = self._cover_at(x, y, focused.handle, own)
+            began = time.perf_counter()
+            if inside is not None and not (inside and user32.IsWindowVisible(inside)):
+                note_window_touch(f"{what}所在的選單或確認視窗已經關掉，這一下沒有點")
+                raise AutomationError("平台的選單或確認視窗在按下去之前就關掉了；已停止，這一下沒有點。")
+            cover = self._cover_at(x, y, target, own)
+            if cover and _ON_TOP.get() is not None:
+                # Something came up over the platform since (an always-on-top
+                # window, the other platform answering late): on top again at
+                # every look, not only once - it may come up again.
+                hold_on_top(target, again=True)
+                cover = self._cover_at(x, y, target, own)
+            if (not cover and quick and not lifted and _ON_TOP.get() is not None
+                    and window_at(x, y) not in (0, target)):
+                lifted = True
+                hold_on_top(target, again=True)
+                continue
+            if (not cover and quick and slow < 5
+                    and time.perf_counter() - began > self.QUICK_LOOK_SECONDS):
+                slow += 1
+                continue
             if not cover:
                 if parked:
-                    note_window_touch(f"下單格子被擋住，移開滑鼠後已清空（{self._cover_name(parked)}）")
-                return
+                    note_window_touch(f"{what}被擋住，移開滑鼠後已清空（{self._cover_name(parked)}）")
+                    if told is not None:
+                        told("")
+                return bool(parked)
             self.emergency.guard()
             if not parked:
-                self._park_mouse(focused)
+                if park:
+                    self._park_mouse(focused)
                 parked = cover
+                if told is not None:
+                    told(self._cover_name(cover))
             if time.monotonic() >= deadline:
                 name = self._cover_name(cover)
-                note_window_touch(f"下單格子被「{name}」擋住 {self.COVER_WAIT_SECONDS:.0f} 秒，已停止")
+                note_window_touch(
+                    f"{what}被「{name}」擋住 {limit:.0f} 秒，已停止"
+                    f"（平台置頂 {_is_topmost(target)}、對方置頂 {_is_topmost(cover)}）")
                 raise AutomationError(
-                    f"交易平台要點的位置被「{name}」擋住，等了 {self.COVER_WAIT_SECONDS:.0f} 秒還在；"
+                    f"交易平台要點的位置被「{name}」擋住，等了 {limit:.0f} 秒還在；"
                     "已停止，這一下沒有點。請把它關掉或移開再試。"
                 )
             time.sleep(0.1)
+
+    def calibrated_place(self, window: WindowInfo, point: dict[str, float]):
+        """(focused window, x, y) of a calibrated point, checked like a click
+        there would be, without one."""
+        focused = self.focus(window)
+        self._validate_calibrated_window(focused, point)
+        return (focused, *self.screen_point(focused, point))
+
+    def close_click_guard(self, told=None):
+        """The same look for the clicks of one side's 平倉 (their places are
+        read from the platform, not calibrated): clear(window, x, y, inside,
+        menu) before each. CLOSE_COVER_SECONDS is for the whole side together."""
+        over = [0.0]
+
+        def clear(window: WindowInfo, x: int, y: int, inside=None, menu: bool = False) -> bool:
+            began = time.monotonic()
+            try:
+                return self._wait_point_clear(window, x, y, inside=inside, what="平倉按鈕", told=told, quick=True,
+                                              park=not menu,
+                                              seconds=max(1.0, self.CLOSE_COVER_SECONDS - over[0]))
+            finally:
+                over[0] += time.monotonic() - began
+        return clear
 
     def _cover_at(self, x: int, y: int, handle: int, own: int) -> int:
         """Top-level window a click at (x, y) would reach, when it is not the
@@ -1745,10 +2125,23 @@ class WindowController:
             if not root or root == handle:
                 return 0
             if self._window_pid(root) == own:
-                return root if self._is_tooltip(root, x, y) else 0
+                return root if (self._is_platform_notice(root)
+                                or self._is_tooltip(root, x, y)) else 0
             return root
         except Exception:
             return 0
+
+    @staticmethod
+    def _is_platform_notice(root: int) -> bool:
+        """cTrader shows its own notices in a window of their own over the
+        right edge of the screen - where its order panel and Place order are
+        (seen 2026-12-22). A click on one never reaches the button."""
+        try:
+            buffer = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(root, buffer, 256)
+            return "Popup Notifications" in buffer.value
+        except Exception:
+            return False
 
     @staticmethod
     def _is_tooltip(root: int, x: int, y: int) -> bool:
@@ -1770,6 +2163,8 @@ class WindowController:
         return False
 
     def _cover_name(self, root: int) -> str:
+        if self._is_platform_notice(root):
+            return "cTrader 通知"
         length = user32.GetWindowTextLengthW(root)
         buffer = ctypes.create_unicode_buffer(max(1, length + 1))
         user32.GetWindowTextW(root, buffer, length + 1)

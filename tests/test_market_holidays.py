@@ -56,6 +56,15 @@ class HolidayRules(unittest.TestCase):
         rows = holiday_events(datetime(2026, 12, 23, 12, tzinfo=TPE))
         self.assertIn("黃金整天休市（聖誕節）", [e.title for e in rows])
 
+    def test_the_whole_day_says_how_the_session_before_it_ends(self):
+        def details(now, name):
+            return next(e.details for e in holiday_events(now) if e.title == f"黃金整天休市（{name}）")
+        text = details(datetime(2026, 12, 23, 12, tzinfo=TPE), "聖誕節")
+        self.assertIn("前一盤 2:45 AM 就提早休市", text)
+        self.assertNotIn("照常", text)
+        self.assertIn("前一盤 6:00 AM 照常休市", details(datetime(2026, 12, 30, 12, tzinfo=TPE), "元旦"))
+        self.assertIn("前一盤 5:00 AM 照常休市", details(datetime(2027, 3, 24, 12, tzinfo=TPE), "耶穌受難日"))
+
     def test_bank_holidays_are_kept_without_reminders(self):
         rows = [{"title": "Bank Holiday", "country": "GBP", "impact": "Holiday",
                  "date": "2026-12-28T00:00:00-05:00"},

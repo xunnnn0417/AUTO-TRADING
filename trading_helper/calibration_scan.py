@@ -177,6 +177,8 @@ def _ctrader_submit_suggestion(controls: list[Control]) -> Candidate | None:
     Button Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId
       -> Custom AspPlaceOrderButton_AId
       -> Custom PropertySectionView_AId.
+    cTrader 5.12.11: Button Button_PlaceOrder_AId -> Custom Button_PlaceOrder_AId
+      -> Custom PropertySectionView_AId (uia_inventory.PLACE_ORDER_TARGETS).
     The controls for BUY/SELL direction live elsewhere in
     AspNewMarketOrderControl_AId and are RadioButtons, not this submit action.
     """
@@ -187,13 +189,13 @@ def _ctrader_submit_suggestion(controls: list[Control]) -> Candidate | None:
     ]
     if len(volume) != 1:
         return None
+    from .uia_inventory import PLACE_ORDER_TARGETS
     vl, vt, vr, vb = volume[0].rect
     valid = [
         c for c in controls
         if c.kind == "Button"
-        and c.automation_id ==
-            "Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId"
-        and "AspPlaceOrderButton_AId" in " ".join(c.ancestors[:2])
+        and c.automation_id in PLACE_ORDER_TARGETS
+        and PLACE_ORDER_TARGETS[c.automation_id][0] in " ".join(c.ancestors[:2])
         and "PropertySectionView_AId" in " ".join(c.ancestors[:4])
         and 50 <= c.rect[1] - vb <= 650
         and abs((c.rect[0] + c.rect[2] - vl - vr) // 2) <= 500
@@ -202,9 +204,8 @@ def _ctrader_submit_suggestion(controls: list[Control]) -> Candidate | None:
         return None
     return Candidate(
         "order_submit_button", valid[0].rect,
-        "cTrader 唯一送單 Button："
-        "Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId；"
-        "父層 AspPlaceOrderButton_AId；僅候選，未點擊、未儲存",
+        f"cTrader 唯一送單 Button：{valid[0].automation_id}；"
+        f"父層 {PLACE_ORDER_TARGETS[valid[0].automation_id][0]}；僅候選，未點擊、未儲存",
     )
 
 

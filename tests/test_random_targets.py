@@ -1,4 +1,5 @@
 """隨機 TP/SL 點數: one draw per trade, 場外 keeps the sheet's gap. Offline."""
+from dataclasses import replace
 from decimal import Decimal
 import random
 import unittest
@@ -68,6 +69,33 @@ class RandomTargetsTests(unittest.TestCase):
         used = rt.apply(base, rt.new_draw(base, zero, random.Random(3), now=1.0))
         self.assertEqual(used.internal.sl_points, base.internal.sl_points)
         self.assertNotEqual(used.internal.tp_points, base.internal.tp_points)
+
+    def test_last_trade_side_at_the_line_keeps_the_sheet_value(self):
+        # 50,000; 0.46 手: 止損 80 = $3,680, 止盈 65 = $2,990.
+        base = replace(item(), internal_balance=Decimal("50000"))
+        self.assertEqual(rt.limit_sides(base, Decimal("46320"), Decimal("56000")), {"sl"})
+        self.assertEqual(rt.limit_sides(base, Decimal("46320.40"), None), {"sl"})    # sheet rounding
+        self.assertEqual(rt.limit_sides(base, Decimal("46000"), Decimal("52990")), {"tp"})
+        self.assertEqual(rt.limit_sides(base, Decimal("46000"), Decimal("52500")), {"tp"})  # passes the goal
+        self.assertEqual(rt.limit_sides(base, Decimal("46319"), Decimal("53500")), set())  # $1 left above
+        self.assertEqual(rt.limit_sides(item(), Decimal("46320"), Decimal("52990")), set())  # no balance
+        draw = {"tp": "1.037", "sl": "0.98"}
+        out = rt.apply(base, draw, frozenset({"sl"}))
+        self.assertEqual(out.internal.sl_points, base.internal.sl_points)
+        self.assertEqual(out.external.tp_points, base.external.tp_points)
+        self.assertEqual(out.internal.tp_points, Decimal("67.41"))                  # still drawn
+        self.assertEqual(out.external.sl_points - out.internal.tp_points, Decimal("0.30"))
+        out = rt.apply(base, draw, frozenset({"tp"}))
+        self.assertEqual((out.internal.tp_points, out.external.sl_points),
+                         (base.internal.tp_points, base.external.sl_points))
+        self.assertEqual(out.internal.sl_points, Decimal("78.40"))
+        self.assertEqual(rt.apply(base, draw, frozenset({"tp", "sl"})), base)
+
+    def test_limit_lines_from_the_ruler_cells(self):
+        self.assertEqual(rt.limit_lines({"運算區": {"F7": "46,320.00", "B9": "56000"}}),
+                         (Decimal("46320.00"), Decimal("56000")))
+        self.assertEqual(rt.limit_lines({"運算區": {"F7": "", "B9": "#REF!"}}), (None, None))
+        self.assertEqual(rt.limit_lines(None), (None, None))
 
     def test_money_for_gold_only(self):
         self.assertEqual(rt.money(Decimal("65"), Decimal("0.46"), "GOLD"), "$2,990")

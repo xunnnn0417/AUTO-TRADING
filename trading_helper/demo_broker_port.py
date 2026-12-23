@@ -20,7 +20,8 @@ from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import AutomationError, MODIFY_RETYPES, WindowInfo, WindowController
 from .uia_inventory import (
-    fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, SYMBOL_DESCRIPTION_ID,
+    fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, PLACE_ORDER_IDS, PLACE_ORDER_TARGETS,
+    SYMBOL_DESCRIPTION_ID,
 )
 
 CTRADER_DESCRIPTIONS = {
@@ -102,6 +103,10 @@ class DemoUiBrokerPort:
         # Ticket values can overlap across two separate brokers.
         self._ticket_role: dict[tuple[str, str], str] = {}
         self._pending_modify_windows: dict[tuple[str, str], object] = {}
+        # The row each new position was confirmed with (full read, SL/TP
+        # columns included) and when: the 場內 SL/TP check right after
+        # may use it instead of reading the whole list again.
+        self._fill_reads: dict[tuple[str, str], tuple[Position, float]] = {}
         self._account_binding: dict[tuple[str, str], DemoAccount] = {}
         self._expected_accounts: dict[tuple[str,str],DemoAccount] = {}
         self._expected_symbol: str | None = None
@@ -165,7 +170,7 @@ class DemoUiBrokerPort:
             text_ids += (SYMBOL_DESCRIPTION_ID,)
         return fresh_controls(Desktop(backend='uia').window(handle=window.handle),
                               text_ids=text_ids, text_names=(description,),
-                              button_ids=(PLACE_ORDER_ID,))
+                              button_ids=PLACE_ORDER_IDS)
 
     def _learned_name(self, platform, role, symbol) -> str:
         reader = getattr(self.automation, "learned_ctrader", None)
@@ -1524,8 +1529,7 @@ class DemoUiBrokerPort:
                 raise AutomationError("cTrader 尚未人工校準真正的 Place order。")
             buttons=[b for b in controls
                 if str(b.element_info.control_type)=="Button"
-                and str(b.element_info.automation_id)==
-                "Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId"
+                and str(b.element_info.automation_id) in PLACE_ORDER_TARGETS
                 and b.is_visible() and b.is_enabled()
             ]
             if len(buttons)!=1:
@@ -1543,8 +1547,29 @@ class DemoUiBrokerPort:
                 raise AutomationError(
                     f"cTrader 送單鍵父層無法驗證：{exc}"
                 ) from exc
-            if ancestors!=["AspPlaceOrderButton_AId","PropertySectionView_AId"]:
+            if tuple(ancestors)!=PLACE_ORDER_TARGETS[
+                    str(button.element_info.automation_id)]:
                 raise AutomationError("cTrader 送單鍵不在已確認的下單面板內。")
+            if str(button.element_info.automation_id)!=PLACE_ORDER_ID:
+                # The old id itself named the MARKET order button; the
+                # cTrader 5.12.11 one does not. Same panel (parent above):
+                # the Market tab selected and its market-order form shown.
+                try:
+                    kids=parent.children()
+                    market=[k for k in kids if str(k.element_info.automation_id)
+                            =="AspSymbolMarketTab_AId"]
+                    form=[k for k in kids if str(k.element_info.automation_id)
+                          =="AspNewMarketOrderControl_AId" and k.is_visible()]
+                    is_market=(len(market)==1 and bool(market[0].is_selected())
+                               and len(form)==1)
+                except Exception as exc:
+                    raise AutomationError(
+                        f"cTrader 下單面板分頁無法驗證：{exc}"
+                    ) from exc
+                if not is_market:
+                    raise AutomationError(
+                        "cTrader 下單面板不是市價單（Market）分頁，未送單。"
+                    )
             rect=button.rectangle()
             x,y=self.automation.windows.screen_point(win,point)
             if rect.left<=x<=rect.right and rect.top<=y<=rect.bottom:
@@ -1590,13 +1615,26 @@ class DemoUiBrokerPort:
             before_click()
             self.automation.emergency.guard()
         # 開始進場: from this click to the end the user can no longer stop it.
+        # Something over the button: the first order (nothing sent yet) and one
+        # with a time limit are given up soon; the second one waits longer,
+        # or the first would stay alone.
+        windows=self.automation.windows
+        short=getattr(windows,"COVER_WAIT_SECONDS",5.0)
+        if submit_deadline is not None:
+            short=max(0.0,min(short,submit_deadline-time.monotonic()))
+        elif getattr(self.automation.emergency,"committed",False) is True:
+            short=None
         commit=getattr(self.automation.emergency,"commit",None)
         if callable(commit):
             commit()
         # The ONLY broker order submission click in this module.
         # Never retry it in case of timeout or uncertain acknowledgement.
         timestamps["click_started"]=time.perf_counter()
-        self.automation.windows.click(win,click_point or point)
+        windows.cover_seconds=short
+        try:
+            windows.click(win,click_point or point)
+        finally:
+            windows.cover_seconds=None
         timestamps["click_returned"]=time.perf_counter()
         self.submit_phase_timings[role]=timestamps
 
@@ -1622,6 +1660,7 @@ class DemoUiBrokerPort:
             while True:
                 self.automation.emergency.guard()
                 read_started=time.perf_counter()
+                read_at=time.monotonic()      # when this read began
                 metrics["confirm_snapshot_count"]+=1
                 try:
                     observed=self._snapshot_positions_for_fill_confirmation(
@@ -1639,6 +1678,11 @@ class DemoUiBrokerPort:
                     self.remember_verified_position_role(
                         platform,role,newer[0]
                     )
+                    if role=="internal" and "MT5" not in platform.upper():
+                        # cTrader 場內 only: its fill read is the same full
+                        # read as the check's (MT5's allows pending orders).
+                        self._fill_reads[(platform,newer[0].ticket)]=(
+                            newer[0],read_at)
                     return newer[0]
                 if len(newer)>1 or len(observed)<len(baseline):
                     raise AutomationError("持倉變化不只一筆，無法確認唯一成交。")
@@ -1650,25 +1694,52 @@ class DemoUiBrokerPort:
         finally:
             self.submit_phase_timings.setdefault(role,{}).update(metrics)
 
-    def verify_internal_protection(self,pos,sl_points,tp_points):
-        after=self.snapshot_positions(pos.platform,"internal")
-        selected=[p for p in after if p.ticket==pos.ticket]
-        if len(selected)!=1:
-            raise AutomationError("場內持倉在核對 SL／TP 時不存在或不唯一。")
-        row=selected[0]
+    # How old the confirming read may be to stand in for a fresh one.
+    FILL_READ_REUSE_SECONDS=3.0
+
+    @staticmethod
+    def _protection_problem(row):
         if row.sl is None or row.tp is None or row.sl<=0 or row.tp<=0:
-            raise AutomationError("場內持倉沒有有效 SL／TP，停止場外進場。")
+            return "場內持倉沒有有效 SL／TP，停止場外進場。"
         if (row.direction=="BUY" and
             not (row.sl<row.entry_price<row.tp)) or (
             row.direction=="SELL" and
             not (row.tp<row.entry_price<row.sl)):
-            raise AutomationError("場內持倉 SL／TP 方向不合理。")
+            return "場內持倉 SL／TP 方向不合理。"
+        return None
+
+    def verify_internal_protection(self,pos,sl_points,tp_points):
+        # The fill was confirmed moments ago from a full read of the list
+        # (this exact ticket, SL/TP columns included). If that row already
+        # shows a valid SL/TP and nothing modified it since, it is the same
+        # evidence a second read would give: skip the ~1 s re-read. Any
+        # doubt (old, missing, not valid yet) -> the fresh read as before.
+        cached=self._fill_reads.pop((pos.platform,pos.ticket),None)
+        if (cached is not None
+                and time.monotonic()-cached[1]<=self.FILL_READ_REUSE_SECONDS
+                # The very row the caller confirmed with: after a re-read
+                # (e.g. the first row was refused) the caller holds another
+                # Position, and only a fresh read may judge it.
+                and cached[0]==pos
+                and self._protection_problem(cached[0]) is None):
+            self.log("場內 SL／TP 已在成交讀回時確認，不再重讀持倉清單。")
+            return
+        after=self.snapshot_positions(pos.platform,"internal")
+        selected=[p for p in after if p.ticket==pos.ticket]
+        if len(selected)!=1:
+            raise AutomationError("場內持倉在核對 SL／TP 時不存在或不唯一。")
+        problem=self._protection_problem(selected[0])
+        if problem:
+            raise AutomationError(problem)
 
     def set_position_sl_tp(self,pos,sl,tp):
         role=self._ticket_role.get((pos.platform,pos.ticket))
         if role not in ("internal","external"):
             raise AutomationError("缺少經過成交確認的持倉場別，拒絕修改。")
-        positions=self.snapshot_positions(pos.platform,role)
+        # Its SL/TP is about to change: the confirming read is stale now.
+        self._fill_reads.pop((pos.platform,pos.ticket),None)
+        with timed_phase("改單前讀持倉",platform=pos.platform,role=role):
+            positions=self.snapshot_positions(pos.platform,role)
         if len(positions)!=1 or positions[0].ticket!=pos.ticket:
             raise AutomationError("修改前無法唯一確認要修改的 Demo 持倉。")
         current=positions[0]
@@ -1691,25 +1762,27 @@ class DemoUiBrokerPort:
         if "MT5" in pos.platform.upper() and points.get("trade_tab"):
             # 工具箱 may be on 歷史: the position row is only on 「交易」.
             self.log("正在切到 MT5 交易分頁。")
-            self.automation.windows.click(win,points["trade_tab"])
-            getattr(self.automation.windows,"wait",time.sleep)(0.2)
-        self.automation.windows.double_click(
-            win,points["position_order_row"]
-        )
-        if isinstance(self.automation.windows, WindowController):
-            modify=self.automation.windows.wait_for_broker_modify(
-                win,pos.platform,points["position_sl_input"],timeout=3.0
+            with timed_phase("改單切交易分頁",platform=pos.platform,role=role):
+                self.automation.windows.click(win,points["trade_tab"])
+                getattr(self.automation.windows,"wait",time.sleep)(0.2)
+        with timed_phase("開啟改單視窗",platform=pos.platform,role=role):
+            self.automation.windows.double_click(
+                win,points["position_order_row"]
             )
-        else:
-            try:
-                modify=self.automation.windows.wait_for_active_window_change(
-                    win,timeout=3.0
+            if isinstance(self.automation.windows, WindowController):
+                modify=self.automation.windows.wait_for_broker_modify(
+                    win,pos.platform,points["position_sl_input"],timeout=3.0
                 )
-            except AutomationError:
-                modify=self.automation.windows.wait_for_window_matching_point_size(
-                    points["position_sl_input"],timeout=3.0,
-                    exclude_handles={win.handle},
-                )
+            else:
+                try:
+                    modify=self.automation.windows.wait_for_active_window_change(
+                        win,timeout=3.0
+                    )
+                except AutomationError:
+                    modify=self.automation.windows.wait_for_window_matching_point_size(
+                        points["position_sl_input"],timeout=3.0,
+                        exclude_handles={win.handle},
+                    )
         for key,value in (
             ("position_sl_input",sl),("position_tp_input",tp)
         ):
@@ -1725,7 +1798,9 @@ class DemoUiBrokerPort:
                 )
                 return read,self.automation._normalize_numeric_input(read,value)
 
-            readback,actual=type_and_read()
+            with timed_phase("改單填入"+("止損" if key=="position_sl_input" else "止盈"),
+                             platform=pos.platform,role=role):
+                readback,actual=type_and_read()
             for _ in range(MODIFY_RETYPES):
                 if actual==value:
                     break
@@ -1742,7 +1817,8 @@ class DemoUiBrokerPort:
                     "拒絕按確認。"
                 )
         self.automation.emergency.guard()
-        self.automation.windows.click(modify,points["position_modify_confirm"])
+        with timed_phase("改單按確認",platform=pos.platform,role=role):
+            self.automation.windows.click(modify,points["position_modify_confirm"])
         if pos.platform == "MT5":
             self._pending_modify_windows[(pos.platform,pos.ticket)]=modify
 

@@ -196,6 +196,12 @@ except Exception:
 try:
     import trading_helper.windows as _windows
     _windows.note_window_touch = lambda *_a, **_k: None
+    # 「LAB 操作中」 (operation-busy.json) is read by other programs (the
+    # Jarvis card): a test operation must not make them step aside.
+    import tempfile as _tempfile
+    from pathlib import Path as _Path
+    _busy_dir = _Path(_tempfile.mkdtemp(prefix="lab-busy-test-"))
+    _windows._busy_file = lambda: _busy_dir / "operation-busy.json"
 except Exception:
     pass
 

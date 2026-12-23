@@ -7,7 +7,7 @@ fields. Which side's positions to close is a separate trading preference.
 import re
 import time
 from .calibration_scan import Candidate, Control, ScanReport
-from .windows import AutomationError, WindowInfo
+from .windows import AutomationError, WindowInfo, window_at
 
 KEY_PREFIX = 'bulk_close_'
 # Positions panel close-all button (cTrader 5.10, confirmed via UIA).
@@ -44,6 +44,25 @@ def mt5_menu_handles(pid, pid_for_window):
         return True
     user32.EnumWindows(callback_type(collect), 0)
     return [h for h in handles if pid_for_window(h) == pid]
+
+
+def mt5_menu_at(main, pid_for_window, x, y) -> int:
+    """The open MT5 popup menu a click at (x, y) reaches, or the one there
+    below something else; 0: no menu is there any more (all closed, or only
+    the submenu: the click would go through to the platform's window)."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL('user32')
+    menus = mt5_menu_handles(pid_for_window(main.handle), pid_for_window)
+    hit = window_at(x, y)
+    if hit in menus:
+        return hit
+    for handle in menus:
+        rect = wintypes.RECT()
+        if (user32.GetWindowRect(wintypes.HWND(handle), ctypes.byref(rect))
+                and rect.left <= x < rect.right and rect.top <= y < rect.bottom):
+            return handle
+    return 0
 
 
 def platform_windows(main, windows, pid_for_window):
@@ -185,7 +204,8 @@ def ctrader_account_type(main) -> str:
 def find_ctrader_confirmation(main, windows, pid_for_window):
     """Locate the close-positions confirmation's Yes and No/Cancel buttons.
 
-    Returns {'yes': rect, 'cancel': rect or None} or None. Read-only.
+    Returns {'yes': rect, 'cancel': rect or None, 'window': handle} or None.
+    Read-only.
     """
     from pywinauto import Desktop
     pid = pid_for_window(main.handle)
@@ -214,7 +234,8 @@ def find_ctrader_confirmation(main, windows, pid_for_window):
             continue
         cancels = [c for c in controls if c.visible and c.enabled
                    and re.fullmatch(r'No|Cancel|否|取消', c.name.strip(), re.I)]
-        return {'yes': yes.rect, 'cancel': cancels[0].rect if len(cancels) == 1 else None}
+        return {'yes': yes.rect, 'cancel': cancels[0].rect if len(cancels) == 1 else None,
+                'window': window.handle}
     return None
 
 

@@ -1,5 +1,5 @@
-"""選方案平倉: positions from what the helper already knows; closing presses
-every side first and checks them all at the end."""
+"""選方案平倉: positions from what the helper already knows; the second side
+is pressed only once the first is really closed."""
 import tempfile
 import time
 import unittest
@@ -58,8 +58,8 @@ class QuickPortTests(unittest.TestCase):
         port.snapshot_positions.assert_called_once_with("cTrader", "internal")
 
 
-class PressFirstThenConfirmTests(unittest.TestCase):
-    def test_every_side_is_pressed_before_any_check(self):
+class OneAfterTheOtherTests(unittest.TestCase):
+    def test_both_are_checked_then_each_is_pressed_and_confirmed_in_turn(self):
         from trading_helper import close_both
         order = []
 
@@ -74,14 +74,17 @@ class PressFirstThenConfirmTests(unittest.TestCase):
             return close_both.CONFIRM_PENDING
         from trading_helper import gui
         results, emitted = [], []
+        ready = lambda name: lambda *_a: (order.append("ready " + name), "")[1]
         app = NS(emergency=NS(guard=lambda: None), windows=Mock(), store=NS(data={}), log=lambda *_: None,
                  signals=NS(close_both_result=NS(emit=emitted.append)), _close_account_aliases={})
-        plan = [("internal", "場內", "cTrader", {}), ("external", "場外", "MT5", {})]
+        app._close_one_side = lambda *a, **k: gui.TradingHelperApp._close_one_side(app, *a, **k)
+        plan = [("internal", "場內", "cTrader", {}), ("external", "場外", "MT5", {"position_order_row": {"x": 1}})]
         with patch.object(close_both, "close_ctrader", ctrader), patch.object(close_both, "close_mt5", mt5), \
+             patch.object(close_both, "ready_ctrader", ready("cTrader")), patch.object(close_both, "ready_mt5", ready("MT5")), \
              patch.object(gui, "_bound_broker_main", return_value="main"), \
              patch("trading_helper.mouse_guard.PhysicalMouseGuard"), \
              patch.object(gui, "DemoUiBrokerPort", Mock()):
             gui.TradingHelperApp._run_close_both_sides(app, plan, results)
-        self.assertEqual(order, ["press cTrader", "press MT5", "check cTrader", "check MT5"])
+        self.assertEqual(order, ["ready MT5", "ready cTrader", "press cTrader", "check cTrader", "press MT5", "check MT5"])
         self.assertIn("場內 cTrader：已平倉", emitted[0])
         self.assertIn("場外 MT5：已平倉", emitted[0])

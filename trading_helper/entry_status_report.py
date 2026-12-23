@@ -98,6 +98,86 @@ def entry_spread_line(entry: dict) -> str:
     return f"場內外點差：{text}，可能會有些許磨損"
 
 
+DIRECTION_WORDS = {"BUY": "買入", "SELL": "賣出"}
+
+
+def _leg_text(fills: dict, role: str, price=None) -> str:
+    """「場內 買入 3628.11」, "" without a fill price."""
+    from decimal import Decimal, InvalidOperation
+    label = "場內" if role == "internal" else "場外"
+    fill = fills.get(role)
+    if not isinstance(fill, dict) or not str(fill.get("price") or "").strip():
+        return ""
+    value = str(fill["price"]).strip()
+    if price is not None:
+        try:
+            value = price(Decimal(value))
+        except (InvalidOperation, TypeError, ValueError):
+            pass
+    word = DIRECTION_WORDS.get(str(fill.get("direction", "")).upper(), "")
+    return " ".join(part for part in (label, word, value) if part)
+
+
+def both_entered_push(entry: dict | None, price=None) -> dict[str, str]:
+    """Said the moment both fills are confirmed; the SL／TP sync takes some
+    seconds more. Only when that does not go well is there another push."""
+    entry = entry if isinstance(entry, dict) else {}
+    fills = entry.get("leg_fills")
+    fills = fills if isinstance(fills, dict) else {}
+    legs = " · ".join(part for part in (_leg_text(fills, "internal", price),
+                                        _leg_text(fills, "external", price)) if part)
+    spread = entry_spread(entry)
+    second = " · ".join(part for part in (f"點差 {spread}" if spread else "", "SL／TP 同步中，沒同步好才會再通知") if part)
+    return dict(title="兩邊已進場", body="\n".join(part for part in (legs, second) if part))
+
+
+def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
+               price=None) -> dict[str, str]:
+    """The phone push for an entry started on the phone: the person may be
+    watching TradingView meanwhile. Same look as the news pushes (a bold
+    title, one or two lines joined by ·), and sent whether or not the entry
+    succeeded (使用者 2026-12-18 定案 v2). ``price`` formats a fill price
+    like the product's other prices; the platform's own text otherwise."""
+    entry = entry if isinstance(entry, dict) else {}
+    fills = entry.get("leg_fills")
+    fills = fills if isinstance(fills, dict) else {}
+    confirmed = entry.get("confirmed_legs")
+    confirmed = confirmed if isinstance(confirmed, dict) else {}
+    success = bool(report.get("success"))
+    both = bool(entry.get("confirmed_both")) or bool(
+        str(confirmed.get("internal") or "").strip()
+        and str(confirmed.get("external") or "").strip())
+    internal = success or both or bool(str(confirmed.get("internal") or "").strip())
+    external = success or both or bool(str(confirmed.get("external") or "").strip())
+
+    def leg(role: str) -> str:
+        return _leg_text(fills, role, price)
+
+    legs = " · ".join(part for part in (leg("internal"), leg("external")) if part)
+    title = str(report.get("title") or "")
+    if title.startswith("持倉讀取未完成"):
+        return dict(title="持倉讀取未完成",
+                    body="\n".join(part for part in (legs, "請回 LAB 核對兩邊") if part))
+    if success and internal and external:
+        spread = entry_spread(entry)
+        second = " · ".join(part for part in (
+            f"點差 {spread}" if spread else "",
+            "SL／TP 已同步" if sync_requested and entry.get("sl_tp_synchronized") else "",
+        ) if part)
+        return dict(title="兩邊進場完成",
+                    body="\n".join(part for part in (legs, second) if part))
+    if internal and external:
+        problem = title.split("，", 1)[1] if "，" in title else "後續處理未完成"
+        return dict(title=problem,
+                    body="\n".join(part for part in (legs, "兩邊已進場 · 請回 LAB 核對") if part))
+    if internal or external:
+        role = "internal" if internal else "external"
+        missing = "場外" if internal else "場內"
+        done = leg(role) or ("場內" if internal else "場外")
+        return dict(title=f"{missing}尚未確認進場", body=f"{done} 已進場 · 請回 LAB 處理")
+    return dict(title="進場結果待確認", body="請回 LAB 核對兩邊")
+
+
 def build_entry_status_report(
     entry: dict | None, *, success: bool, sync_requested: bool,
     tv_requested: bool, reason: str = "",

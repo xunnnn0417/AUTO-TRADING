@@ -9,7 +9,7 @@ import time
 import math
 from dataclasses import asdict
 
-from PySide6.QtCore import QObject, QSignalBlocker, QTimer, Qt, QSize
+from PySide6.QtCore import QObject, QSignalBlocker, Signal, QTimer, Qt, QSize
 from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QListWidget, QPushButton, QTextBrowser
 
 from .remote_control import MobileServer, RemoteStore
@@ -51,7 +51,21 @@ def interactive_desktop() -> bool:
     return True
 
 
+def keep_pip_address(store, stream) -> None:
+    """The same PiP stream address after a LAB restart: an open phone PiP
+    keeps asking it and carries on, instead of a dead address until its page
+    is opened again (2026-12-14). Only paired phones get it (authenticated
+    socket), as before."""
+    saved = store.setting("pip_stream_token")
+    if re.fullmatch(r"[a-f0-9]{32}", saved or ""):
+        stream.token = saved
+    else:
+        store.set_setting("pip_stream_token", stream.token)
+
+
 class RemoteController(QObject):
+    both_entered = Signal(object)       # from the entry's worker thread
+
     def __init__(self, app):
         super().__init__(app)
         self.app = app
@@ -91,15 +105,21 @@ class RemoteController(QObject):
             single_done.connect(self._single_report)
         app.signals.close_both_result.connect(self._close_result)
         app.signals.remote_task_result.connect(self._task_result)
+        pressed = getattr(getattr(app, "emergency", None), "on_commit", None)
+        if isinstance(pressed, list):
+            pressed.append(self._order_pressed)
         # Phone progress card for 「填入兩邊」 (display only).
         self._fill_steps = None
         from . import fill_progress
         fill_progress.add_listener(self._fill_step)
+        self.both_entered.connect(self._push_both_entered)
+        fill_progress.add_entered_listener(self._both_entered)
         QApplication.instance().aboutToQuit.connect(self.stop)
         self.settings_dialog = None
         # Computer-rendered PiP video (see pip_stream); idle unless a phone plays it.
         from .pip_stream import PipStream, FPS
         self.pip_stream = PipStream(self._render_pip_frame)
+        keep_pip_address(self.store, self.pip_stream)
         self.server.pip_stream = self.pip_stream
         self._pip_bar = None
         self.pip_timer = QTimer(self)
@@ -199,6 +219,25 @@ class RemoteController(QObject):
         from .operation_state import busy
         return busy(self.app)
 
+    def _working(self):
+        """Busy, or LAB goes on by itself in a moment with no task running yet:
+        waiting for the live price, the sheet's lines or the fresh balance
+        after a question. Not over: the order may still be sent."""
+        state = vars(self.app)
+        return bool(self._busy() or state.get("_margin_wait_token") is not None
+                    or state.get("_balance_reentry_pending") is not None)
+
+    def _declined(self, item):
+        """The operation's last question was answered 取消 (or was a notice
+        read and closed). Unknown counts as 「go on」: then it is reported."""
+        if not item.get("asked") or self.dialog is None:
+            return False
+        try:
+            said_no = getattr(self.dialog, "said_no", None)
+            return bool(said_no() if said_no is not None else self.dialog.result() == 0)
+        except RuntimeError:
+            return False
+
     def _direction_queueable(self):
         """Only a sheet read (e.g. right after switching 方案, also from the
         phone) is running: the 方向 can be picked now, like on the computer."""
@@ -222,6 +261,24 @@ class RemoteController(QObject):
         steps = self._fill_steps
         if steps is not None:
             self._fill_steps = dict(steps, done=steps["done"] | {step})
+
+    def _both_entered(self, entry):
+        self.both_entered.emit(entry)       # worker thread -> window thread
+
+    def _push_both_entered(self, entry):
+        """An entry started on the phone: pushed as soon as both fills are
+        confirmed, without waiting for the SL／TP sync (使用者 2026-12-22:
+        the push came 4–5 s late). All well after it: nothing more is pushed."""
+        item = self.active
+        push = getattr(self.app, "_push_trade_message", None)
+        if (push is None or not item or item.get("action") != "fill_both" or item.get("single")
+                or item.get("entered_tag") or not (self._fill_steps or {}).get("sync")):
+            return
+        from .entry_status_report import both_entered_push
+        price = getattr(getattr(self.app, "instruction", None), "format_price", None)
+        message = both_entered_push(entry, price)
+        item["entered_tag"] = "entry-" + str(item["id"])
+        push(message["title"], message["body"], tag=item["entered_tag"])
 
     def _fill_progress(self):
         app = getattr(self, "app", None)
@@ -253,14 +310,45 @@ class RemoteController(QObject):
                 self.active["receipt_shown"] = True
             self.active["errors"].append(str(text))
 
+    def _order_pressed(self):
+        # From the worker thread, right before the first order / 平倉 click.
+        item = self.active
+        if item is not None:
+            item["order_pressed"] = True
+            # An error ends its run, so one from before this click belongs to
+            # an earlier try (再填入兩邊): not the result of this entry.
+            item["errors"].clear()
+
+    @staticmethod
+    def _ran(tasks):
+        """「waiting」 only asked something (已有進場紀錄, 換算手數): not a run."""
+        return [task for task in tasks if task["status"] != "waiting"]
+
+    @staticmethod
+    def _nothing_done(item):
+        """What certainly did not happen; "" when an order was pressed or
+        something else may have been changed already."""
+        if item.get("order_pressed"):
+            return ""
+        action = item["action"]
+        return "沒有送單" if action.startswith("fill_") else "沒有平倉" if action == "close_both" else ""
+
     def _task_result(self, result):
         if self.active:
-            self.active["tasks"].append(dict(result))
+            tasks, name = self.active["tasks"], str(result.get("name") or "")
+            before = [task for task in tasks if task.get("name") == name and task["status"] in {"failed", "stopped"}]
+            if before and result.get("status") == "completed" and name.startswith("填入"):
+                # Filled again and done this time: the first try is history.
+                tasks[:] = [task for task in tasks if task not in before]
+                self.active["errors"].clear()
+            tasks.append(dict(result))
             self.last_busy = time.monotonic()
 
     def _report(self, result):
         if self.active:
             self.active["report"] = {key: result.get(key) for key in ("title", "message", "success")}
+            if isinstance(result.get("push"), dict):
+                self.active["push"] = dict(result["push"])
             self.last_busy = time.monotonic()
 
     def _single_report(self, result):
@@ -272,6 +360,8 @@ class RemoteController(QObject):
         role = result.get("role")
         if role not in ("internal", "external"):
             return
+        # A one-side entry sends its own push (gui), never the two-side one.
+        self.active["single"] = True
         side = "場內" if role == "internal" else "場外"
         lines = [f"{side}（{result.get('platform', '')}）：已確認進場",
                  f"{side}成交價：{result.get('entry', '')}"]
@@ -290,11 +380,11 @@ class RemoteController(QObject):
         on each side, never 「已完成」 when a side was not closed."""
         if not self.active or self.active.get("action") != "close_both":
             return
-        from .close_both import close_result_status, compact_close_results
+        from .close_both import close_result_status, close_result_title, compact_close_results
         lines = [line for line in str(text).splitlines() if line.strip()]
         success = bool(lines) and all(close_result_status(line) in {"closed", "empty"} for line in lines)
         single = getattr(self.app, "_close_both_sides_shown", 2) == 1
-        self.active["report"] = dict(title="平倉結果" if single else "兩邊平倉結果",
+        self.active["report"] = dict(title=close_result_title(text, "平倉結果" if single else "兩邊平倉結果"),
                                      message=compact_close_results(text, self.app.profiles.active_name),
                                      success=success)
         if not success:
@@ -353,8 +443,10 @@ class RemoteController(QObject):
             self.dialog_id = secrets.token_hex(12)
             self.dialog_widgets.clear()
             self.dialog = dialog
-        if self.active and dialog.objectName() == "autoEntryResultDialog":
-            self.active["receipt_shown"] = True
+        if self.active:
+            self.active["asked"] = True
+            if dialog.objectName() == "autoEntryResultDialog":
+                self.active["receipt_shown"] = True
         import re as _re
         texts = []
         for label in dialog.findChildren(QLabel):
@@ -686,7 +778,7 @@ class RemoteController(QObject):
         scope = ui.get("rest_close_all", {})
         from datetime import datetime, timedelta, timezone
         from .calendar_events import format_event_time
-        from .gui import next_rest_close_time
+        from .gui import next_rest_close_time, rest_close_notice, rest_starts_for
         from .rest_reminders import rest_occurrences
         now = datetime.now(timezone.utc)
         revision = self._rest_revision()
@@ -698,6 +790,8 @@ class RemoteController(QObject):
         rest = next((t for t in rest_occurrences({"enabled": True}, now) if t > now), None)
         next_rest = (f"下次黃金例行休市：{rest.astimezone(taipei):%m/%d} {format_event_time(rest)}（台北）"
                      if rest else "")
+        # This 方案's rest (the sheet note 「關單時間」 may make it earlier).
+        close_rest = min((t for t in rest_starts_for(self.app.store.data, now) if t > now), default=None)
         # Same wording as the computer's 休市平倉設定.
         when = next_rest_close_time(self.app.store.data, now)
         if ui.get("rest_close_enabled") is not True:
@@ -725,10 +819,11 @@ class RemoteController(QObject):
                           "external": scope.get("external") is True,
                           "next": next_close, "schedule": schedule, "revision": revision,
                           "countdown": seconds,
-                          "rest_at": rest.timestamp() if rest else None,
+                          "rest_at": close_rest.timestamp() if close_rest else None,
+                          "note": rest_close_notice(self.app.store.data, now),
                           "profiles": [dict(name=name, minutes=minutes, checked=on, active=active,
-                                            when=at.timestamp() if at else None)
-                                       for at, name, minutes, on, active in rows]}}
+                                            when=at.timestamp() if at else None, note=note)
+                                       for at, name, minutes, on, active, note in rows]}}
         value["random"] = self._random_settings()
         self._rest_settings_cache = (cache_key, value)
         return value
@@ -882,7 +977,10 @@ class RemoteController(QObject):
                 names = [n for n, c in editor.profile_checks.items() if c.isChecked()]
                 if set(names) != set(request['profiles']):
                     raise ValueError('勾選方案已改變，請查看最新設定後再操作。')
-                minutes = rest_close_minutes_from_text(request['time'], datetime.now(timezone.utc))
+                from .gui import rest_starts_for
+                now = datetime.now(timezone.utc)
+                minutes = rest_close_minutes_from_text(request['time'], now,
+                                                       rest_starts_for(self.app.store.data, now))
                 if minutes is None:
                     raise ValueError('請填 1–240 分鐘，或休市前 4 小時內的時間。')
                 editor.draft_minutes = minutes
@@ -938,7 +1036,7 @@ class RemoteController(QObject):
             self._dispatch()
             return
         if self.active:
-            if self._busy() or state["dialog"]:
+            if self._working() or state["dialog"]:
                 self.last_busy = time.monotonic()
             elif time.monotonic()-self.last_busy > 0.7:
                 self._finish()
@@ -946,9 +1044,13 @@ class RemoteController(QObject):
     def _finish(self):
         item = self.active
         report = item["report"]
-        tasks = item["tasks"]
+        tasks = self._ran(item["tasks"])
+        nothing = self._nothing_done(item)
+        quiet = False       # the person at this phone decided it: a line, no box
         if item.get("stop_requested"):
             status, message = "needs_review", "已停止後續操作；請核對目前已完成的結果，不會撤銷已成交持倉。"
+            if nothing and not report:
+                message, quiet = f"已停止，{nothing}。", True
         elif item["errors"]:
             status, message = "failed", item["errors"][-1]
         elif report:
@@ -956,6 +1058,8 @@ class RemoteController(QObject):
             message = str(report.get("message") or "請核對兩側進場結果。")
         elif any(t["status"] in {"failed", "stopped"} for t in tasks):
             status, message = "needs_review", "操作已停止，請核對目前結果；不會重送。"
+            if nothing and tasks[-1]["status"] == "stopped":
+                message = f"電腦按了停止（ESC 或右鍵），{nothing}。"
         elif tasks and all(t["status"] == "completed" for t in tasks):
             status = "completed"
             message = "填入已完成。" if item["action"].startswith("fill_") else "操作流程已完成。"
@@ -983,6 +1087,11 @@ class RemoteController(QObject):
             widget = self._options().get(item["args"]["key"])
             matched = widget is not None and widget.isChecked() == item["args"]["checked"]
             status, message = ("completed", "交易選項已更新。") if matched else ("not_started", "未變更交易選項。")
+        elif self._declined(item):
+            status, message, quiet = "not_started", f"本次{nothing or '沒有執行'}。", True
+        elif nothing:
+            # Told to go on (or nobody was asked), but LAB did not.
+            status, message = "not_started", f"本次{nothing}：LAB 沒有繼續，請看電腦上的原因後再按一次。"
         else:
             status, message = "not_started", "操作已結束，沒有新增執行結果；請查看畫面或確認是否已取消。"
         result = dict(message=message[:12000], title=report.get("title", "操作結果") if report else "操作結果")
@@ -990,7 +1099,9 @@ class RemoteController(QObject):
             result['rest_editor'] = item['rest_editor_result']
         if item.get("sheet_notice") and not report:
             result.update(item["sheet_notice"])
-        result["popup_required"] = status != 'completed' and not item.get("receipt_shown", False)
+        result["popup_required"] = status != 'completed' and not quiet and not item.get("receipt_shown", False)
+        if item["action"] == "fill_both":
+            self._push_entry_result(item)
         self.store.finish(item["device"], item["id"], status, result)
         self.active = None
         self.server.reply(item["device"], {"type": "result", "operation": self.store.latest(item["device"])})
@@ -1001,6 +1112,38 @@ class RemoteController(QObject):
             self.dialog = None
             self.consumed_dialog = None
         self.server.publish(self.snapshot())
+
+    def _push_entry_result(self, item):
+        """下單 pressed on the phone: the person may be watching TradingView,
+        so the result comes as a push like the news ones, whether or not the
+        entry succeeded (使用者 2026-12-18 定案 v2). Not for a one-side entry
+        (it sends its own), 只填入 without an entry, or a stop the person
+        pressed before anything ran."""
+        push = getattr(self.app, "_push_trade_message", None)
+        if push is None or item.get("single"):
+            return
+        message = item.get("push")
+        if not message:
+            if item.get("stop_requested") or not self.app.auto_entry_on_fill_both.isChecked():
+                return
+            ran = self._ran(item["tasks"])
+            if not (item["errors"] or ran) and (not item.get("asked") or self._declined(item)):
+                return
+            notice = item.get("sheet_notice") or {}
+            message = dict(title=str(notice.get("title") or "進場結果待確認"),
+                           body="請回 LAB 處理" if notice else "請回 LAB 核對兩邊")
+            if not item["errors"] and self._nothing_done(item):
+                if not ran:
+                    message = dict(title="沒有進場", body="LAB 沒有繼續，沒有送單；請看電腦上的原因")
+                elif ran[-1]["status"] == "stopped":
+                    message = dict(title="沒有進場", body="電腦按了停止，沒有送單")
+        title = str(message.get("title") or "進場結果待確認")
+        if item.get("entered_tag") and title == "兩邊進場完成":
+            # 「兩邊已進場」 is there already, and an iPhone does not replace it:
+            # two notices for one entry (使用者 2026-12-22). A problem still is.
+            self.app.log(f"{title}：{message.get('body') or ''}".replace("\n", "；"))
+            return
+        push(title, str(message.get("body") or ""))
 
     def _reject(self, device, identifier, message):
         self.server.reply(device, dict(type="rejected", id=identifier, message=message))
@@ -1237,6 +1380,25 @@ class RemoteController(QObject):
         self.last_busy = time.monotonic()
         self.tick()
 
+    def _dialog_tick(self, args):
+        """A box ticked on the phone is ticked on the computer at once: a button
+        waiting for it (已核對兩邊持倉 → 核對持倉並繼續) opens on both. It only
+        ticks: nothing is pressed and no operation starts (2026-12-22: the
+        phone kept its tick to itself, so that button never opened there)."""
+        descriptor = self._dialog_snapshot()
+        checks = args.get("checks")
+        if (not descriptor or set(args) != {"dialog", "checks"} or args["dialog"] != self.dialog_id
+                or not self.dialog_id or self.dialog is self.consumed_dialog
+                or descriptor["desktop_required"] or descriptor["close_selection"]):
+            raise ValueError("確認畫面已改變，請查看最新提示。")
+        enabled = {check["id"] for check in descriptor["checks"] if check["enabled"]}
+        if (not isinstance(checks, dict) or not checks or set(checks)-enabled
+                or any(type(value) is not bool for value in checks.values())):
+            raise ValueError("確認選項已改變。")
+        for key, value in checks.items():
+            self.dialog_widgets[key].setChecked(value)
+        self.server.publish(self.snapshot())
+
     def _dialog_command(self, device, identifier, action, args):
         current = self._current_dialog()
         # Any window waiting on the computer can be answered from a paired
@@ -1258,6 +1420,10 @@ class RemoteController(QObject):
                 self.app.emergency.stop()
             if current is self.dialog and current is not None and current.property("desktopOnly") is not True:
                 QTimer.singleShot(0, current, current.reject)
+        elif "button" not in args:
+            self._dialog_tick(args)
+            self.server.reply(device, dict(type="ack", id=identifier, status="applied"))
+            return
         else:
             descriptor = self._dialog_snapshot()
             if (not descriptor or args.get("dialog") != self.dialog_id
@@ -1322,7 +1488,7 @@ class RemoteController(QObject):
                 button.click()
                 if operation["action"] == "dialog":
                     operation["dialog_pending"] = False
-                    operation["dialog_started_tasks"] = self._busy()
+                    operation["dialog_started_tasks"] = self._working()
             QTimer.singleShot(0, owned_dialog, click_if_running)
         self.server.reply(device, dict(type="ack", id=identifier, status="accepted"))
 

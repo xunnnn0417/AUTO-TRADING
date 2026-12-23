@@ -10,6 +10,7 @@ import threading
 
 _LOCK = threading.Lock()
 _LISTENERS: list = []
+_ENTERED: list = []     # told (with the journal entry) once both sides are confirmed in
 
 # Journal statuses that mean a step is done.
 STEP_OF_STATUS = {
@@ -25,10 +26,17 @@ def add_listener(callback) -> None:
             _LISTENERS.append(callback)
 
 
+def add_entered_listener(callback) -> None:
+    with _LOCK:
+        if callback not in _ENTERED:
+            _ENTERED.append(callback)
+
+
 def remove_listener(callback) -> None:
     with _LOCK:
-        if callback in _LISTENERS:
-            _LISTENERS.remove(callback)
+        for listeners in (_LISTENERS, _ENTERED):
+            if callback in listeners:
+                listeners.remove(callback)
 
 
 def notify(step: str) -> None:
@@ -41,7 +49,15 @@ def notify(step: str) -> None:
             pass  # display only: never disturb the trading workflow
 
 
-def notify_status(status: str) -> None:
+def notify_status(status: str, entry: dict | None = None) -> None:
     step = STEP_OF_STATUS.get(status)
     if step:
         notify(step)
+    if status == "both_confirmed" and entry:
+        with _LOCK:
+            listeners = list(_ENTERED)
+        for callback in listeners:
+            try:
+                callback(dict(entry))
+            except Exception:
+                pass  # display only: never disturb the trading workflow

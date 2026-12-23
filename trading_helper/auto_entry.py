@@ -53,6 +53,25 @@ def _same_account_identity(current: DemoAccount, expected: DemoAccount) -> bool:
     )
 
 
+def canonical_symbol(raw: str) -> str:
+    s=str(raw).strip().upper()
+    # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
+    if s=="GOLD" or s=="XAUUSD" or (
+        s.startswith("XAUUSD") and s[6:7] in (".","+","-")
+    ):
+        return "XAUUSD"
+    index=index_product(s)
+    if index is not None:
+        # NAS100 / USTEC / US100 (+ broker suffix) are one index.
+        return index.code
+    return s
+
+
+def same_symbol(first: str, second: str) -> bool:
+    """GOLD = XAUUSD(+suffix), NAS100 = USTEC…; any other code exactly."""
+    return canonical_symbol(first)==canonical_symbol(second)
+
+
 def _store_leg_fill(entry: dict, role: str, pos) -> None:
     fills=dict(entry.get("leg_fills",{}))
     fills[role]={"price":str(pos.entry_price),"direction":str(pos.direction)}
@@ -275,8 +294,8 @@ class AutoEntryJournal:
                 entry["sl_tp_synchronized"]=True
             data[key]=entry
             self._write(data)
-        # Display only (phone progress card), after the durable write.
-        fill_progress.notify_status(status)
+        # Display only (phone progress card / push), after the durable write.
+        fill_progress.notify_status(status, entry)
 
 
 class AutoEntryWorkflow:
@@ -289,6 +308,7 @@ class AutoEntryWorkflow:
         self.log=log
         self.phase_timing_store=timing_store
         self.last_account_ids={}
+        self.first_sent_at=None         # clock time of this entry's first order
 
     @staticmethod
     def _effective_test_symbol(symbol: str) -> str:
@@ -526,18 +546,6 @@ class AutoEntryWorkflow:
                            symbol: str) -> None:
         if not pos.ticket or pos.ticket in {"0","-"}:
             raise RecoveryRequired("找不到可靠的成交持倉識別碼。")
-        def canonical_symbol(raw: str) -> str:
-            s=str(raw).strip().upper()
-            # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
-            if s=="GOLD" or s=="XAUUSD" or (
-                s.startswith("XAUUSD") and s[6:7] in (".","+","-")
-            ):
-                return "XAUUSD"
-            index=index_product(s)
-            if index is not None:
-                # NAS100 / USTEC / US100 (+ broker suffix) are one index.
-                return index.code
-            return s
         problems=[]
         if pos.platform != platform:
             problems.append(f"平台 {pos.platform}（應為 {platform}）")
@@ -545,7 +553,7 @@ class AutoEntryWorkflow:
             problems.append(f"帳號 {pos.account_id}（應為 {account.account_id}）")
         if pos.direction != direction:
             problems.append(f"方向 {pos.direction}（應為 {direction}）")
-        if canonical_symbol(pos.symbol)!=canonical_symbol(symbol):
+        if not same_symbol(pos.symbol,symbol):
             problems.append(f"商品 {pos.symbol}（應為 {symbol}）")
         if pos.volume != volume:
             problems.append(f"手數 {pos.volume}（應為 {volume}）")
@@ -586,6 +594,35 @@ class AutoEntryWorkflow:
             "retry_authorized", "confirmed_internal","confirmed_external",
             "both_confirmed",
         }
+
+    def _confirm_leg_left_alone(
+        self, platform: str, role: str, direction: str, volume: Decimal,
+        baseline: tuple[Position, ...], account: DemoAccount, symbol: str, key: str,
+    ) -> None:
+        """The other order was not sent: is this one filled? READ-ONLY.
+
+        Its ticket goes in the journal, so the receipt can offer 平掉／補進 and
+        交易紀錄 gets its row. Never hides why the entry stopped.
+        """
+        try:
+            try:
+                pos=timed_call(
+                    "成交持倉回讀",self.port.confirm_new_position,
+                    platform,role,baseline,direction,volume,account.account_id,
+                    platform=platform,role=role,
+                )
+                self._validate_position(pos,platform,direction,volume,account,symbol)
+                self.journal.record_verified_leg(key,role,pos)
+            except Exception:
+                pos=self._visual_second_chance(
+                    platform,role,baseline,direction,volume,account,symbol,key
+                )
+            self.log(
+                f"{role} {platform} 已送單、另一邊沒有送出："
+                +(f"讀到成交 {pos.ticket}。" if pos is not None else "還讀不到成交。")
+            )
+        except Exception as exc:
+            self.log(f"{role} {platform} 已送單、另一邊沒有送出，成交讀取失敗：{exc}")
 
     @timed_operation("成交結果補讀")
     def _visual_second_chance(
@@ -1491,6 +1528,7 @@ class AutoEntryWorkflow:
             f"場內表單 {internal_form_ms:.0f}ms；"
             "已準備送單。最後送出前仍會各做一次最新唯讀核對。"
         )
+        self.first_sent_at=time.time()
         try:
             if fast_pair:
                 # Explicitly opted-in rapid hedge: BOTH dialogs
@@ -1525,6 +1563,17 @@ class AutoEntryWorkflow:
                             self.port.submit_once,plat,role,direction,lot,key,
                             platform=plat,role=role,
                         )
+                    except Exception:
+                        if role=="external":
+                            # Stopped between the two orders (something over
+                            # the second button): 場內 may be alone.
+                            self._confirm_leg_left_alone(
+                                internal_platform,"internal",
+                                instruction.internal_direction,
+                                instruction.internal.lot,before_i,account_i,
+                                execution_symbol,key,
+                            )
+                        raise
                     finally:
                         record_submit_timings(self.port,plat,role)
                 if len(dispatch_start)==2:

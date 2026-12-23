@@ -283,13 +283,14 @@ class MobileNotifications(QObject):
         self._dispatch(now)
         return dict(queued=True, cooldown=10)
 
-    def notify_all(self, title, body, kind='trade', ttl=600):
-        """One message to every subscribed phone (e.g. a position ended)."""
+    def notify_all(self, title, body, kind='trade', ttl=600, tag=''):
+        """One message to every subscribed phone (e.g. a position ended).
+        The same ``tag`` again takes the place of the earlier one."""
         if not self.enabled or not self.origin.startswith('https://'):
             return False
         now = time.time()
         identity = kind+'-'+uuid4().hex
-        payload = json.dumps(dict(title=NOTIFICATION_TITLE, body=(title+'\n'+body)[:300], tag=identity,
+        payload = json.dumps(dict(title=NOTIFICATION_TITLE, body=(title+'\n'+body)[:300], tag=tag or identity,
                                   kind=kind, expires=now+ttl), ensure_ascii=False)
         with self.store.db:
             self.store.db.execute('''INSERT OR IGNORE INTO push_deliveries
@@ -466,6 +467,8 @@ class MobileNotifications(QObject):
                 timing = self.store.db.execute('SELECT created,started,attempts FROM push_deliveries WHERE device=? AND event=?',
                                                (device,event)).fetchone()
                 self._diagnostic(kind, status, code, timing)
+        # Queued while this batch was on its way: now, not at the next poll.
+        self._dispatch(time.time())
 
     def _diagnostic(self, kind, status, code, timing=None):
         path = self.db_path.parent / 'diagnostics' / 'mobile-notifications.json'

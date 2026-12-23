@@ -94,7 +94,8 @@ class SidebarRestoreTests(unittest.TestCase):
             return SimpleNamespace(ticket='1')
         def verify_reenter(*args, **kwargs):
             self.assertEqual(active_test_symbol_override(), '')
-            return SimpleNamespace(ticket='1'), SimpleNamespace(ticket='2')
+            return (SimpleNamespace(ticket='1', entry_price=1, direction='BUY'),
+                    SimpleNamespace(ticket='2', entry_price=1, direction='SELL'))
         flow.run_single_leg_close_test.side_effect = verify_close
         flow.run_single_leg_test.side_effect = verify_reenter
         with patch.dict(os.environ, {'TRADING_HELPER_TEST_SYMBOL_OVERRIDE': '',

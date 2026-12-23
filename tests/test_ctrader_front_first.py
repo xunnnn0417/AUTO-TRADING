@@ -215,10 +215,11 @@ class CloseFrontFirstTests(unittest.TestCase):
         original_find = close_both.find_ctrader_confirmation
         close_both.find_ctrader_confirmation = lambda *_a: None
         self.addCleanup(setattr, close_both, "find_ctrader_confirmation", original_find)
-        close_both.close_ctrader(controller, main, {}, lambda: [], lambda _w: 1, abort,
-                                 lambda *_xy: order.append("click"),
-                                 verify_account=lambda _w: order.append("verify"),
-                                 focus_first=focus_first)
+        with self.assertRaises(close_both.AutomationError):    # no question came, still 「Close 1」
+            close_both.close_ctrader(controller, main, {}, lambda: [], lambda _w: 1, abort,
+                                     lambda *_xy: order.append("click"),
+                                     verify_account=lambda _w: order.append("verify"),
+                                     focus_first=focus_first)
         return order
 
     def test_old_order_without_recent_position(self):

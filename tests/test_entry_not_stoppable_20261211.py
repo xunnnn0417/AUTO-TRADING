@@ -130,7 +130,14 @@ class KeyAndMouseTests(unittest.TestCase):
 class ScreenTests(unittest.TestCase):
     setUpClass = classmethod(ui.CompactFollowUpControlsTests.setUpClass.__func__)
     setUp = ui.CompactFollowUpControlsTests.setUp
-    tearDown = ui.CompactFollowUpControlsTests.tearDown
+
+    def tearDown(self):
+        # A result window left open stops the next file's phone tests, which
+        # run in the same program on GitHub (2026-12-23).
+        for widget in QApplication.topLevelWidgets():
+            if widget is not self.w and widget.isVisible() and hasattr(widget, "reject"):
+                widget.reject()
+        ui.CompactFollowUpControlsTests.tearDown(self)
 
     def test_the_hint_says_so_and_the_next_operation_starts_with_the_usual_one(self):
         w = self.w

@@ -65,7 +65,8 @@ class AppWiringTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.history = CloseHistory(Path(folder.name) / "history.json")
-        self.app = NS(close_history=self.history, log=lambda _text: None)
+        self.app = NS(close_history=self.history, log=lambda _text: None,
+                      _remember_internal_targets=lambda *_a: None)
 
     def test_two_sided_entry_records_its_spread(self):
         from trading_helper.gui import TradingHelperApp as MainWindow

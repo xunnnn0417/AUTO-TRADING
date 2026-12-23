@@ -65,9 +65,9 @@ class ContractMathTests(unittest.TestCase):
         self.assertIsNone(platform_contract(D("0"), D("1")))
 
     def test_remembered_contract_only_for_the_same_account(self):
-        self.assertEqual(learned_contract("10@5011291", "5011291"), D("10"))
-        self.assertIsNone(learned_contract("10@5011291", "999"))
-        self.assertIsNone(learned_contract("", "5011291"))
+        self.assertEqual(learned_contract("10@5000001", "5000001"), D("10"))
+        self.assertIsNone(learned_contract("10@5000001", "999"))
+        self.assertIsNone(learned_contract("", "5000001"))
         self.assertIsNone(learned_contract("abc@1", "1"))
 
     def test_instruction_lots_for_the_platform(self):
@@ -106,7 +106,7 @@ class ContractMathTests(unittest.TestCase):
 
 
 class CTraderContractTests(unittest.TestCase):
-    def automation(self, fake, account="5011291"):
+    def automation(self, fake, account="5000001"):
         points = {k: {"id": k, "x_px": 10 + i, "y_px": 10, "window_width": 800,
                       "window_height": 600} for i, k in enumerate(KEYS)}
         self.config = {
@@ -143,7 +143,7 @@ class CTraderContractTests(unittest.TestCase):
             self.fill(automation, spx())
         self.assertEqual(caught.exception.lot, D("3.1"))
         self.assertIn("31.2 → 3.1", str(caught.exception))
-        self.assertEqual(self.contract(automation), "10@5011291")
+        self.assertEqual(self.contract(automation), "10@5000001")
         self.assertNotIn(("cTrader", "internal"), automation._last_verified_fills)
         # The GUI rebuilds the lots from the remembered contract: now it passes.
         used = with_platform_contracts(spx(), {"internal": D("10")})
@@ -159,7 +159,7 @@ class CTraderContractTests(unittest.TestCase):
         with self.assertRaises(ContractConverted) as caught:
             self.fill(automation, spx())
         self.assertEqual(caught.exception.lot, D("21"))
-        self.assertEqual(self.contract(automation), "1.5@5011291")
+        self.assertEqual(self.contract(automation), "1.5@5000001")
 
     def test_lots_too_small_still_stop(self):
         fake = FakeCTrader("1", 10)
@@ -176,7 +176,7 @@ class CTraderContractTests(unittest.TestCase):
             self.fill(automation, read("NAS100"))
         fake.percent_ok = True
         self.fill(automation, read("NAS100"))        # checked: remembered
-        self.assertEqual(self.contract(automation, "NAS100"), "1@5011291")
+        self.assertEqual(self.contract(automation, "NAS100"), "1@5000001")
         fake.percent_ok = False
         self.fill(automation, read("NAS100"))
         self.assertTrue(any("之前核對過" in x for x in self.logs))
@@ -188,7 +188,7 @@ class CTraderContractTests(unittest.TestCase):
             self.fill(automation, read("黃金"))
         gold.rows = True
         self.fill(automation, read("黃金"))
-        self.assertEqual(self.contract(automation, "GOLD"), "100@5011291")
+        self.assertEqual(self.contract(automation, "GOLD"), "100@5000001")
         lots = {v for k, v in gold.writes if k == "lot_input"}
         self.assertEqual(len(lots), 1)                # gold lots never change
         gold.rows = False
@@ -221,14 +221,14 @@ class Mt5ContractTests(unittest.TestCase):
 
     def check(self, item, side, *, spec=None, error=None, learned=""):
         logs = []
-        profile = {"account_number": {"external": "7344549"}}
+        profile = {"account_number": {"external": "7000002"}}
         automation = PlatformAutomation({"platforms": {"MT5": profile},
                                          "sheet": {"spreadsheet_url": "u"}},
                                         MagicMock(), MagicMock(), logs.append,
                                         profile_name="Alpha")
         if learned:
             automation.learn_ctrader("contract", "MT5", "external", item.symbol, learned)
-        main = WindowInfo(5, "7344549 - Bybit-Live: Hedge", 0, 0, 800, 600)
+        main = WindowInfo(5, "7000002 - Bybit-Live: Hedge", 0, 0, 800, 600)
         order = WindowInfo(6, "Order: SP500, S&P", 0, 0, 400, 300)
         reader = MagicMock(return_value=spec, side_effect=error)
         with patch.object(mt5ro, "terminal_path_for_window", return_value=self.terminal), \
@@ -253,7 +253,7 @@ class Mt5ContractTests(unittest.TestCase):
         item = self.item()
         _, automation = self.check(item, item.external, spec=self.spec())
         self.assertEqual(automation.learned_ctrader("contract", "MT5", "external", "SPX500"),
-                         "1@7344549")
+                         "1@7000002")
 
     def test_ten_times_contract_converts(self):
         item = self.item()
@@ -265,7 +265,7 @@ class Mt5ContractTests(unittest.TestCase):
         item = self.item()
         with self.assertRaisesRegex(AutomationError, "第一次一定要核對.*未送單"):
             self.check(item, item.external, error=AutomationError("MT5 唯讀終端無法連線"))
-        logs, _ = self.check(item, item.external, learned="1@7344549",
+        logs, _ = self.check(item, item.external, learned="1@7000002",
                              error=AutomationError("MT5 唯讀終端無法連線"))
         self.assertIn("之前核對過", logs[-1])
 

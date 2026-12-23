@@ -170,6 +170,8 @@ class CloseInventory:
                 return
         except Exception:return
         self.cache.remember(name, payload['config'], payload['day'], payload['result'])
+        from .half_entry import seen_by_list
+        seen_by_list(app, name, payload['config'], payload['result'])
         box = getattr(app, '_close_selection_dialog', None)
         if box is not None and box.isVisible() and not box._close_cancel.is_set():
             from .close_selection import apply_selection

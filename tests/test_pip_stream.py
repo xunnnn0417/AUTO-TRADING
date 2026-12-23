@@ -49,22 +49,41 @@ class PipStreamTests(unittest.TestCase):
         """A player that slept must see the same live stream moving on, not
         one restarted from segment 0 at time 0 (frozen / black PiP)."""
         stream = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        value = lambda command, name: command[command.index(name) + 1]
         with patch("trading_helper.pip_stream.subprocess.Popen") as popen,              patch("trading_helper.pip_stream.threading.Thread"):
             popen.return_value.poll.return_value = None
             stream.start()
             first = popen.call_args[0][0]
-            Path(stream.dir, "seg00041.ts").write_bytes(b"")
-            Path(stream.dir, "seg00042.ts").write_bytes(b"")
+            number = int(value(first, "-start_number"))
+            Path(stream.dir, f"seg{number + 41:05d}.ts").write_bytes(b"")
+            Path(stream.dir, f"seg{number + 42:05d}.ts").write_bytes(b"")
             stream._started -= 30
             stream.stop()
             stream.start()
             second = popen.call_args[0][0]
             stream.stop()
-        value = lambda command, name: command[command.index(name) + 1]
-        self.assertEqual(value(first, "-start_number"), "0")
-        self.assertEqual(value(second, "-start_number"), "43")
-        self.assertGreaterEqual(float(value(second, "-output_ts_offset")), 31.0)
+        self.assertEqual(value(second, "-start_number"), str(number + 43))
+        self.assertGreaterEqual(float(value(second, "-output_ts_offset")),
+                                float(value(first, "-output_ts_offset")) + 31.0)
         self.assertTrue(SEGMENT.fullmatch("seg123456.ts"))   # past 99999 segments too
+
+    def test_after_a_lab_restart_numbers_and_time_go_on_past_the_old_stream(self):
+        """A new LAB (same stream address) starts from the wall clock: past
+        everything the old one wrote, never back to segment 0 (2026-12-14)."""
+        with patch("trading_helper.pip_stream.time.time", return_value=1_765_700_000.0):
+            old = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        written = old.sequence + 600            # ran ten minutes: at most one segment a second
+        with patch("trading_helper.pip_stream.time.time", return_value=1_765_700_000.0 + 601):
+            new = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        self.assertGreater(new.sequence, written)
+        self.assertGreaterEqual(new.offset, old.offset + 600)
+        self.assertLess(new.offset, 36000)
+        self.assertTrue(SEGMENT.fullmatch(f"seg{new.sequence:05d}.ts"))
+
+    def test_the_playlist_leaves_the_phone_room_to_stay_behind_the_newest_picture(self):
+        from trading_helper import pip_stream
+        self.assertGreaterEqual(pip_stream.LIST_SEGMENTS, 6)
+        self.assertIn("var PIP_BEHIND=4,PIP_LAG=6;", JS)
 
     def test_closing_pip_clears_the_lock_screen_line_and_unloads_the_video(self):
         self.assertIn("function pipRelease(v)", JS)
@@ -92,8 +111,30 @@ class PipStreamTests(unittest.TestCase):
             self.assertTrue(stream.read(stream.token, segment))
         finally:
             folder = stream.dir
-            stream.stop()
+            began = time.monotonic()
+            proc = stream.proc
+            stream.stop()                       # LAB's window is not held up
+            took = time.monotonic() - began
+        self.assertLess(took, 0.5)
+        self.assertIsNotNone(proc.poll())       # no ffmpeg left behind
         self.assertFalse(os.path.exists(folder))
+
+
+class PipStreamNeverHoldsLabTests(unittest.TestCase):
+    def test_the_first_playlist_request_does_not_wait(self):
+        stream = PipStream(lambda: b"x", ffmpeg="ffmpeg")
+        with patch("trading_helper.pip_stream.subprocess.Popen") as popen,\
+                patch("trading_helper.pip_stream.threading.Thread"):
+            popen.return_value.poll.return_value = None
+            began = time.monotonic()
+            self.assertIsNone(stream.read(stream.token, "live.m3u8"))
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertTrue(stream.starting(stream.token, "live.m3u8"))
+            self.assertFalse(stream.starting("0" * 32, "live.m3u8"))
+            self.assertFalse(stream.starting(stream.token, "seg00001.ts"))
+            stream._started -= 4
+            self.assertFalse(stream.starting(stream.token, "live.m3u8"))
+            stream.stop()
 
 
 class PipStreamRouteTests(unittest.TestCase):
@@ -119,6 +160,9 @@ class PipStreamRouteTests(unittest.TestCase):
         class Fake:
             def read(self, token, name):
                 return b"#EXTM3U" if token == "a" * 32 else None
+
+            def starting(self, token, name):
+                return False
         self.server.pip_stream = Fake()
         status, headers, body = self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")
         self.assertEqual((status, body), (200, b"#EXTM3U"))
@@ -126,6 +170,45 @@ class PipStreamRouteTests(unittest.TestCase):
         self.assertIn("media-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(self.http(path="/pip/live/" + "b" * 32 + "/live.m3u8")[0], 404)
         self.assertEqual(self.http(path="/pip/live/" + "a" * 32 + "/x.ts")[0], 404)
+
+    def test_a_stream_still_starting_answers_as_soon_as_it_is_there(self):
+        asked = []
+        class Fake:
+            def read(self, token, name):
+                asked.append(name)
+                return b"#EXTM3U" if len(asked) > 3 else None
+
+            def starting(self, token, name):
+                return True
+        self.server.pip_stream = Fake()
+        status, _headers, body = self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")
+        self.assertEqual((status, body, len(asked)), (200, b"#EXTM3U", 4))
+
+    def test_an_ffmpeg_that_ends_at_once_is_started_once_per_request(self):
+        starts = []
+        class Fake:
+            running = False
+            def read(self, token, name):
+                starts.append(name)
+                self.running = len(starts) == 1     # alive for the first look only
+                return None
+
+            def starting(self, token, name):
+                was, self.running = self.running, False
+                return was
+        self.server.pip_stream = Fake()
+        self.assertEqual(self.http(path="/pip/live/" + "a" * 32 + "/live.m3u8")[0], 404)
+        self.assertEqual(len(starts), 1)
+
+    def test_long_segment_names_reach_the_stream(self):
+        """Segment numbers come from the wall clock now (up to 9 digits)."""
+        class Fake:
+            def read(self, token, name):
+                return b"ts" if name == "seg530850000.ts" else None
+        self.server.pip_stream = Fake()
+        status, headers, body = self.http(path="/pip/live/" + "a" * 32 + "/seg530850000.ts")
+        self.assertEqual((status, body), (200, b"ts"))
+        self.assertEqual(headers["Content-Type"], "video/mp2t")
 
 
 if __name__ == "__main__":

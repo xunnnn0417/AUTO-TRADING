@@ -189,6 +189,7 @@ class FillHookTests(unittest.TestCase):
         shown, started = [], []
         over = gold("0.70")
         fake = SimpleNamespace(
+            _random_lines_ready=lambda *_a: True,
             _margin_check_for_fill=lambda roles: over,
             _show_margin_notice=lambda *a: shown.append(a),
             _start=lambda *a, **k: started.append(a),
@@ -241,6 +242,7 @@ class WaitUntilReadyTests(unittest.TestCase):
             log=logs.append, MARGIN_WAIT_SECONDS=2.0,
             auto_entry_on_fill_both=SimpleNamespace(isChecked=lambda: False),
             _after_close_user_action=lambda: None,
+            _random_lines_ready=lambda *_a: True,
             _with_margin_reminder=lambda task, check: task,
             _fill_both_task=lambda *a, **k: None)
         fake._start_fill_worker = lambda roles, platforms, **k: gui.TradingHelperApp._start_fill_worker(

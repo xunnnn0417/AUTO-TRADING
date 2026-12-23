@@ -186,7 +186,7 @@ class CloseLifecycleMixin:
         return not (card and card.get('next_sl_status') in ('error','waiting','unavailable')
                     and self._auto_adjust_on())
 
-    def _register_manual_closes(self,text,rest=False):
+    def _register_manual_closes(self,text,rest=False,reason='手動平倉'):
         from .close_both import close_result_status
         by_profile={}
         for line in text.splitlines():
@@ -212,7 +212,7 @@ class CloseLifecycleMixin:
                           outcome='closed',balance='',tp='',sl='',close_id=entry or str(time.time_ns()),
                           observed_at=time.time())
             card.update(manual_operation=True,manual_closed_sides=tuple(closed),balance_verified=False,
-                        balance_recovery_pending=True,close_reason='休市前平倉' if rest else '手動平倉',
+                        balance_recovery_pending=True,close_reason='休市前平倉' if rest else reason,
                         followup_context=self._close_followup_context(name))
             card['counter_side']=self._close_counter_side(name)
             self._take_pending_close_pnl(name,card)

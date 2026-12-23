@@ -109,6 +109,11 @@ class RestReminderWorkspaceTests(unittest.TestCase):
         cls.qtapp = QApplication.instance() or QApplication([])
 
     def test_save_persists_and_main_sidebar_share_local_rows_without_network(self):
+        # 固定沒有假日／季度到期列：真實日期靠近聖誕節、期貨到期時，結果才不會變。
+        for name in ('holiday_events', 'index_expiry_events'):
+            rows = patch(f'trading_helper.calendar_events.{name}', return_value=[])
+            rows.start()
+            self.addCleanup(rows.stop)
         with patch('trading_helper.calendar_events.EconomicCalendar.refresh'):
             self.w.switch_workspace('消息')
             self.w.toggle_side_panel(True)

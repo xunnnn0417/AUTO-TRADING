@@ -55,6 +55,21 @@ class CloseCTraderTests(unittest.TestCase):
         self.assertIn("已平倉", text)
 
 
+    def test_the_question_is_lifted_above_the_held_main_window_before_yes(self):
+        """The main window really stays above everything since 2026-12-22: a
+        question not tied to it would sit below, and Yes would miss it."""
+        order = []
+        states = iter([((100, 100, 200, 120), "Close 2"),
+                       ((100, 100, 200, 120), "Close 2"), (None, "Nothing to close")])
+        with patch.object(close_both, "ctrader_close_all_state", side_effect=lambda w: next(states)), \
+             patch.object(close_both, "find_ctrader_confirmation",
+                          return_value={"yes": (300, 300, 340, 320), "cancel": None, "window": 77}), \
+             patch.object(close_both, "hold_on_top", side_effect=lambda handle: order.append(("lift", handle))), \
+             patch.object(close_both.time, "sleep"):
+            close_both.close_ctrader(Mock(), "main", {}, list, lambda h: 1, Abort(),
+                                     lambda x, y: order.append((x, y)))
+        self.assertEqual(order, [(150, 110), ("lift", 77), (320, 310)])
+
     def test_countdown_waits_before_the_final_yes_only(self):
         clicks, order = [], []
         states = iter([((100, 100, 200, 120), "Close 2"),
@@ -232,10 +247,11 @@ class CloseBothConfirmationTests(unittest.TestCase):
                  patch.object(w, "_balance_after_close_both"):
                 w._show_close_both_result("場內 cTrader：已平倉，畫面顯示沒有持倉。")
                 QApplication.processEvents()   # the balance read after it stays patched
+                w._send_close_push()           # (told with the balance, or after 28 s)
             info.assert_not_called()
             push.assert_called_once()
             self.assertEqual(push.call_args.args[0], title)
-            self.assertIn('畫面顯示沒有持倉',push.call_args.args[1])
+            self.assertIn('場內已平倉',push.call_args.args[1])
             self.assertIn(title,w.balance_same_note['text'])
             self.assertTrue(w._entry_success_toast.isVisible())
 

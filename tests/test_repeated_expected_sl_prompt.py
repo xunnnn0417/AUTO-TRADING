@@ -198,3 +198,25 @@ class WidenedSlWarningTests(unittest.TestCase):
         with patch("trading_helper.gui.QMessageBox.question", return_value=QMessageBox.No):
             TradingHelperApp._show_expected_sl_warning(ui)
         self.assertEqual((field.text(), clicks), ("", []))
+
+    def test_too_far_from_the_original_offers_a_new_draw(self):
+        # 試算表改過：原始 −7.6，預期還是舊的 −11.15 → 重新隨機。
+        ui, field, clicks = self._ui()
+        ui._expected_sl_warning_values = lambda: (Decimal("-7.6"), Decimal("-11.15"))
+        with patch("trading_helper.gui.choose_widened_sl", return_value=Decimal("-9.32")), \
+             patch("trading_helper.gui.QMessageBox.question", return_value=QMessageBox.Yes) as prompt:
+            TradingHelperApp._show_expected_sl_warning(ui)
+        self.assertEqual(prompt.call_args.args[1], "確認預期止損")
+        self.assertEqual(prompt.call_args.args[2],
+                         "原始 SL：-7.6；預期 SL：-11.15。\n"
+                         "預期比原始遠了 3.55 點，超過 2.5 點的範圍；可能是試算表改過，預期止損還沒跟著改。\n\n"
+                         "建議重新隨機，改為 -9.32 點（-7.60～-10.10 之間）。")
+        self.assertEqual(prompt.call_args.kwargs["yes_text"], "改為 -9.32 並更新")
+        self.assertEqual((field.text(), clicks), ("-9.32", [1]))
+
+    def test_too_far_rule_follows_the_index_point_multiplier(self):
+        far = TradingHelperApp._expected_sl_too_far
+        self.assertTrue(far(Decimal("-7.6"), Decimal("-10.11")))
+        self.assertFalse(far(Decimal("-7.6"), Decimal("-10.10")))
+        self.assertFalse(far(Decimal("-76"), Decimal("-100"), scale=Decimal("10")))   # 25 點 range
+        self.assertTrue(far(Decimal("-76"), Decimal("-101.5"), scale=Decimal("10")))

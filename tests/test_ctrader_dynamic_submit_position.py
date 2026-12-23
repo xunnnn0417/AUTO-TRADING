@@ -8,16 +8,32 @@ from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.windows import AutomationError, WindowInfo
 
 
+NEW_ID="Button_PlaceOrder_AId"                    # cTrader 5.12.11
+NEW_PARENTS=("Button_PlaceOrder_AId","PropertySectionView_AId")
+
+
+def panel(tab="AspSymbolMarketTab_AId", form=True):
+    """Children of the Place order panel: 4 order-type tabs (one selected)
+    and the market-order form, as read from cTrader 5.12.11."""
+    kid=lambda aid,selected=False,visible=True: SimpleNamespace(
+        element_info=SimpleNamespace(automation_id=aid),
+        is_selected=lambda: selected, is_visible=lambda: visible)
+    tabs=[kid(t,t==tab) for t in ("AspSymbolMarketTab_AId","AspSymbolLimitTab_AId",
+                                 "AspSymbolStopTab_AId","AspSymbolStopLimitTab_AId")]
+    return tabs+([kid("AspNewMarketOrderControl_AId")] if form else [])+[kid("Button_PlaceOrder_AId")]
+
+
 class FakeNativeButton:
-    def __init__(self, rect=(1471, 720, 1867, 743), parents=None):
+    def __init__(self, rect=(1471, 720, 1867, 743), parents=None, aid=None, kids=None):
         self.element_info=SimpleNamespace(
             control_type="Button",
-            automation_id=(
+            automation_id=aid or (
                 "Orders_Create_MarketOrderPlaceButtonControl__Button_"
                 "NewOrdersWindowPlaceOrder_AId"
             )
         )
         self.rect=rect
+        self.kids=panel() if kids is None else kids
         self.parents=parents or (
             "AspPlaceOrderButton_AId", "PropertySectionView_AId"
         )
@@ -36,6 +52,7 @@ class FakeNativeButton:
         ))
         self.level+=1
         p.parent=lambda: self.parent()
+        p.children=lambda: list(self.kids)
         return p
 
 
@@ -127,6 +144,52 @@ class DynamicCTraderPlaceOrderTests(unittest.TestCase):
         self.assertIn(
             "deadline_expired",self.port.submit_phase_timings["internal"]
         )
+
+    def test_ctrader_5_12_11_place_order_clicks(self):
+        # 2026-12-21: cTrader 5.12.11 renamed the button; entries stopped.
+        self.buttons=[FakeNativeButton(aid=NEW_ID,parents=NEW_PARENTS)]
+        self.submit()
+        self.automation.windows.click.assert_called_once()
+
+    def test_new_and_old_names_never_mix(self):
+        old_aid=FakeNativeButton().element_info.automation_id
+        for aid,parents in ((NEW_ID,("AspPlaceOrderButton_AId","PropertySectionView_AId")),
+                            (old_aid,NEW_PARENTS),
+                            (NEW_ID,("Button_PlaceOrder_AId","SomethingElse"))):
+            with self.subTest(aid=aid,parents=parents):
+                self.buttons=[FakeNativeButton(aid=aid,parents=parents)]
+                with self.assertRaisesRegex(AutomationError,"下單面板"):
+                    self.submit()
+        self.automation.windows.click.assert_not_called()
+
+    def test_new_button_needs_the_market_tab(self):
+        # Limit / Stop tab selected, or no market form: never clicked.
+        for kids in (panel("AspSymbolLimitTab_AId"), panel("AspSymbolStopTab_AId"),
+                     panel("AspSymbolStopLimitTab_AId"), panel(form=False), []):
+            with self.subTest(kids=len(kids)):
+                self.buttons=[FakeNativeButton(aid=NEW_ID,parents=NEW_PARENTS,kids=kids)]
+                with self.assertRaisesRegex(AutomationError,"市價單"):
+                    self.submit()
+        self.automation.windows.click.assert_not_called()
+
+    def test_old_button_path_does_not_read_the_tabs(self):
+        # The old id named the market button itself: unchanged behavior.
+        self.buttons=[FakeNativeButton(kids=[])]
+        self.submit()
+        self.automation.windows.click.assert_called_once()
+
+    def test_old_and_new_button_together_never_clicks(self):
+        self.buttons=[FakeNativeButton(),FakeNativeButton(aid=NEW_ID,parents=NEW_PARENTS)]
+        with self.assertRaisesRegex(AutomationError,"唯一"):
+            self.submit()
+        self.automation.windows.click.assert_not_called()
+
+    def test_inventory_asks_for_both_button_names(self):
+        from trading_helper.uia_inventory import PLACE_ORDER_ID
+        with patch("trading_helper.demo_broker_port.fresh_controls",return_value=[]) as query, \
+             patch("pywinauto.Desktop"):
+            self.port._fresh_form_controls(self.win)
+        self.assertEqual(set(query.call_args.kwargs["button_ids"]),{PLACE_ORDER_ID,NEW_ID})
 
     def test_multiple_buttons_never_clicks(self):
         self.buttons=[FakeNativeButton(),FakeNativeButton()]

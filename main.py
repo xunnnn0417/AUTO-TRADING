@@ -163,6 +163,9 @@ def main() -> None:
         qt.setWindowIcon(QIcon(str(APP_ICON)))
     mutex, is_first = acquire_single_instance()
     if not is_first:
+        # This copy must not look like a running LAB while its message is open.
+        if mutex:
+            ctypes.windll.kernel32.CloseHandle(mutex)
         if not focus_running_instance():
             QMessageBox.warning(
                 None,
@@ -176,6 +179,10 @@ def main() -> None:
     # parentless popup closed while the main window was hidden for an
     # operation (e.g. a sidebar fill) silently quit the whole app.
     qt.setQuitOnLastWindowClosed(False)
+    # Before qt.quit: how LAB ended is written down for the guard, which opens
+    # LAB again when it disappears while a position is held.
+    from trading_helper import lab_guard
+    lab_guard.watch(app)
     app.main_window_closed.connect(qt.quit)
     show_main_window(app)
     QTimer.singleShot(100, app.initialize_side_panel)

@@ -90,7 +90,8 @@ class IncidentChoiceTests(unittest.TestCase):
                 observed=[]
                 def dismiss_warning():
                     box=next(w for w in self.app.topLevelWidgets()
-                             if isinstance(w,gui.ThemedMessageBox) and w.isVisible())
+                             if isinstance(w,gui.ThemedMessageBox) and w.isVisible()
+                             and w.parentWidget() is dialog)   # not one an earlier test left open
                     observed.append((box.parentWidget(),box.windowFlags(),box.windowModality()))
                     box._buttons[0].click()
                 QTimer.singleShot(0,dismiss_warning)
@@ -110,6 +111,7 @@ class IncidentChoiceTests(unittest.TestCase):
             auto_sync_sl_tp_after_entry=SimpleNamespace(isChecked=lambda:True),
             auto_fast_pair=MagicMock(), _start=MagicMock(), _fill_both_task=MagicMock(),
             _after_close_user_action=MagicMock(),
+            _random_lines_ready=lambda *_a: True,
             _margin_check_for_fill=lambda roles: None,
             _with_margin_reminder=lambda task, check: task)
         gui.TradingHelperApp._start_fill_worker(fake,("internal","external"),

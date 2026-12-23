@@ -25,6 +25,7 @@ from .windows import (
     AutomationError,
     CalibrationMismatchError,
     EmergencyController,
+    EmergencyStopped,
     WindowController,
 )
 
@@ -1596,8 +1597,16 @@ class PlatformAutomation:
         internal_platform: str,
         external_platform: str,
         entry_price_override: Decimal | None = None,
+        entered_internal: dict | None = None,
+        remember_internal: Callable[[dict], None] | None = None,
+        internal_left: Callable[[str], None] | None = None,
     ) -> dict[str, str] | None:
+        """entered_internal: the 場內 SL/TP points LAB last set for this
+        position and which position it is. remember_internal gets that record
+        whenever it changes; internal_left is told when 場內 does not have the
+        program's values and LAB cannot know why."""
         self.emergency.guard()
+        self._internal_position_read = None
         entry_price = (
             entry_price_override
             if entry_price_override is not None
@@ -1607,6 +1616,87 @@ class PlatformAutomation:
                 platform=internal_platform, role="internal",
             )
         )
+        # The program's values (e.g. 每日獲利/虧損) changed since 場內 was last
+        # set: 場內 gets the new SL/TP first, then 場外 as always.
+        # Anything else leaves 場內 alone (使用者 2026-12-18).
+        internal_set = bool(
+            entered_internal and internal_targets_changed(instruction, entered_internal)
+            and self._update_internal_sl_tp(
+                instruction, internal_platform, entered_internal, remember_internal))
+        try:
+            result = self._modify_external_sl_tp(instruction, external_platform, entry_price)
+        except AutomationError as exc:
+            if internal_set:
+                note = "場內 SL/TP 已經是新的，場外還沒改好；請再按一次同步。"
+                self.log(note)
+                exc.args = (f"{note}\n原因：{exc}",)
+            raise
+        if result is None and not internal_set:
+            if entry_price_override is not None and internal_left is not None:
+                if not self._read_internal_after_typed_price(
+                        internal_platform, entered_internal, entry_price, internal_left):
+                    return result
+            self._note_internal_position(
+                instruction, entered_internal, remember_internal, internal_left)
+        return result
+
+    def _read_internal_after_typed_price(self, internal_platform, entered, price, left) -> bool:
+        """同步 with a typed 進場價 never read 場內. 場外 is done: look at 場內
+        once (read only), so an unknown position is recorded or told too.
+        False when there is nothing more to compare."""
+        if self._internal_position_read is not None:
+            return True
+        if entered and str(entered.get("entry") or "") and _same_number(entered["entry"], price):
+            return False        # the recorded position, values unchanged
+        from .demo_broker_port import DemoUiBrokerPort
+        try:
+            positions = timed_call(
+                "讀取場內持倉", DemoUiBrokerPort(self, self.log).snapshot_positions,
+                internal_platform, "internal", platform=internal_platform, role="internal")
+        except EmergencyStopped:
+            raise
+        except Exception as exc:  # 場外 is already right: never report it as failed
+            self.log(f"場內持倉沒有讀到：{exc}")
+            positions = None
+        if positions is not None and len(positions) == 1:
+            self._internal_position_read = positions[0]
+            return True
+        count = "沒有讀到場內持倉" if not positions else f"場內有 {len(positions)} 筆持倉"
+        message = f"這次只改了場外；{count}，不知道場內 SL/TP 對不對，請到場內平台核對。"
+        self.log(message)
+        left(message)
+        return False
+
+    def _note_internal_position(self, instruction, entered, remember, left) -> None:
+        """場外 is done and 場內 was not touched. A position LAB has no record
+        of (ordered by hand): from here on its program values are known, so a
+        later change reaches 場內 too - only when 場內 really has them now."""
+        position = getattr(self, "_internal_position_read", None)
+        if position is None or is_entered_position(position, entered):
+            return
+        sl, tp = instruction.estimated_prices(
+            instruction.internal_direction, instruction.internal, position.entry_price)
+        # A market fill moves a little from the price the form was filled with.
+        near = all(
+            actual is not None and abs(actual - wanted) <= abs(points) * Decimal("0.03")
+            for actual, wanted, points in (
+                (position.sl, sl, instruction.internal.sl_points),
+                (position.tp, tp, instruction.internal.tp_points)))
+        if near:
+            if remember is not None:
+                remember(internal_record(instruction, position))
+            return
+        message = (
+            "這次只改了場外；場內 SL/TP 跟程式數值不同，請到場內平台核對。\n"
+            f"場內目前 SL {_plain_or_none(position.sl)}／TP {_plain_or_none(position.tp)}，"
+            f"程式 SL {instruction.format_price(sl)}／TP {instruction.format_price(tp)}")
+        self.log(message.replace("\n", " "))
+        if left is not None:
+            left(message)
+
+    def _modify_external_sl_tp(
+        self, instruction: TradeInstruction, external_platform: str, entry_price: Decimal,
+    ) -> dict[str, str] | None:
         sl_price, tp_price = instruction.estimated_prices(
             instruction.external_direction,
             instruction.external,
@@ -2040,6 +2130,70 @@ class PlatformAutomation:
             result["y"] = float(result["y"]) + row_height * row_index
         return result
 
+    def _update_internal_sl_tp(
+        self, instruction: TradeInstruction, internal_platform: str,
+        entered: dict, remember: Callable[[dict], None] | None = None,
+    ) -> bool:
+        """場內 SL/TP to the program's new values, read back, before 場外 is
+        touched. True when 場內 has them now. False (場內 left alone) when the
+        position on record is no longer there. Stops, 場外 untouched too, when
+        it cannot be sure it is that one position."""
+        from .auto_entry import same_symbol
+        from .demo_broker_port import DemoUiBrokerPort
+        port = DemoUiBrokerPort(self, self.log)
+        positions = timed_call(
+            "讀取場內持倉", port.snapshot_positions, internal_platform, "internal",
+            platform=internal_platform, role="internal",
+        )
+        if positions is None or len(positions) > 1:
+            count = "無法確認的" if positions is None else len(positions)
+            raise AutomationError(
+                f"場內 {internal_platform} 讀到 {count} 筆持倉，不是剛好一筆；"
+                "場內和場外都沒有改。"
+            )
+        if not positions or not is_entered_position(positions[0], entered):
+            self._internal_position_read = positions[0] if positions else None
+            self.log("場內現在沒有 LAB 記下的那筆持倉，場內不改；只改場外。")
+            return False
+        position = positions[0]
+        if (position.direction != instruction.internal_direction
+                or not _decimal_close(position.volume, instruction.internal.lot, Decimal("0.001"))):
+            raise AutomationError(
+                f"場內持倉（{position.direction} {_plain(position.volume)} 手）跟表上"
+                f"（{instruction.internal_direction} {_plain(instruction.internal.lot)} 手）不同；"
+                "場內和場外都沒有改。"
+            )
+        if not same_symbol(position.symbol, effective_test_symbol(instruction.symbol)):
+            raise AutomationError(
+                f"場內持倉是 {position.symbol}，表上是 {instruction.symbol}；"
+                "場內和場外都沒有改。"
+            )
+        expected = str(((self.config["platforms"].get(internal_platform) or {})
+                        .get("account_number") or {}).get("internal", "")).strip()
+        if expected and str(position.account_id) != expected:
+            raise AutomationError("場內帳號跟綁定的不同；場內和場外都沒有改。")
+        sl, tp = instruction.estimated_prices(
+            instruction.internal_direction, instruction.internal, position.entry_price)
+        shown = f"SL {instruction.format_price(sl)}／TP {instruction.format_price(tp)}"
+        done = internal_record(instruction, position)
+        if position.sl == sl and position.tp == tp:
+            self.log(f"程式數值改過，場內已經是 {shown}，不用改；接著改場外。")
+            if remember is not None:
+                remember(done)
+            return True
+        port.remember_verified_position_role(internal_platform, "internal", position)
+        if remember is not None:
+            # Stopped half-way: the next 同步 must look at 場內 again.
+            remember(dict(entered, pending=True))
+        timed_call("場內改 SL/TP", port.set_position_sl_tp, position, sl, tp,
+                   platform=internal_platform, role="internal")
+        timed_call("場內核對 SL/TP", port.verify_position_sl_tp, position, sl, tp,
+                   platform=internal_platform, role="internal")
+        if remember is not None:
+            remember(done)
+        self.log(f"程式數值改過：場內已改成 {shown} 並讀回核對；接著改場外。")
+        return True
+
     def _read_internal_entry_price(
         self,
         instruction: TradeInstruction,
@@ -2089,6 +2243,7 @@ class PlatformAutomation:
                     DemoAccount(internal_platform,expected or position.account_id,"",None,True),
                     effective_test_symbol(instruction.symbol),
                 )
+                self._internal_position_read = position
                 self.log("已從唯一匹配的場內持倉讀取成交價，略過懸浮辨識等待。")
                 return position.entry_price
         if _is_ctrader(internal_platform):
@@ -2569,6 +2724,49 @@ def _mt5_symbol_candidates(title, symbol) -> list[str]:
         if ok and token not in found:
             found.append(token)
     return found
+
+
+def internal_targets_changed(instruction: TradeInstruction, entered: dict) -> bool:
+    """True when the program's 場內 SL/TP points differ from the ones 場內 was
+    last set to, or a change of 場內 did not finish (pending). A missing or
+    unreadable record never changes 場內."""
+    try:
+        sl, tp, fill = (Decimal(str(entered[key])) for key in ("sl", "tp", "entry"))
+    except (KeyError, TypeError, InvalidOperation):
+        return False
+    if not fill.is_finite():
+        return False
+    return bool(entered.get("pending")) or (
+        instruction.internal.sl_points, instruction.internal.tp_points) != (sl, tp)
+
+
+def is_entered_position(position, entered) -> bool:
+    """Is this the position on record? Same fill price, and the same ticket
+    when the record has one (records before 2026-12-21 do not)."""
+    try:
+        if Decimal(str(entered["entry"])) != position.entry_price:
+            return False
+    except (KeyError, TypeError, InvalidOperation):
+        return False
+    ticket = str(entered.get("ticket") or "").strip()
+    return not ticket or ticket == str(position.ticket)
+
+
+def internal_record(instruction: TradeInstruction, position) -> dict:
+    """What 場內 is set to now, for the next 同步 SL/TP."""
+    return dict(sl=str(instruction.internal.sl_points), tp=str(instruction.internal.tp_points),
+                entry=str(position.entry_price), ticket=str(position.ticket))
+
+
+def _same_number(first, second) -> bool:
+    try:
+        return Decimal(str(first)) == Decimal(str(second))
+    except InvalidOperation:
+        return False
+
+
+def _plain_or_none(value) -> str:
+    return "沒設" if value is None else _plain(value)
 
 
 def _decimal_close(

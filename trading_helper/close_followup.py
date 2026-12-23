@@ -9,7 +9,7 @@ def public_closed_card(card):
         return None
     fields = ('profile', 'ticket', 'outcome', 'side', 'balance', 'tp', 'sl',
               'internal_closed_confirmed_at', 'closure_note', 'balance_status', 'counter_side',
-              'pnl_internal', 'pnl_external')
+              'pnl_internal', 'pnl_external', 'observed_at')
     return {key: card[key] for key in fields if key in card}
 
 
