@@ -8744,6 +8744,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             pass
 
     def _check_special_days(self, now=None) -> None:
+        if now is None and QApplication.platformName() == "offscreen":
+            return      # tests give the time: on a real holiday each window would leave its box open
         now = now or datetime.now(timezone.utc)
         fresh = [(key, kind, item) for key, kind, item in self._special_day_items(now)
                  if key not in self._special_day_notified]
