@@ -1,1 +1,4 @@
 packaging>=24,<27
+# Comes in through pywinauto without a version. 1.5.0 is what the released
+# package has; since 1.5.1 (2026-12-23) the test run takes many times longer.
+comtypes==1.5.0
