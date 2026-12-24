@@ -103,6 +103,12 @@ const workerReady=('serviceWorker' in navigator&&window.isSecureContext)?navigat
 workerReady.catch(()=>{});
 function pushSupport(){const ios=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);return window.isSecureContext&&'PushManager' in window&&'Notification' in window&&(!ios||standalone());}
 function pushDisplay(enabled,hint=''){$('pushStatus').textContent=enabled?'已啟用':'未啟用';$('pushEnable').hidden=enabled;$('pushDisable').hidden=!enabled;$('pushTest').hidden=true;$('pushHint').textContent=hint;$('pushBell').classList.toggle('enabled',enabled);$('pushBell').setAttribute('aria-label','手機通知設定：'+(enabled?'已啟用':'未啟用'));}
+// Which notices reached this phone, and when (kept by /sw.js): the computer only knows that Apple / Google took them over.
+function arrivedNotices(clear){return new Promise(done=>{try{const open=indexedDB.open('notices',1);
+open.onupgradeneeded=()=>open.result.createObjectStore('seen',{autoIncrement:true});open.onerror=open.onblocked=()=>done([]);
+open.onsuccess=()=>{try{const db=open.result,work=db.transaction('seen',clear?'readwrite':'readonly'),store=work.objectStore('seen'),rows=clear?store.clear():store.getAll();
+work.oncomplete=()=>{db.close();done(rows.result||[]);};work.onerror=work.onabort=()=>{db.close();done([]);};}catch(error){done([]);}};}catch(error){done([]);}});}
+async function tellArrived(){const rows=await arrivedNotices(false);if(!rows.length)return;await pushRequest('/api/notifications/seen',{seen:rows.slice(-20)});await arrivedNotices(true);}
 async function pushRequest(path,body){const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!response.ok)throw new Error(await response.text());return response.json();}
 async function preparePush(){if(pushChecking)return;pushChecking=true;try{
  if(!pushSupport()){pushDisplay(false,'iPhone 請先加入主畫面，再從圖示開啟以啟用通知。');return;}
@@ -250,7 +256,7 @@ async function connect(){const attempt=++connectionAttempt,limit=stepLimit();cle
  if(session.status===401){lostWhy="denied";connecting=false;if(++denied>=3&&!pairingRequired){pairingRequired=true;$("pairing").hidden=false;$("passkeyLogin").hidden=!passkeySupported();}health();retryConnection();return;}if(!session.ok)throw new Error("連線失敗");
  sessionInfo=await Promise.race([session.json().catch(()=>({})),late]);}
  catch(error){if(attempt===connectionAttempt){lostWhy=error.message==="late"?"session_late":"session_failed";connecting=false;retryConnection();}return;}finally{clearTimeout(timeout);}
- if(attempt!==connectionAttempt)return;denied=0;connectingAt=Date.now();pairingRequired=false;$("pairing").hidden=true;offerPasskey(sessionInfo);preparePush();const current=new WebSocket(location.origin.replace(/^http/,"ws")+"/ws");socket=current;checkVersion();
+ if(attempt!==connectionAttempt)return;denied=0;connectingAt=Date.now();pairingRequired=false;$("pairing").hidden=true;offerPasskey(sessionInfo);preparePush();tellArrived().catch(()=>{});const current=new WebSocket(location.origin.replace(/^http/,"ws")+"/ws");socket=current;checkVersion();
  /* close() may never be reported (iPhone): then do what pressing 重新連線 does. */
  const handshake=setTimeout(()=>{if(socket===current&&!connected()){lostWhy="socket_late";current.close();setTimeout(()=>{if(socket===current&&!connected())connect();},400);}},limit);
  current.onmessage=event=>{if(socket!==current)return;const recovered=!!state&&(!socketFresh||!!probeAt);let message;try{message=JSON.parse(event.data);}catch(error){current.close();return;}
@@ -669,7 +675,12 @@ self.addEventListener('push',event=>{let data={};try{data=event.data.json();if(!
 const stale=typeof data.expires==='number'&&data.expires*1000<Date.now();
 event.waitUntil(self.registration.showNotification(String(data.title||'對沖小幫手').slice(0,80),{
 body:stale?'較早的提醒，請開啟消息查看最新狀況。':String(data.body||'').slice(0,300),
-icon:'/icon-192.png',badge:'/icon-192.png',tag:String(data.tag||'helper-news').slice(0,80),data:{page:data.kind==='trade'?'trade':'news'}}));});
+icon:'/icon-192.png',badge:'/icon-192.png',tag:String(data.tag||'helper-news').slice(0,80),data:{page:data.kind==='trade'?'trade':'news'}}).then(()=>arrived(String(data.tag||'').slice(0,80))));});
+function arrived(tag){return new Promise(done=>{try{const open=indexedDB.open('notices',1);
+open.onupgradeneeded=()=>open.result.createObjectStore('seen',{autoIncrement:true});
+open.onerror=open.onblocked=()=>done();
+open.onsuccess=()=>{try{const db=open.result,save=db.transaction('seen','readwrite');save.objectStore('seen').add({tag,at:Date.now()});
+save.oncomplete=save.onerror=save.onabort=()=>{db.close();done();};}catch(error){done();}};}catch(error){done();}});}
 self.addEventListener('notificationclick',event=>{event.notification.close();event.waitUntil((async()=>{
 const pages=await clients.matchAll({type:'window',includeUncontrolled:true});
 const page=pages.find(p=>new URL(p.url).origin===self.location.origin);

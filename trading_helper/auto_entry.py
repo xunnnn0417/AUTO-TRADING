@@ -1378,11 +1378,21 @@ class AutoEntryWorkflow:
                 "原本的重複進場紀錄已改變，請重新確認，不會送單。"
             )
         positions_started=time.perf_counter()
+        # Filling the other side left its window over cTrader, and a covered
+        # cTrader can take 2-16 s for this one read (about 1 s in front).
+        # The form check below needs it in front anyway.
+        to_front=getattr(self.port,"ctrader_to_front",None)
+        def show_ctrader(platform,role):
+            if callable(to_front):
+                to_front(platform,role)
+                self.guard()
+        show_ctrader(external_platform,"external")
         before_e=timed_call(
             "讀取交易前持倉",self.port.snapshot_positions,
             external_platform,"external",
             platform=external_platform,role="external",
         )
+        show_ctrader(internal_platform,"internal")
         before_i=timed_call(
             "讀取交易前持倉",self.port.snapshot_positions,
             internal_platform,"internal",

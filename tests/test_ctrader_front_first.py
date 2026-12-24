@@ -83,8 +83,10 @@ class RecentStoreTests(unittest.TestCase):
 
 class FillFrontFirstTests(unittest.TestCase):
     def setUp(self):
-        port_mod._RECENT_CTRADER.clear()
-        self.addCleanup(port_mod._RECENT_CTRADER.clear)
+        from trading_helper import windows as win_mod
+        for seen in (port_mod._RECENT_CTRADER, win_mod._DISPLAY_ACCOUNT_CACHE):
+            seen.clear()
+            self.addCleanup(seen.clear)
         from trading_helper.automation import PlatformAutomation
         self.calls = []
         auto = PlatformAutomation.__new__(PlatformAutomation)
@@ -108,6 +110,26 @@ class FillFrontFirstTests(unittest.TestCase):
 
     def test_nothing_known_keeps_the_old_order(self):
         self.auto._ctrader_to_front_first("cTrader", self.profile, "internal", self.window)
+        self.assertEqual(self.calls, [])
+
+    def seen_by_the_close_list(self, account, ago=0.0):
+        """The entry's first check took this and read nothing itself."""
+        from trading_helper import windows as win_mod
+        win_mod._DISPLAY_ACCOUNT_CACHE[31] = (time.monotonic() - ago, account)
+
+    def test_the_account_the_close_list_saw_counts_too(self):
+        for ago in (5, 300):
+            self.calls.clear()
+            self.seen_by_the_close_list("123456", ago)
+            self.auto._ctrader_to_front_first("cTrader", self.profile, "internal", self.window)
+            self.assertEqual(self.calls, [("focus", 31)], ago)
+
+    def test_another_or_old_account_on_the_close_list_keeps_the_old_order(self):
+        # No refusal from it either: the fresh check right after decides.
+        for account, ago in (("999999", 5), ("123456", 700)):
+            self.seen_by_the_close_list(account, ago)
+            same = self.auto._ctrader_to_front_first("cTrader", self.profile, "internal", self.window)
+            self.assertIs(same, self.window)
         self.assertEqual(self.calls, [])
 
     def test_focus_failure_falls_back(self):
@@ -199,6 +221,65 @@ class SingleEntryFrontFirstTests(unittest.TestCase):
         self.assertEqual([entry[0] for entry in order],
                          ["front", "inspect_account", "snapshot_positions"])
         self.assertFalse([e for e in broker.events if e[0] == "submit"])
+
+
+class PairSendFrontFirstTests(unittest.TestCase):
+    """Two-sided entry: cTrader is in front again before the position read
+    right before sending; the checks and the clicks stay as they were."""
+
+    def run_pair(self, swapped=False, to_front=None, positions=()):
+        import tempfile
+        from pathlib import Path
+        from trading_helper.auto_entry import AutoEntryJournal, AutoEntryWorkflow
+        from test_auto_entry_state_machine import FakeBrokerPort, instruction
+        broker = FakeBrokerPort(mt5_internal=swapped)
+        broker.open_positions["internal"] = positions
+        if to_front is not False:
+            broker.ctrader_to_front = to_front or (
+                lambda platform, role: broker.events.append(("front", platform, role)))
+        platforms = ("MT5", "cTrader") if swapped else ("cTrader", "MT5")
+        error = None
+        with tempfile.TemporaryDirectory() as folder:
+            flow = AutoEntryWorkflow(broker, AutoEntryJournal(Path(folder) / "j.json"),
+                                     lambda: None, lambda _m: None)
+            try:
+                flow.run(instruction(), *platforms, "P", "S", sync_sl_tp=False,
+                         draw_tv=False, fast_pair=True)
+            except Exception as exc:
+                error = exc
+        return broker.events, error
+
+    def test_each_platform_is_shown_right_before_its_position_read(self):
+        for swapped in (False, True):
+            events, error = self.run_pair(swapped)
+            self.assertIsNone(error)
+            inner, outer = ("MT5", "cTrader") if swapped else ("cTrader", "MT5")
+            start = events.index(("front", outer, "external"))
+            self.assertEqual(events[start:start + 4], [
+                ("front", outer, "external"), ("baseline", "external"),
+                ("front", inner, "internal"), ("baseline", "internal")])
+
+    def test_nothing_else_changes(self):
+        shown, error = self.run_pair()
+        plain, plain_error = self.run_pair(to_front=False)
+        self.assertIsNone(error)
+        self.assertIsNone(plain_error)
+        self.assertEqual([e for e in shown if e[0] != "front"], plain)
+        self.assertEqual([e[1] for e in shown if e[0] == "submit"], ["internal", "external"])
+
+    def test_a_stop_or_a_wrong_window_there_sends_nothing(self):
+        from trading_helper.windows import EmergencyStopped
+        for kind in (EmergencyStopped, AutomationError):
+            def refuse(_platform, _role, kind=kind):
+                raise kind("停止")
+            events, error = self.run_pair(to_front=refuse)
+            self.assertIsInstance(error, kind)
+            self.assertFalse([e for e in events if e[0] in ("submit", "preflight")])
+
+    def test_an_open_position_still_stops_it(self):
+        events, error = self.run_pair(positions=(object(),))
+        self.assertIsInstance(error, AutomationError)
+        self.assertFalse([e for e in events if e[0] == "submit"])
 
 
 class CloseFrontFirstTests(unittest.TestCase):

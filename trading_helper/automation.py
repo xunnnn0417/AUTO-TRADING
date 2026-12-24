@@ -1209,9 +1209,16 @@ class PlatformAutomation:
         seen lately stops here without touching the window. Nothing known
         lately: the old order (check first) is kept."""
         from .demo_broker_port import recent_ctrader
+        from .windows import ACCOUNT_HINT_SECONDS, recent_display_account
         expected = "".join(re.findall(r"\d+", str(
             profile.get("account_number", {}).get(role, "")).strip()))
-        recent = recent_ctrader(getattr(window, "handle", None), "account")
+        handle = getattr(window, "handle", None)
+        recent = recent_ctrader(handle, "account")
+        if not recent and recent_display_account(handle, ACCOUNT_HINT_SECONDS) == expected:
+            # The entry's own first check may take the account LAB's close
+            # list saw and read nothing itself: that still counts here (it
+            # did not, and the check then waited 14 s on a covered cTrader).
+            recent = expected
         if not recent or not expected:
             return window
         if recent != expected:
@@ -1625,12 +1632,15 @@ class PlatformAutomation:
                 instruction, internal_platform, entered_internal, remember_internal))
         try:
             result = self._modify_external_sl_tp(instruction, external_platform, entry_price)
+        except EmergencyStopped:
+            raise
         except AutomationError as exc:
             if internal_set:
                 note = "場內 SL/TP 已經是新的，場外還沒改好；請再按一次同步。"
                 self.log(note)
                 exc.args = (f"{note}\n原因：{exc}",)
             raise
+        self.last_sync = dict(getattr(self, "last_sync", None) or {}, internal=internal_set)
         if result is None and not internal_set:
             if entry_price_override is not None and internal_left is not None:
                 if not self._read_internal_after_typed_price(
@@ -1702,6 +1712,9 @@ class PlatformAutomation:
             instruction.external,
             self._index_base(instruction, entry_price),
         )
+        # read_back: the new values were read from the position itself.
+        self.last_sync = dict(sl=instruction.format_price(sl_price), tp=instruction.format_price(tp_price),
+                              read_back=False)
         profile = self.config["platforms"][external_platform]
         points = profile.get("points", {})
 
@@ -1945,7 +1958,9 @@ class PlatformAutomation:
                         sl_price,tp_price,modify_window=modify_window,
                         platform=external_platform,role="external",
                     )
+                    self.last_sync["read_back"] = True
                     return None
+                self.last_sync["read_back"] = True      # its own edit window shows them
                 self.emergency.guard()
                 self.windows.press(modify_window, "esc")
                 self.windows.wait_for_active_window_change(
@@ -2023,6 +2038,7 @@ class PlatformAutomation:
                     sl_price,tp_price,modify_window=modify_window,
                     platform=external_platform,role="external",
                 )
+                self.last_sync["read_back"] = True
                 return None
             unclosed = None
             try:
@@ -2046,14 +2062,24 @@ class PlatformAutomation:
                 self.emergency.guard()
                 self.windows.press(modify_window, "esc")
                 self.log(f"場外 {external_platform} 持倉列已是新的止盈止損，已關閉留下的修改視窗。")
+                self.last_sync["read_back"] = True
             elif unclosed is not None:
                 raise AutomationError(
                     f"已按場外 {external_platform} 修改送出，但修改視窗仍未關閉；"
                     "結果不明，請先核對持倉列，不要重複送出。"
                 ) from unclosed
+            elif isinstance(self.windows, WindowController):
+                # The window closes for a refused change too: only the position
+                # list says whether it was taken (read only, nothing resent).
+                self.last_sync["read_back"] = timed_call(
+                    "讀回場外 SL/TP", self._position_shows_sl_tp,
+                    external_platform, instruction, sl_price, tp_price,
+                    platform=external_platform, role="external",
+                )
             self.log(
-                f"場外 {external_platform} 持倉止盈止損已送出；"
-                "修改視窗已關閉，請核對持倉列。"
+                f"場外 {external_platform} 持倉止盈止損" + (
+                    "已送出，持倉列已是新的數值。" if self.last_sync["read_back"] else
+                    "已送出；修改視窗已關閉，請核對持倉列。")
             )
             return None
 
@@ -2091,7 +2117,9 @@ class PlatformAutomation:
             self.emergency.guard()
             try:
                 positions = port.snapshot_positions(platform, "external")
-            except AutomationError:
+            except EmergencyStopped:
+                raise
+            except Exception:       # e.g. cTrader rebuilding its list: look again
                 positions = ()
             if (len(positions) == 1 and positions[0].sl is not None and positions[0].tp is not None
                     and (instruction.format_price(positions[0].sl),

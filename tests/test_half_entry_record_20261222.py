@@ -127,6 +127,19 @@ class RowTests(unittest.TestCase):
     def rows(self):
         return self.w.close_history.rows()
 
+    def test_the_phone_waits_for_the_balance_only_when_that_notice_comes(self):
+        info = dict(profile=self.name, role="internal", ticket="I1", platforms=dict(internal="cTrader", external="MT5"))
+        self.assertFalse(half_entry.balance_follows(self.w, info))      # no row: closed() reads nothing
+        half_entry.closed(self.w, info)
+        self.balance.assert_not_called()
+        self.record("internal")
+        with patch.object(gui, "is_test_profile", return_value=True):
+            self.assertFalse(half_entry.balance_follows(self.w, info))  # 方案「測試」 reads no balance
+        self.assertTrue(half_entry.balance_follows(self.w, info))
+        half_entry.closed(self.w, info)
+        self.balance.assert_called_once()
+        self.assertFalse(half_entry.balance_follows(self.w, info))      # told already
+
     def listed(self, *sides, unknown=()):
         """The background list was read: (role, direction) held."""
         rows = [dict(name=self.name, sides=[dict(role=r, directions=[d] if d else []) for r, d in sides])] if sides else []

@@ -87,7 +87,7 @@ class RemoteController(QObject):
         self.dialog = None
         self.consumed_dialog = None
         self.phase = "就緒"
-        self.last_busy = time.monotonic()
+        self.last_busy = self.last_work = time.monotonic()
         self._desktop_ok = True
         self._desktop_checked = 0.0
         self._message_counts = {}
@@ -98,7 +98,6 @@ class RemoteController(QObject):
         self.heartbeat.setInterval(1000)
         self.heartbeat.timeout.connect(self._heartbeat)
         app.signals.status.connect(self._status)
-        app.signals.error.connect(self._error)
         app.signals.auto_entry_result.connect(self._report)
         single_done = getattr(app.signals, "single_entry_done", None)
         if single_done is not None:
@@ -342,14 +341,27 @@ class RemoteController(QObject):
                 tasks[:] = [task for task in tasks if task not in before]
                 self.active["errors"].clear()
             tasks.append(dict(result))
-            self.last_busy = time.monotonic()
+            ours = (("同步",) if self.active["action"] == "sync" or self.active.get("single")
+                    else ("填入", "重新", "異常後", "倒數進場"))
+            if (result.get("status") != "waiting" and name.startswith(ours)
+                    and not self.active.pop("receipt_new", False)):
+                # A result of its own without a receipt: never the last one's words.
+                self.active.update(told=False, push=None)
+            self.last_busy = self.last_work = time.monotonic()
 
     def _report(self, result):
         if self.active:
             self.active["report"] = {key: result.get(key) for key in ("title", "message", "success")}
-            if isinstance(result.get("push"), dict):
-                self.active["push"] = dict(result["push"])
-            self.last_busy = time.monotonic()
+            # 平掉／補進 after a one-side entry has no push text: its own words,
+            # not once more those of the entry before it.
+            self.active["push"] = (dict(result["push"]) if isinstance(result.get("push"), dict) else
+                                   dict(title=result["title"], body=str(result.get("message") or ""))
+                                   if self.active.get("push") and result.get("title") else None)
+            # 平掉 one side: told with the balance when that notice comes (one close, one push).
+            from .half_entry import balance_follows
+            told = bool(result.get("_half_closed")) and balance_follows(self.app, result["_half_closed"])
+            self.active.update(told=told, receipt_new=True)
+            self.last_busy = self.last_work = time.monotonic()
 
     def _single_report(self, result):
         """A one-side entry (other side 其他裝置／無) has no two-side receipt:
@@ -1036,9 +1048,17 @@ class RemoteController(QObject):
             self._dispatch()
             return
         if self.active:
-            if self._working() or state["dialog"]:
-                self.last_busy = time.monotonic()
-            elif time.monotonic()-self.last_busy > 0.7:
+            now = time.monotonic()
+            if self._working():
+                self.last_busy = self.last_work = now
+            elif state["dialog"]:
+                self.last_busy = now
+                # The result box stays open until somebody closes it. The push
+                # waited for that: 「同步未完成」 reached the phone 56 minutes
+                # late, when it was opened again (2026-12-24).
+                if now-self.last_work > 0.7 and self._result_known():
+                    self._push_result(self.active)
+            elif now-self.last_busy > 0.7:
                 self._finish()
 
     def _finish(self):
@@ -1100,8 +1120,7 @@ class RemoteController(QObject):
         if item.get("sheet_notice") and not report:
             result.update(item["sheet_notice"])
         result["popup_required"] = status != 'completed' and not quiet and not item.get("receipt_shown", False)
-        if item["action"] == "fill_both":
-            self._push_entry_result(item)
+        self._push_result(item)
         self.store.finish(item["device"], item["id"], status, result)
         self.active = None
         self.server.reply(item["device"], {"type": "result", "operation": self.store.latest(item["device"])})
@@ -1112,6 +1131,46 @@ class RemoteController(QObject):
             self.dialog = None
             self.consumed_dialog = None
         self.server.publish(self.snapshot())
+
+    def _result_known(self):
+        """With a box still open: is it the result, not a question before it?"""
+        item = self.active
+        ran = self._ran(item["tasks"])
+        return bool(item["errors"] or item["report"] or ran and (
+            ran[-1]["status"] in {"failed", "stopped"} or item["action"] == "sync"))
+
+    def _push_result(self, item):
+        """Each result once, as soon as it is known."""
+        if item.get("told"):
+            return
+        if item["action"] == "sync" or item.get("single"):
+            self._push_sync_result(item)
+        elif item["action"] == "fill_both":
+            self._push_entry_result(item)
+
+    def _push_sync_result(self, item):
+        """同步場外 SL／TP pressed on the phone, whether or not it went well
+        (使用者 2026-12-24). 同步到場外 (進場價 typed in, also right after a
+        one-side entry) says itself what became of it unless it failed."""
+        push = getattr(self.app, "_push_trade_message", None)
+        ran = [task for task in self._ran(item["tasks"]) if str(task.get("name") or "").startswith("同步")]
+        if push is None:
+            return
+        status = ran[-1]["status"] if ran else "failed" if item["errors"] and not item.get("single") else ""
+        if not status or item.get("stop_requested"):
+            return
+        if status == "failed":
+            from .entry_status_report import summarize_interruption_reason
+            reason = summarize_interruption_reason(item["errors"][-1]) if item["errors"] else ""
+            message = ("場外 SL／TP 同步未完成", (reason + "\n" if reason else "") + "請回 LAB 核對")
+        elif status != "completed":
+            message = ("場外 SL／TP 同步已停止", "請回 LAB 核對")
+        elif ran[-1]["name"] == "同步到場外":
+            return
+        else:
+            message = getattr(self.app, "manual_sync_message", None) or ("場外 SL／TP 同步結束", "請回 LAB 核對")
+        item["told"] = True
+        push(*message)
 
     def _push_entry_result(self, item):
         """下單 pressed on the phone: the person may be watching TradingView,
@@ -1132,12 +1191,15 @@ class RemoteController(QObject):
             notice = item.get("sheet_notice") or {}
             message = dict(title=str(notice.get("title") or "進場結果待確認"),
                            body="請回 LAB 處理" if notice else "請回 LAB 核對兩邊")
-            if not item["errors"] and self._nothing_done(item):
+            if item["errors"] and not notice and self._nothing_done(item):
+                message = dict(title="沒有進場", body="填入沒有完成，沒有送單 · 請回 LAB 處理")
+            elif not item["errors"] and self._nothing_done(item):
                 if not ran:
                     message = dict(title="沒有進場", body="LAB 沒有繼續，沒有送單；請看電腦上的原因")
                 elif ran[-1]["status"] == "stopped":
                     message = dict(title="沒有進場", body="電腦按了停止，沒有送單")
         title = str(message.get("title") or "進場結果待確認")
+        item["told"] = True
         if item.get("entered_tag") and title == "兩邊進場完成":
             # 「兩邊已進場」 is there already, and an iPhone does not replace it:
             # two notices for one entry (使用者 2026-12-22). A problem still is.

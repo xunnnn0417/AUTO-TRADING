@@ -18,7 +18,9 @@ from .auto_entry import DemoAccount, Position
 from .products import INDEX_PRODUCTS, index_name_matches, index_product
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
-from .windows import AutomationError, MODIFY_RETYPES, WindowInfo, WindowController
+from .windows import (
+    AutomationError, EmergencyStopped, MODIFY_RETYPES, WindowInfo, WindowController,
+)
 from .uia_inventory import (
     fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, PLACE_ORDER_IDS, PLACE_ORDER_TARGETS,
     SYMBOL_DESCRIPTION_ID,
@@ -543,8 +545,9 @@ class DemoUiBrokerPort:
         raise AutomationError(f"持倉方向無法可靠辨識：{raw!r}")
 
     def ctrader_to_front(self, platform: str, role: str) -> None:
-        """One-side entry: put the bound cTrader in front BEFORE its account /
-        position checks. A background cTrader answers each read in seconds
+        """Put the bound cTrader in front BEFORE its account / position checks
+        (one-side entry, and the position read right before a two-sided send).
+        A background cTrader answers each read in seconds
         (seen: 26 s for the account alone, nothing on screen meanwhile), one
         in front in a moment. The window is picked by the account seen on it
         lately, like a fill; the account is read fresh right after, and the
@@ -558,7 +561,7 @@ class DemoUiBrokerPort:
         account=profile.get("account_number",{}).get(role,"")
         if not account or not points.get("account_number") or not points.get("lot_input"):
             return          # the fill could not re-check the account in front
-        from .windows import ACCOUNT_HINT_SECONDS, EmergencyStopped, recent_display_account
+        from .windows import ACCOUNT_HINT_SECONDS, recent_display_account
         seen=lambda handle: recent_display_account(handle,ACCOUNT_HINT_SECONDS)
         window=self.automation.windows.find_calibrated_main(
             profile["window_title"][role],points["lot_input"],
@@ -1858,7 +1861,17 @@ class DemoUiBrokerPort:
         if not any(w.handle == window.handle for w in windows.list_windows()):
             return
         self.automation.emergency.guard()
-        windows.press(window,"esc")
+        try:
+            windows.press(window,"esc")
+        except EmergencyStopped:
+            raise
+        except AutomationError:
+            # MT5 closes this window by itself after a change. When it went in
+            # this very moment there is nothing left to close: 7 of 465 entries
+            # were told as 「同步未完成」 for it, SL／TP being right already.
+            if any(w.handle == window.handle for w in windows.list_windows()):
+                raise
+            return
         deadline=time.monotonic()+1.0
         while any(w.handle == window.handle for w in windows.list_windows()):
             self.automation.emergency.guard()

@@ -163,6 +163,14 @@ try:
 except Exception:
     pass
 
+# -- made-up window numbers must never reach a real program's settings
+try:
+    import trading_helper.fast_cores as _fast_cores
+    _fast_cores.real_platform_window = _fast_cores.platform_window
+    _fast_cores.platform_window = lambda *_a, **_k: None
+except Exception:
+    pass
+
 # -- MT5 quick-quote diagnostics also live in the user's app data
 try:
     import trading_helper.automation as _automation

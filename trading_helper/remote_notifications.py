@@ -466,21 +466,43 @@ class MobileNotifications(QObject):
                                           (device, subscription))
                 timing = self.store.db.execute('SELECT created,started,attempts FROM push_deliveries WHERE device=? AND event=?',
                                                (device,event)).fetchone()
-                self._diagnostic(kind, status, code, timing)
+                self._diagnostic(kind, status, code, timing, event)
         # Queued while this batch was on its way: now, not at the next poll.
         self._dispatch(time.time())
 
-    def _diagnostic(self, kind, status, code, timing=None):
+    def seen(self, device, rows):
+        """Told by the phone page when it is opened: which notices reached the
+        phone, and when. 「sent」 only means Apple / Google took one over; a
+        close at 14:09 was sent, but the user saw nothing (2026-12-24)."""
+        if (not isinstance(rows, list) or not 1 <= len(rows) <= 20 or not all(
+                isinstance(row, dict) and set(row) == {'tag', 'at'} and type(row['at']) in (int, float)
+                and 0 < row['at'] < 3e13 and isinstance(row['tag'], str)
+                and re.fullmatch(r'[A-Za-z0-9:_-]{0,80}', row['tag']) for row in rows)):
+            raise ValueError('通知紀錄格式不正確。')
+        records = []
+        for row in rows:
+            sent = row['tag'] and self.store.db.execute("""SELECT event,created FROM push_deliveries
+                WHERE device=? AND instr(payload,?) ORDER BY created DESC LIMIT 1""",
+                (device, row['tag'])).fetchone()
+            records.append(dict(kind='seen', event=(sent[0] if sent else row['tag'])[:24],
+                                at=datetime.fromtimestamp(row['at']/1000, timezone.utc).isoformat(),
+                                after_ms=round(row['at']-sent[1]*1000) if sent else None))
+        self._record(*records)
+
+    def _diagnostic(self, kind, status, code, timing=None, event=''):
+        record = dict(kind=kind, status=status, http=code, event=event[:24])
+        if timing and timing[0] and timing[1]:
+            record.update(queue_ms=max(0,round((timing[1]-timing[0])*1000)),
+                          completion_ms=max(0,round((time.time()-timing[1])*1000)), attempts=timing[2])
+        self._record(record)
+
+    def _record(self, *records):
         path = self.db_path.parent / 'diagnostics' / 'mobile-notifications.json'
         try:
             rows = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
             rows = rows if isinstance(rows, list) else []
-            record = dict(time=datetime.now(timezone.utc).isoformat(), kind=kind, status=status, http=code)
-            if timing and timing[0] and timing[1]:
-                record.update(queue_ms=max(0,round((timing[1]-timing[0])*1000)),
-                              completion_ms=max(0,round((time.time()-timing[1])*1000)), attempts=timing[2])
-            rows.append(record)
+            rows += [dict(time=datetime.now(timezone.utc).isoformat(), **record) for record in records]
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(rows[-100:]), encoding='utf-8')
+            path.write_text(json.dumps(rows[-200:]), encoding='utf-8')
         except (OSError, ValueError):
             pass

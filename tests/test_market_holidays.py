@@ -105,6 +105,17 @@ class SpecialDayNotice(unittest.TestCase):
         self.assertFalse(self.w.rest_settings_dot.isVisibleTo(self.w.rest_close_settings_button))
         self.w.store.data["ui"]["rest_close_enabled"] = False
 
+    def test_only_the_real_program_looks_by_its_own_clock(self):
+        """On 2026-12-24 every test window left its holiday box open, until
+        the whole run on GitHub hit its time limit."""
+        from trading_helper import gui
+        with patch.object(self.w, "_special_day_items", return_value=[]) as looked:
+            self.w._check_special_days()
+            looked.assert_not_called()
+            with patch.object(gui.QApplication, "platformName", return_value="windows"):
+                self.w._check_special_days()
+            looked.assert_called_once()
+
     def test_a_restart_does_not_tell_the_same_holiday_again(self):
         import tempfile
         from trading_helper import gui
