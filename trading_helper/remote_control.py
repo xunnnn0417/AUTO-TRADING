@@ -489,7 +489,7 @@ class MobileServer(QObject):
                 self._respond(sock, 200 if authenticated else 401, body, "application/json")
                 return
             if (path == '/api/notifications' and method in ('GET', 'POST')
-                    or path == '/api/notifications/test' and method == 'POST'):
+                    or path in ('/api/notifications/test', '/api/notifications/seen') and method == 'POST'):
                 device = self.store.authenticate(self._cookie_token(headers.get('cookie', '')), origin)
                 if not device:
                     self._respond(sock, 401, b'Pairing required')
@@ -509,6 +509,10 @@ class MobileServer(QObject):
                             if value != {}:
                                 raise ValueError('通知設定格式不正確。')
                             test_result = self.notifications.test(device, origin)
+                        elif path.endswith('/seen'):
+                            if not isinstance(value, dict) or set(value) != {'seen'}:
+                                raise ValueError('通知設定格式不正確。')
+                            self.notifications.seen(device, value['seen'])
                         else:
                             if not isinstance(value, dict) or set(value) != {'subscription'}:
                                 raise ValueError('通知設定格式不正確。')

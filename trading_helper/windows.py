@@ -964,6 +964,8 @@ class WindowController:
             if not pid:
                 raise AutomationError("無法確認平台視窗程序，已停止。")
             session[key] = (chosen.handle, pid)
+        from .fast_cores import platform_window
+        platform_window(chosen.handle)
         return chosen
 
     def _maximize_and_recheck_main(

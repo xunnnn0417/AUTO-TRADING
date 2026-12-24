@@ -131,6 +131,14 @@ def seen_by_list(app, name, config, result) -> None:
     closed(app, dict(profile=name, role=role, platforms=platforms, ticket=row.get("entry_ticket")), by_lab=False)
 
 
+def balance_follows(app, info) -> bool:
+    """Before closed() below: will the balance be read, so that its notice
+    tells the phone about this close? Not without its row or for 方案「測試」."""
+    from .gui import is_test_profile
+    return not is_test_profile(info["profile"]) and _open_row(
+        app, info["profile"], str(info.get("ticket") or "")) is not None
+
+
 def closed(app, info, by_lab=True) -> None:
     """The one filled side is closed and BOTH sides were read empty: the row
     ends and the balance is read, the same way as after 兩邊平倉."""

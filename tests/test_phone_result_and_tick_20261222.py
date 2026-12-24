@@ -292,7 +292,7 @@ class PhoneResultTests(_Adapter):
             seen.append(("result", result["message"], result["popup_required"]))
         with patch.object(w, "_fill_both_task", side_effect=order), patch.object(c, "_finish", finish), \
                 patch.object(w, "_fill_calibration_missing", return_value=[]), \
-                patch.object(w, "_push_trade_message") as push, patch.object(w, "_show_auto_entry_result"), \
+                patch.object(w, "_push_trade_message") as push, patch.object(w, "_check_special_days"), patch.object(w, "_show_auto_entry_result"), \
                 patch.object(w.windows, "broker_window_session"), \
                 patch("trading_helper.mouse_guard.PhysicalMouseGuard"):
             QTimer.singleShot(200, answer)

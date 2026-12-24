@@ -1654,6 +1654,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals = UiSignals()
         self.signals.log.connect(self._append_log)
         self.signals.status.connect(self._set_status)
+        # The phone first: the box below keeps the rest waiting until closed.
+        self.signals.error.connect(self._tell_phone_error)
         self.signals.error.connect(self._show_error)
         self.signals.close_both_result.connect(self._show_close_both_result)
         self.signals.close_half.connect(self._show_close_half)
@@ -1755,6 +1757,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.internal_targets_left.connect(
             lambda text: self._flash_with_phone(text, 8000, floating=True))
         self.signals.remote_task_result.connect(self._other_device_sync_finished)
+        self.signals.remote_task_result.connect(self._manual_sync_finished)
         self._build_operation_hint()
         self._dock_top()
         QApplication.instance().installEventFilter(self)
@@ -3690,6 +3693,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _set_status(self, value: str) -> None:
         return
+
+    def _tell_phone_error(self, message: str) -> None:
+        remote = getattr(self, "remote_controller", None)
+        if remote is not None:
+            remote._error(message)
 
     def _show_error(self, message: str) -> None:
         # A rejected write must never activate an unconfirmed manual price.
@@ -10766,7 +10774,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 or outcome.get("name") != "同步到場外"):
             return
         self._other_device_sync = None
+        done, self._manual_sync_done = getattr(self, "_manual_sync_done", None) or {}, None
         if outcome.get("status") != "completed":
+            return
+        if done.get("mismatch"):        # nothing was changed; its own box is open
+            if pending.get("phone"):
+                self._push_trade_message("場外手數不符，沒有同步", "請回 LAB 核對")
+            return
+        if done.get("read_back") is False:
+            body = f"依場內進場價 {pending['entry']} 送出的止損／止盈，還沒從持倉讀到。"
+            if pending.get("phone"):
+                self._push_trade_message(self.SYNC_SENT_ONLY, body)
+            QMessageBox.warning(self, "請核對場外持倉", self.SYNC_SENT_ONLY + "。\n" + body)
             return
         body = f"場外止損／止盈已依場內進場價 {pending['entry']} 調整好。"
         external = getattr(self, "_last_single_external", None)
@@ -11271,14 +11290,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     ) -> None:
         """Run the complete manual sync in the worker's timing report.
         entered_internal: None when 場內 is not on this computer."""
-        options = {}
+        options, told = {}, []
+
+        def left(text: str) -> None:
+            told.append(text)
+            self.signals.internal_targets_left.emit(text)
         if entered_internal is not None:
             profile = self.profiles.active_name
             options = dict(
                 entered_internal=entered_internal,
                 remember_internal=lambda targets: self.signals.internal_targets_set.emit(
                     (profile, targets)),
-                internal_left=self.signals.internal_targets_left.emit)
+                internal_left=left)
         result = self.automation.sync_external_sl_tp(
             item,
             internal_platform=internal_platform,
@@ -11286,8 +11309,39 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             entry_price_override=entry_price_override,
             **options,
         )
+        last = getattr(self.automation, "last_sync", None)
+        self._manual_sync_done = dict(
+            last if isinstance(last, dict) else {}, mismatch=bool(result), left=told[-1] if told else "")
         if result:
             self.signals.external_price_result.emit(result)
+
+    # Sent, but the position itself does not show the new values (yet).
+    SYNC_SENT_ONLY = "場外 SL／TP 已送出，還沒讀到新數值，請核對持倉"
+
+    def _manual_sync_finished(self, outcome) -> None:
+        """同步場外 SL／TP pressed by hand said nothing when it went well
+        (使用者 2026-12-24). Now a 快訊 on the computer and the phone; pressed on
+        the phone, remote_ui pushes manual_sync_message too."""
+        if not isinstance(outcome, dict) or outcome.get("name") != "同步場外止盈止損":
+            return
+        done, self._manual_sync_done = getattr(self, "_manual_sync_done", None), None
+        self.manual_sync_message = None
+        if outcome.get("status") != "completed" or not done:
+            return              # an error has its own box
+        if done["mismatch"]:    # its own box, with the prices to type in
+            self.manual_sync_message = ("場外手數不符，沒有同步", "請回 LAB 核對")
+            return
+        title = ("場內／外" if done.get("internal") else "場外") + " SL／TP 已同步"
+        prices = f"場外止損 {done['sl']} · 止盈 {done['tp']}" if done.get("sl") and done.get("tp") else ""
+        self.manual_sync_message = (title, done["left"] or prices)
+        if done.get("read_back") is False:
+            self.manual_sync_message = (self.SYNC_SENT_ONLY, prices)
+            self._flash_with_phone(f"{self.SYNC_SENT_ONLY}\n{prices}", 8000, floating=True)
+            return
+        if done["left"]:
+            return              # 「這次只改了場外…」 is on the screen already
+        self._flash_with_phone("\n".join(part for part in (title, prices) if part),
+                               ENTRY_DONE_TOAST_MS, floating=True)
 
     def sync_external_sl_tp(self) -> None:
         internal_platform = self.internal_platform.currentText()
@@ -11300,6 +11354,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
 
         entered = self._entered_internal_targets() if internal_platform in PLATFORMS else None
+        self._manual_sync_done = self.manual_sync_message = None
 
         def task() -> None:
             item = self._require_instruction()
@@ -11314,6 +11369,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         internal_platform = self.internal_platform.currentText()
         external_platform = self.external_platform.currentText()
         entered = self._entered_internal_targets() if internal_platform in PLATFORMS else None
+        self._manual_sync_done = self.manual_sync_message = None
 
         def task() -> None:
             item = self._require_instruction()

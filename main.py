@@ -142,6 +142,9 @@ def main() -> None:
         allow_foreground(runtime.pid)
         return
     enable_dpi_awareness()
+    # The platforms cover LAB while it fills: do not slow it down for that.
+    from trading_helper import fast_cores
+    fast_cores.this_program()
     # Whole-app size (trial): 0.9 = everything at 90 %. Must be set before Qt starts;
     # an explicit QT_SCALE_FACTOR in the environment still wins.
     os.environ.setdefault("QT_SCALE_FACTOR", UI_SCALE)
