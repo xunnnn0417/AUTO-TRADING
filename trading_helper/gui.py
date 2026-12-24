@@ -8681,7 +8681,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _special_day_items(self, now):
         """[(key, Announcement)] for holidays that matter now: an early close
-        within a day, a whole day without gold trading, a bank holiday."""
+        within a day, a whole day without gold trading, a bank holiday (every
+        one of a day together, so they are told once)."""
         from .calendar_events import Announcement, format_event_time, holiday_events
         from .rest_reminders import normal_rest_start
         rows = []
@@ -8691,24 +8692,43 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     continue
                 normal = normal_rest_start(item.when)
                 text = f"{item.title}，平常 {format_event_time(normal)}"
-                due = next_rest_close_time(self.store.data, now)
-                if (self.store.data.get("ui", {}).get("rest_close_enabled") is True and due is not None
-                        and due < item.when):
-                    text += f"；休市平倉改在 {format_event_time(due)} 執行"
+                title = f"提早休市 · {format_event_time(item.when)} · {text}"
                 rows.append(("early", Announcement(item.when, "休市提醒",
-                             f"提早休市 · {format_event_time(item.when)} · {text}",
-                             item.details, True, "before")))
+                             title + self._early_rest_runs(item.when, now),
+                             item.details, True, "before"), title))
             elif item.when - timedelta(hours=18) <= now <= item.when + timedelta(hours=12):
                 rows.append(("closed", Announcement(item.when, "休市提醒",
                              f"整天休市 · {format_event_time(item.when)} · {item.title}",
-                             item.details, True, "before")))
-        calendar = getattr(self, "_event_calendar", None)
-        for event in getattr(calendar, "events", []) or []:
-            if event.source == "銀行假日" and now - timedelta(hours=12) <= event.when <= now + timedelta(hours=24):
+                             item.details, True, "before"), ""))
+        taipei = timezone(timedelta(hours=8))
+        banks = [event for event in getattr(getattr(self, "_event_calendar", None), "events", []) or []
+                 if event.source == "銀行假日" and event.when >= now - timedelta(hours=12)]
+        days = {event.when.astimezone(taipei).date() for event in banks if event.when <= now + timedelta(hours=24)}
+        for event in banks:
+            if event.when.astimezone(taipei).date() in days:
                 rows.append(("bank", Announcement(event.when, "銀行假日",
                              f"流動性低 · {format_event_time(event.when)} · {event.currency} {event.title}",
-                             event.details, True, "before")))
-        return [(kind + "@" + a.when.isoformat() + "@" + a.title, kind, a) for kind, a in rows]
+                             event.details, True, "before"), ""))
+        # The key never holds the 休市平倉 time: each change of it told the
+        # same holiday again (2026-12-24).
+        return [(kind + "@" + a.when.isoformat() + "@" + (title or a.title), kind, a) for kind, a, title in rows]
+
+    def _early_rest_runs(self, rest, now) -> str:
+        """「；休市平倉改在 2:07 AM 執行」: the run before THIS early rest (the next
+        run of all can still be today's usual one), for every 方案 with it on."""
+        from .calendar_events import format_event_time
+        runs = {}
+        for name, config in self._rest_close_schemes():
+            for start, note in _rest_points(config, now):
+                due = start - timedelta(minutes=rest_close_minutes(config))
+                if (note[2] if note else start) == rest and due > now:
+                    runs.setdefault(due, []).append(name)
+        if not runs:
+            return ""
+        if len(runs) == 1:
+            return f"；休市平倉改在 {format_event_time(next(iter(runs)))} 執行"
+        return "；休市平倉改在 " + "、".join(
+            f"{'、'.join(names)} {format_event_time(due)}" for due, names in sorted(runs.items())) + " 執行"
 
     SPECIAL_DAY_KEEP_SECONDS = 4 * 86400
 
@@ -8748,17 +8768,23 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return      # tests give the time: on a real holiday each window would leave its box open
         now = now or datetime.now(timezone.utc)
         fresh = [(key, kind, item) for key, kind, item in self._special_day_items(now)
-                 if key not in self._special_day_notified]
+                 if not any(told.startswith(key) for told in self._special_day_notified)]
         if not fresh:
             return
         for key, _kind, _item in fresh:
             self._special_day_notified.add(key)
         self._save_special_day_notified([key for key, _kind, _item in fresh])
+        taipei, banks = timezone(timedelta(hours=8)), {}
         for key, kind, item in fresh:
             self.log("假日提醒：" + item.title)
-            self._push_trade_message(item.title.split(" · ", 1)[0], item.title.split(" · ", 2)[-1])
-            if kind in ("early", "closed"):
-                self._show_rest_settings_dot(True)
+            what, clock, text = item.title.split(" · ", 2)
+            if kind == "bank":
+                banks.setdefault(item.when.astimezone(taipei).date(), []).append(text)
+                continue
+            self._push_trade_message(f"{what} · {clock}" if kind == "early" else what, text)
+            self._show_rest_settings_dot(True)
+        for day, names in sorted(banks.items()):        # one notice for all of a day
+            self._push_trade_message(f"流動性低 · {day.month}/{day.day}", "、".join(names))
         # Same template, red dot and 「查看消息」 as 重大消息提醒.
         self._queue_news_alerts([item for _key, _kind, item in fresh])
 

@@ -108,7 +108,16 @@ function arrivedNotices(clear){return new Promise(done=>{try{const open=indexedD
 open.onupgradeneeded=()=>open.result.createObjectStore('seen',{autoIncrement:true});open.onerror=open.onblocked=()=>done([]);
 open.onsuccess=()=>{try{const db=open.result,work=db.transaction('seen',clear?'readwrite':'readonly'),store=work.objectStore('seen'),rows=clear?store.clear():store.getAll();
 work.oncomplete=()=>{db.close();done(rows.result||[]);};work.onerror=work.onabort=()=>{db.close();done([]);};}catch(error){done([]);}};}catch(error){done([]);}});}
-async function tellArrived(){const rows=await arrivedNotices(false);if(!rows.length)return;await pushRequest('/api/notifications/seen',{seen:rows.slice(-20)});await arrivedNotices(true);}
+async function tellArrived(){if(tellingArrived)return;tellingArrived=true;try{
+const rows=await arrivedNotices(false);if(rows.length){await pushRequest('/api/notifications/seen',{seen:rows.slice(-20)});await arrivedNotices(true);}
+// The iPhone shows notices by itself (no /sw.js involved): what is still listed or was tapped is what arrived.
+let told=[];try{told=JSON.parse(localStorage.getItem('noticesTold')||'[]');}catch(error){}if(!Array.isArray(told))told=[];
+const kept=new Set([...told,...rows.map(r=>r.tag)]),listed=[],opened=openedNotice;if(opened)listed.push({tag:opened,at:Date.now(),how:'opened'});
+try{const reg=await workerReady;for(const n of reg&&reg.getNotifications?await reg.getNotifications():[])listed.push({tag:n.tag,at:Date.now(),how:'listed'});}catch(error){}
+const once=new Set(),fresh=listed.filter(r=>/^[A-Za-z0-9:_-]{1,80}$/.test(r.tag||'')&&!kept.has(r.tag)&&!once.has(r.tag)&&once.add(r.tag)).slice(0,20);
+if(fresh.length)await pushRequest('/api/notifications/seen',{seen:fresh});for(const r of fresh)kept.add(r.tag);if(openedNotice===opened)openedNotice='';
+try{localStorage.setItem('noticesTold',JSON.stringify([...kept].slice(-100)));}catch(error){}}finally{tellingArrived=false;}}
+let openedNotice='',tellingArrived=false;
 async function pushRequest(path,body){const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!response.ok)throw new Error(await response.text());return response.json();}
 async function preparePush(){if(pushChecking)return;pushChecking=true;try{
  if(!pushSupport()){pushDisplay(false,'iPhone 請先加入主畫面，再從圖示開啟以啟用通知。');return;}
@@ -395,7 +404,8 @@ document.addEventListener('click',event=>{if(!$('notificationSettings').contains
 document.addEventListener('keydown',event=>{if(event.key==='Escape'){$('notificationSettings').hidden=true;$('pushBell').setAttribute('aria-expanded','false');}});
 window.addEventListener('scroll',updateBackTop,{passive:true});
 $('backTop').onclick=()=>window.scrollTo({top:0,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'});
-if(location.hash==='#news')workspace(true);
+function openedFromNotice(){const m=/^#(trade|news)(?:=([A-Za-z0-9:_-]{1,80}))?$/.exec(location.hash);if(!m)return;workspace(m[1]==='news');openedNotice=m[2]||'';history.replaceState(null,'',location.pathname+location.search);}
+openedFromNotice();window.addEventListener('hashchange',openedFromNotice);
 if('serviceWorker' in navigator)navigator.serviceWorker.addEventListener('message',event=>{if(event.data&&event.data.type==='open-news')workspace(true);else if(event.data&&event.data.type==='open-trade')workspace(false);});
 /* Face ID / fingerprint passkey: re-link THIS phone after its home-screen app was deleted,
    keeping one device entry. Registration needs an already paired session. */

@@ -122,6 +122,21 @@ def two_line(payload):
     return payload
 
 
+def shown_by_the_phone(payload, origin):
+    """The same notice, also in the standard form an iPhone (iOS 18.4 and
+    later) shows by itself. In the older form the phone first has to wake this
+    page in the background, and it did not once the page had been left for a
+    while: closes at 20:17 and 21:00 were accepted by Apple and never shown
+    (2026-12-24). Never 「mutable」: that makes the phone wake the page again
+    (and no 「data」 or badge, which do the same on a Mac). Other phones use
+    the older fields."""
+    page = 'trade' if payload.get('kind') == 'trade' else 'news'
+    tag = str(payload.get('tag') or '')[:80]
+    return dict(payload, web_push=8030, notification=dict(
+        title=payload['title'], body=payload['body'], lang='zh-TW', tag=tag,
+        navigate=f'{origin}/#{page}' + (f'={tag}' if re.fullmatch(r'[A-Za-z0-9:_-]+', tag) else '')))
+
+
 def _enable_webpush_vendor():
     # Source installs may keep optional dependencies in LAB's private vendor
     # directory. Portable releases install the pinned requirements normally.
@@ -437,7 +452,7 @@ class MobileNotifications(QObject):
                         (device, subscription, origin, time.time())).fetchone()
                 if not allowed:
                     continue
-                payload = combined_payload(group)
+                payload = shown_by_the_phone(combined_payload(group), origin)
                 code = send_notification(json.loads(subscription), payload, private,
                                          min(row[3] for row in group)-time.time())
             except Exception as exc:
@@ -473,9 +488,12 @@ class MobileNotifications(QObject):
     def seen(self, device, rows):
         """Told by the phone page when it is opened: which notices reached the
         phone, and when. 「sent」 only means Apple / Google took one over; a
-        close at 14:09 was sent, but the user saw nothing (2026-12-24)."""
+        close at 14:09 was sent, but the user saw nothing (2026-12-24).
+        ``how``: 「listed」 (still among the phone's notices) or 「opened」
+        (tapped); then the time is only when the page noticed it."""
         if (not isinstance(rows, list) or not 1 <= len(rows) <= 20 or not all(
-                isinstance(row, dict) and set(row) == {'tag', 'at'} and type(row['at']) in (int, float)
+                isinstance(row, dict) and set(row) - {'how'} == {'tag', 'at'} and type(row['at']) in (int, float)
+                and row.get('how', 'listed') in ('listed', 'opened')
                 and 0 < row['at'] < 3e13 and isinstance(row['tag'], str)
                 and re.fullmatch(r'[A-Za-z0-9:_-]{0,80}', row['tag']) for row in rows)):
             raise ValueError('通知紀錄格式不正確。')
@@ -486,7 +504,8 @@ class MobileNotifications(QObject):
                 (device, row['tag'])).fetchone()
             records.append(dict(kind='seen', event=(sent[0] if sent else row['tag'])[:24],
                                 at=datetime.fromtimestamp(row['at']/1000, timezone.utc).isoformat(),
-                                after_ms=round(row['at']-sent[1]*1000) if sent else None))
+                                after_ms=round(row['at']-sent[1]*1000) if sent and 'how' not in row else None,
+                                **({'how': row['how']} if 'how' in row else {})))
         self._record(*records)
 
     def _diagnostic(self, kind, status, code, timing=None, event=''):
