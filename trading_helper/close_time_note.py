@@ -242,7 +242,8 @@ def read_note(reader, sheet_config: dict) -> dict:
             {**sheet_config, "worksheet": tab, "_worksheet_name_override": True}, [NOTE_CELL]
         ).get(NOTE_CELL, "")
     except Exception as exc:
-        return dict(entry, status="error", error=str(exc)[:160])
+        from .sheets import plain_sheet_error
+        return dict(entry, status="error", error=plain_sheet_error(exc)[:160])
     raw = rule_text(note)
     entry["rule"] = raw
     if raw is None:

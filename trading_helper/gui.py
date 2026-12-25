@@ -134,7 +134,7 @@ from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError
 from . import fill_progress
 from .automation import REQUIRED_POINTS
 from .sheets import (
-    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, spreadsheet_gid_from_url,
+    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, spreadsheet_gid_from_url,
 )
 from .trading_day import trading_day_key
 from .compact_controls import SmallDisclosureButton
@@ -1615,6 +1615,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.store.save()
         self._profile_switching = False
         self.reader = SheetReader()
+        self.reader.on_busy = self.log      # Google busy: said in the record while it is tried on
         self.instruction: TradeInstruction | None = None
         self.sheet_instruction: TradeInstruction | None = None   # the sheet's own TP/SL (隨機前)
         self._random_used: TradeInstruction | None = None
@@ -5639,7 +5640,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             result.update(kind="done", value=str(value), pnl=str(pnl), state=state,
                           warnings="；".join(str(v).strip() for v in warnings.values() if str(v).strip()))
         except Exception as exc:
-            result.update(kind="error", error=str(exc)[:300])
+            result.update(kind="error", error=plain_sheet_error(exc)[:300])
         if card is not None:
             from .close_followup import read_internal_closure
             result["close_check"] = read_internal_closure(config, platform, self.windows, self.automation.emergency)
@@ -6834,7 +6835,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # next steps; avoid showing two competing error popups.
                 if not (getattr(exc, "_auto_entry_result_emitted", False)
                         or getattr(exc, "_stale_sheet_read", False)):
-                    self._emit_task_error(exc, ("試算表讀取失敗：" if getattr(exc, "_sheet_switch_failure", False) else "") + str(exc))
+                    self._emit_task_error(exc, ("試算表讀取失敗：" if getattr(exc, "_sheet_switch_failure", False) else "") + plain_sheet_error(exc))
             finally:
                 if is_fill or name == "兩邊平倉":
                     self.emergency.release()     # entry / close over: stopping works again
@@ -7034,7 +7035,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             drawn = redraw_expected_sl(self.reader, sheet, product)
         except Exception as exc:
             self.log(f"已換成 {label}，但預期止損沒有改到：{exc}")
-            self.signals.error.emit(f"已換成 {label}，但預期止損（E6）沒有改到，請確認後再進場。\n{exc}")
+            self.signals.error.emit(f"已換成 {label}，但預期止損（E6）沒有改到，請確認後再進場。\n{plain_sheet_error(exc)}")
             return
         if drawn is None:
             self.log(f"已換成 {label}；試算表沒有可用的原始止損，預期止損未改。")
@@ -7278,7 +7279,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         {**sheet_config, "worksheet": tab_name,
                          "_worksheet_name_override": True}, list(cells))
         except Exception as exc:
-            ruler_error = f"進度尺資料無法讀取：{str(exc)[:180]}"
+            ruler_error = f"進度尺資料無法讀取：{plain_sheet_error(exc)[:180]}"
         self.signals.ruler_sheet.emit((
             ruler_values if not ruler_error else None,
             ruler_error,
@@ -11270,7 +11271,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 if signal is not None:
                     signal.emit(report)
                     setattr(exc,"_auto_entry_result_emitted",True)
-            elif emit_receipt(success=False, reason=str(exc)):
+            elif emit_receipt(success=False, reason=plain_sheet_error(exc)):
                 setattr(exc, "_auto_entry_result_emitted", True)
             raise
         emit_receipt(success=True)
@@ -12751,7 +12752,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     if old is not None:
                         item["last"] = str(old)
                 except Exception as exc:
-                    item.update(kind="error", error=str(exc)[:200])
+                    item.update(kind="error", error=plain_sheet_error(exc)[:200])
             results.append(item)
         self.signals.platform_balances_read.emit({"results": results, "unread": list(todo)})
 
@@ -12964,7 +12965,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             success = True
         except Exception as exc:
             self.signals.platform_launch_note.emit(
-                f"⚠ 方案「{name}」的每日獲利/虧損沒有寫回（{exc}），請切到它手動更新")
+                f"⚠ 方案「{name}」的每日獲利/虧損沒有寫回（{plain_sheet_error(exc)}），請切到它手動更新")
         finally:
             self.signals.platform_pnl_readback.emit((preparation, name, success))
 

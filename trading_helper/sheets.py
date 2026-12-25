@@ -22,6 +22,62 @@ MISSING_SPREADSHEET_URL_MESSAGE = (
 )
 
 
+# Google answering "busy" used to get three tries in about one second; a 503
+# outlasted that (2026-12-25). Its 5xx and a dropped connection are now tried
+# again for up to this long. The quota answer (429) keeps the three tries:
+# asking faster does not bring a quota back.
+SHEET_BUSY_SECONDS = 6.0
+# One spell of those seconds per thread, for good. It begins with the call
+# that met the thread's first busy answer; every later call of the thread
+# shares it, however the calls are spaced and whether some were answered, and
+# after it each call has the three tries again. A sheet task of LAB is one new
+# thread, so no task waits those seconds twice (while it runs, 兩邊平倉 has
+# to wait). .until: when the spell ends; .told: on_busy was called.
+_BUSY = threading.local()
+_NETWORK_MARKERS = (
+    "RemoteDisconnected", "Connection aborted", "Connection reset", "closed connection",
+    "timed out", "timeout", "temporarily unavailable",
+)
+
+
+def _busy_kind(exc: BaseException) -> tuple[str, int | None]:
+    """("server", code) for Google's 5xx, ("quota", 429), ("network", None)
+    when no answer came, ("", ...) for anything else - told by the error
+    itself, never by digits in its text (a tab name or a GID may hold "503")."""
+    code = getattr(exc, "code", None)
+    if code == -1:      # the library could not read the answer: Google's HTML error page
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return ("server" if code in (500, 502, 503, 504) else "quota" if code == 429 else ""), code
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if names & {"ConnectionError", "Timeout", "TimeoutError", "TransportError", "ProtocolError"}:
+        return "network", None
+    return "", None
+
+
+def sheet_busy_text(exc: BaseException | None) -> str:
+    """Plain words for a Google call that was given up on as busy; "" for any
+    other error - also for one raised FROM it: that one has words of its own
+    (「設定已更新，交易數值尚未確認…」) and they say more."""
+    busy = getattr(exc, "_sheet_busy", None)
+    if not busy:
+        return ""
+    # No count of tries (a task's later calls get fewer), and "read again
+    # first", not "do it again": a write may be in although its read-back failed.
+    kind, code = busy[0], busy[1]
+    if kind == "quota":
+        return "Google 試算表說讀寫太頻繁（429），自動重試後仍沒成功。請等一分鐘，重新讀取試算表後再操作。"
+    if kind == "server":
+        return f"Google 試算表暫時沒有回應（{code}），自動重試後仍沒成功。請稍等幾秒，重新讀取試算表後再操作。"
+    return "連不上 Google 試算表（連線中斷或逾時），自動重試後仍沒成功。請確認網路，重新讀取試算表後再操作。"
+
+
+def plain_sheet_error(exc: BaseException) -> str:
+    """What to show for an error of a sheet step: the plain words when Google
+    was busy, else the error's own text as before."""
+    return sheet_busy_text(exc) or str(exc)
+
+
 def _column_index(reference: object, headers: list[str]) -> int:
     text = str(reference).strip()
     if not text:
@@ -106,6 +162,8 @@ def _csv_export_url(url: str, gid: str) -> str:
 
 
 class SheetReader:
+    on_busy = None      # told once per task (any thread) when a call is tried beyond the usual three
+
     def __init__(self) -> None:
         # The rows the last read() of this thread fetched (A12 / A20 / E12
         # are then taken from the same moment of the sheet, one request less).
@@ -334,7 +392,10 @@ class SheetReader:
             self._worksheet_cache[cache_key] = worksheet
             return worksheet
         except Exception as exc:
-            raise ValidationError(f"Google 試算表 API 錯誤：{exc}") from exc
+            error = ValidationError(f"Google 試算表 API 錯誤：{exc}")
+            if getattr(exc, "_sheet_busy", None):
+                error._sheet_busy = exc._sheet_busy     # still known as busy in this wrapping
+            raise error from exc
 
     def prewarm(self, config: dict[str, Any], tab_names=()) -> None:
         """Open a 方案's sheet (and its other tabs) ahead of time, read only,
@@ -353,34 +414,52 @@ class SheetReader:
         return str(getattr(getattr(worksheet, "spreadsheet", None), "title", "") or "")
 
     def _run_gspread(self, operation, *, attempts: int = 3):
-        last_exc: Exception | None = None
-        transient_markers = (
-            "RemoteDisconnected",
-            "Connection aborted",
-            "Connection reset",
-            "closed connection",
-            "timed out",
-            "timeout",
-            "temporarily unavailable",
-            "429",
-            "500",
-            "502",
-            "503",
-            "504",
-        )
-        for attempt in range(attempts):
+        """One Google call. An error that looks passing is tried again
+        `attempts` times, as always. Google's own 5xx and a dropped connection
+        are tried on for SHEET_BUSY_SECONDS - once per thread (see _BUSY), so
+        a task with several calls waits them once, not once per call - and
+        a slow failure (a timeout) gets no more tries than before. Never on
+        the window's own thread: it must not stand still longer than it did.
+        Every call made through here reads, or writes fixed cells, so a
+        second try cannot write twice. What is given up on is marked for
+        sheet_busy_text()."""
+        transient_markers = _NETWORK_MARKERS + ("429", "500", "502", "503", "504")
+        started = time.monotonic()
+        patient = threading.current_thread() is not threading.main_thread()
+        attempt = 0
+        while True:
             try:
                 return operation()
-            except Exception as exc:  # pragma: no cover - network dependent
-                last_exc = exc
-                message = repr(exc)
-                if attempt >= attempts - 1 or not any(
-                    marker in message for marker in transient_markers
-                ):
+            except Exception as exc:
+                attempt += 1
+                text = repr(exc)
+                if not any(marker in text for marker in transient_markers):
                     raise
-                time.sleep(0.35 * (attempt + 1))
-        if last_exc is not None:
-            raise last_exc
+                kind, code = _busy_kind(exc)
+                if kind == "network" and not any(marker in text for marker in _NETWORK_MARKERS):
+                    kind = ""       # only digits in its text matched: three tries as before
+                wait = min(0.35 * attempt, 2.0)
+                longer = False
+                if patient and kind in ("server", "network"):
+                    until = getattr(_BUSY, "until", None)
+                    if until is None:
+                        until = _BUSY.until = started + SHEET_BUSY_SECONDS
+                    longer = time.monotonic() + wait <= until
+                if attempt >= attempts and not longer:
+                    if kind:
+                        try:
+                            exc._sheet_busy = (kind, code, attempt)
+                        except Exception:
+                            pass        # an error that takes no mark is shown in its own words
+                    raise
+                if attempt == attempts and self.on_busy is not None and not getattr(_BUSY, "told", False):
+                    _BUSY.told = True
+                    try:
+                        self.on_busy("Google 試算表暫時沒有回應，自動再試幾秒。" if kind == "server"
+                                     else "連不上 Google 試算表，自動再試幾秒。")
+                    except Exception:
+                        pass
+                time.sleep(wait)
 
     def resolve_field_targets(
         self,
