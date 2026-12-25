@@ -94,7 +94,8 @@ class CloseLifecycleMixin:
                     self._read_sheet_task(retries=0,settings_context=job['sheet_context'],
                                           settings_config=copy.deepcopy(job['config']['sheet']))
             except Exception as exc:
-                result=dict(kind='error',error=str(exc)[:500])
+                from .sheets import plain_sheet_error
+                result=dict(kind='error',error=plain_sheet_error(exc)[:500])
             self.signals.next_sl_prepared.emit(dict(result,job=job))
         self._start('準備下一筆 SL',task,hide_during=False,pause_live=False)
 
