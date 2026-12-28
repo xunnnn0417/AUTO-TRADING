@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Mapping
 
+from .models import without_commas
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
@@ -35,7 +36,7 @@ FIELDS = (
 
 def decimal_value(value: object) -> Decimal | None:
     try:
-        out = Decimal(str(value).replace(",", "").strip())
+        out = Decimal(without_commas(value).strip())
         return out if out.is_finite() else None
     except (InvalidOperation, ValueError):
         return None
@@ -207,7 +208,7 @@ def normal_trade_amounts(calc, main):
 
 def percent_value(value):
     """「0.50%」→ 0.005; a plain number is taken as already a fraction."""
-    text = str(value if value is not None else "").replace(",", "").strip()
+    text = without_commas(value if value is not None else "").strip()
     if text.endswith("%"):
         number = decimal_value(text[:-1])
         return None if number is None else number / 100

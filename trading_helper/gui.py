@@ -130,17 +130,18 @@ from .margin_check import (
     DAY_HIGH_PRICE, MARGIN_SHEET_REFERENCES, LiveQuote, after_entry_message, block_message,
     check_margin, mt5_quote_factory, percent_text, read_ctrader_day_high,
 )
-from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError
+from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError, without_commas
 from . import fill_progress
 from .automation import REQUIRED_POINTS
 from .sheets import (
-    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, sheet_place, spreadsheet_gid_from_url,
+    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, plain_sheet_link, sheet_place,
+    spreadsheet_gid_from_url,
 )
 from .trading_day import trading_day_key
 from .compact_controls import SmallDisclosureButton
 from . import platform_launch
 from .ui_theme import (
-    DIALOG_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
+    DIALOG_THEME, FILE_CHOOSER_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
 )
 from .delayed_help import DelayedHoverHelp
 from .calibration_status import completion
@@ -1230,6 +1231,11 @@ def typed_number_problem(key: str, value) -> str:
     return ""
 
 
+def _comma_hint(raw: str) -> str:
+    """After 「必須是數字」, for a comma that is not between thousands."""
+    return f"「{raw[:20]}」的小數點請打「.」，不是逗號。" if "," in str(raw) else ""
+
+
 def _checked_number(key: str, value):
     problem = typed_number_problem(key, value)
     if problem:
@@ -1238,7 +1244,7 @@ def _checked_number(key: str, value):
 
 
 def _resolve_relative_decimal(raw: str, base: Decimal | None) -> Decimal:
-    text = raw.replace(",", "").strip()
+    text = without_commas(raw).strip()
     if text.startswith(("=+", "=-")):
         return (base or Decimal("0")) + Decimal(text[1:])
     return Decimal(text)
@@ -1308,6 +1314,15 @@ def _platform_may_be_open(app, platform: str) -> bool:
     names = _platform_title_names(platform)
     return bool(mains) or not windows or any(
         name in str(window.title or "").lower() for window in windows for name in names)
+
+
+def recheck_products(app) -> None:
+    """只填入 (no auto entry): nothing checks the product again before he
+    presses Buy himself, so cTrader's order panel is read again even when it
+    showed this product the last time."""
+    seen = getattr(getattr(app, "automation", None), "product_seen", None)
+    if isinstance(seen, dict):
+        seen.clear()
 
 
 def capture_over_wrong_program(app, platform: str, active) -> str:
@@ -4245,7 +4260,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         price = self.parameter_inputs["internal_entry_price"].text().strip()
         try:
             sl = self._parse_expected_sl_combined(sl)[0] if sl else getattr(item, "expected_sl_points", None)
-            price = Decimal(price.replace(",", "")) if price else getattr(item, "internal_entry_price", None)
+            price = Decimal(without_commas(price)) if price else getattr(item, "internal_entry_price", None)
         except (ValueError, InvalidOperation, AutomationError):
             pass  # changed/invalid text never matches the previously verified values
         return (self._balance_context(), self.auto_entry_on_fill_both.isChecked(),
@@ -8773,7 +8788,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _clear_verified_input_warnings(self, item: TradeInstruction) -> None:
         """Only a successful sheet read, matching the current draft, releases a latch."""
         context = self._trade_settings_context()
-        raw = self.parameter_inputs["internal_balance"].text().replace(",", "").strip().removeprefix("~")
+        raw = without_commas(self.parameter_inputs["internal_balance"].text()).strip().removeprefix("~")
         limits = (self.ruler_sheet_values or {}).get("運算區", {})
         floor, goal = decimal_value(limits.get("F7")), decimal_value(limits.get("B9"))
         pending = self._balance_range_warning_latch
@@ -8785,7 +8800,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         pending = self._expected_sl_warning_latch
         if pending is None or pending[0] != context:
             return
-        raw = self.parameter_inputs["expected_sl_combined"].text().replace(",", "").strip()
+        raw = without_commas(self.parameter_inputs["expected_sl_combined"].text()).strip()
         try:
             draft = self._parse_expected_sl_combined(raw)[0] if raw else item.expected_sl_points
         except (AutomationError, InvalidOperation, ValueError):
@@ -9633,7 +9648,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
             def task() -> None:
                 item = self._require_instruction()
-                self._recheck_products()
+                recheck_products(self)
                 self.automation.fill(platforms[role], role, item)
                 fill_progress.notify("form_" + role)
             _start("填入場內" if role == "internal" else "填入場外",
@@ -11133,7 +11148,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         _tilde, minus, body = self._split_balance_prefix(
             self.parameter_inputs["internal_balance"].text())
         try:
-            current = Decimal(body.replace(",", ""))
+            current = Decimal(without_commas(body))
         except (InvalidOperation, ValueError):
             tell("請先填入場內餘額")
             return
@@ -12019,7 +12034,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
         def apply() -> None:
             try:
-                value = Decimal(price.text().replace(",", "").strip())
+                value = Decimal(without_commas(price.text()).strip())
                 if not value.is_finite():
                     raise InvalidOperation
             except InvalidOperation:
@@ -12162,14 +12177,6 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         raise refused
 
     @timed_operation("填入兩邊與自動進場")
-    def _recheck_products(self) -> None:
-        """只填入 (no auto entry): nothing checks the product again before he
-        presses Buy himself, so cTrader's order panel is read again even when
-        it showed this product the last time."""
-        seen = getattr(getattr(self, "automation", None), "product_seen", None)
-        if isinstance(seen, dict):
-            seen.clear()
-
     def _fill_both_task(
         self, internal_platform: str, external_platform: str,
         auto_entry_requested: bool = False,
@@ -12187,7 +12194,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             raise AutomationError("下一筆 SL 尚未準備完成，未填寫或送單。")
         item = self._require_instruction()
         if not auto_entry_requested:
-            self._recheck_products()
+            recheck_products(self)
         if (auto_entry_requested and not test_scenario and not authorized_reentry_id
                 and duplicate_confirmation is None
                 and refreshed_confirmation is None
@@ -12764,7 +12771,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._start("同步到場外", task, restore_after=False)
 
     def update_manual_entry_price(self) -> None:
-        raw = self.entry_price_input.text().replace(",", "").strip()
+        raw = without_commas(self.entry_price_input.text()).strip()
         if not raw:
             self.manual_entry_price = None
             self.entry_price_value.clear()
@@ -12856,7 +12863,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             values["direction"] = "多" if current_direction == "BUY" else "空"
             labels.append("場內多空")
         for key, entry in self.parameter_inputs.items():
-            raw = halfwidth_number_text(entry.text()).replace(",", "").strip()
+            raw = without_commas(halfwidth_number_text(entry.text())).strip()
             if not raw or (key == "internal_balance" and raw == "~"):
                 # (a lone 「~」 is what LAB shows while it reads the balance
                 # after a close: 更新 said 「場內餘額 必須是數字」)
@@ -12887,7 +12894,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     "internal_balance": "場內餘額",
                     "internal_entry_price": "場內進場點位",
                 }.get(key, key)
-                QMessageBox.warning(self, "交易參數", f"{label} 必須是數字。")
+                QMessageBox.warning(self, "交易參數", f"{label} 必須是數字。" + _comma_hint(raw))
                 return
             except AutomationError as exc:
                 QMessageBox.warning(self, "交易參數", str(exc))
@@ -13072,7 +13079,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             try:
                 task()
             except Exception as exc:
-                if not hasattr(exc, "display_values"):
+                # (without a link to a sheet nothing was sent to one)
+                if not hasattr(exc, "display_values") and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE):
                     self.signals.sheet_validation.emit((self._trade_settings_context(),
                         "更新結果尚未確認，請重新讀取試算表。"))
                 raise
@@ -13184,7 +13192,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def show_internal_external_sl_tp(self) -> None:
         try:
             item = self._require_instruction()
-            raw_entry = self.parameter_inputs["internal_entry_price"].text().replace(",", "").strip()
+            raw_entry = without_commas(self.parameter_inputs["internal_entry_price"].text()).strip()
             computer_entry = getattr(self, "_last_other_device_entry", None)
             if raw_entry:
                 entry_price = _checked_number("internal_entry_price", Decimal(raw_entry))
@@ -13392,7 +13400,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             "internal_entry_price": "場內進場點位",
         }
         for key, entry in self.parameter_inputs.items():
-            raw = halfwidth_number_text(entry.text()).replace(",", "").strip()
+            raw = without_commas(halfwidth_number_text(entry.text())).strip()
             if not raw:
                 continue
             if key == "expected_sl_combined":
@@ -13409,7 +13417,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 else:
                     values[key] = _checked_number(key, Decimal(raw))
             except InvalidOperation:
-                raise AutomationError(f"{labels[key]} 必須是數字。") from None
+                raise AutomationError(f"{labels[key]} 必須是數字。" + _comma_hint(raw)) from None
             if key == "internal_entry_price" and values[key] <= 0:
                 raise AutomationError("場內進場點位必須大於 0。")
         expected_points = values.get(
@@ -13443,13 +13451,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 else None
             )
         except InvalidOperation:
-            raise AutomationError("預期止損點/%數 必須是數字，例如 -6.81 / -1.2。") from None
+            raise AutomationError("預期止損點/%數 必須是數字，例如 -6.81 / -1.2。" + _comma_hint(raw)) from None
         _checked_number("expected_sl_points", points)
         _checked_number("expected_sl_points", percent)
         return points, percent
 
     def _resolve_daily_pnl_input(self, raw: str) -> Decimal:
-        text = raw.replace(",", "").strip()
+        text = without_commas(raw).strip()
         if text.startswith(("=+", "=-")):
             _, base = self._cash_reference_values()
             if base is None and self._balance_warning_active():
@@ -13471,7 +13479,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         old_balance, current_pnl = self._cash_reference_values()
         if self.instruction is None and (old_balance is None or current_pnl is None):
             raise AutomationError("請先讀取試算表。")
-        text = raw.replace(",", "").strip()
+        text = without_commas(raw).strip()
         if not text.startswith("~"):
             value = Decimal(text)
             return value, current_pnl or Decimal("0")
@@ -13548,6 +13556,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             else self.external_platform.currentText()
         )
         role_text = "場內" if role == "internal" else "場外"
+        if platform in (SIDE_OTHER, SIDE_NONE):
+            QMessageBox.information(self, "不用綁定", f"{role_text}選的是「{platform}」，這台電腦不用綁定{role_text}視窗。")
+            return False
         if platform not in PLATFORMS:
             QMessageBox.warning(self, "請選擇平台", f"請先選擇{role_text}交易平台。")
             return False
@@ -13698,7 +13709,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         ).get(role, "")
                         if previous_account:
                             raise AutomationError("無法確認新視窗帳號，原綁定已保留。")
-                        account_message = "；帳號位置未校準"
+                        account_message = ("；還沒讀到帳號號碼：cTrader 還沒登入的話，請登入後再綁定一次；"
+                                           "已經登入就把 cTrader 放到最大，再綁定一次")
                     launch, launch_note = self._launch_for_binding(
                         platform, role, target_pid)
                     account_message += launch_note
@@ -18508,7 +18520,7 @@ class RestCloseSettingsDialog(ThemedDialog):
         super().keyPressEvent(event)
 
     def _save_day_start(self) -> bool:
-        text = halfwidth_number_text(self.day_start_input.text()).replace(",", "").strip()
+        text = without_commas(halfwidth_number_text(self.day_start_input.text())).strip()
         record = self.app._day_start_record()
         if not text:
             self._show_day_start()        # emptied: keep the current record
@@ -19262,6 +19274,9 @@ class SettingsDialog(ThemedDialog):
     def _update_gid_preview(self) -> None:
         url = self.sheet_fields.get("spreadsheet_url")
         pasted = url.text() if url else ""
+        if pasted != plain_sheet_link(pasted):
+            url.setText(plain_sheet_link(pasted))       # comes back here
+            return
         gid = spreadsheet_gid_from_url(pasted)
         self.gid_preview.setText(
             # 「檔案 > 共用 > 發布到網路」 gives a link LAB cannot read; it was
@@ -19291,15 +19306,27 @@ class SettingsDialog(ThemedDialog):
         picker.setNameFilters(["JSON 檔案 (*.json)", "所有檔案 (*.*)"])
         # Where the key is: beside the one in use, else in 「下載」 (it opened
         # in LAB's own folder, 使用者 2026-12-28).
-        from PySide6.QtCore import QStandardPaths
+        from PySide6.QtCore import QStandardPaths, QUrl
+        from PySide6.QtWidgets import QTreeView
         used = self.sheet_fields["service_account_file"].text().strip()
         picker.setDirectory(str(Path(used).parent) if used and Path(used).is_file()
                             else QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))
         picker.setParent(dialog, Qt.Widget)
         picker.accepted.connect(dialog.accept)
         picker.rejected.connect(dialog.reject)
+        for part, word in ((QFileDialog.LookIn, "位置："), (QFileDialog.FileName, "檔名："),
+                           (QFileDialog.FileType, "檔案類型："), (QFileDialog.Accept, "開啟"),
+                           (QFileDialog.Reject, "取消")):
+            picker.setLabelText(part, word)
+        places = [QStandardPaths.writableLocation(place) for place in (
+            QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation, QStandardPaths.DocumentsLocation)]
+        picker.setSidebarUrls([QUrl.fromLocalFile(place) for place in places if place])
+        files = picker.findChild(QTreeView)
+        if files is not None:
+            files.sortByColumn(3, Qt.DescendingOrder)       # the key just downloaded is on top
+            files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         layout.addWidget(picker)
-        dialog.setStyleSheet(DIALOG_THEME)
+        dialog.setStyleSheet(DIALOG_THEME + FILE_CHOOSER_THEME)
         dialog.install_chrome()
         return dialog, picker
 

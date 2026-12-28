@@ -1,8 +1,10 @@
 """指錯地方、貼錯表（2026-12-28）：平倉按鈕指到清單外、網頁版和 MT4、藏起來的欄位、
 掛單畫面、貼到別的分頁。一律不按、不存、不寫，並且說怎麼做。離線，不碰任何平台。"""
 import os
+import tempfile
 import unittest
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
 
@@ -12,12 +14,14 @@ import requests
 
 from trading_helper import bulk_close_calibration as bulk
 from trading_helper import calibration_scan, gui, platform_launch
-from trading_helper.auto_entry import Position
+from trading_helper.auto_entry import AutoEntryJournal, AutoEntryWorkflow, Position
 from trading_helper.calibration_scan import Candidate, ScanReport, inspect_all_targets
 from trading_helper.demo_broker_port import DemoAccount, DemoUiBrokerPort
-from trading_helper.models import ValidationError, _decimal
+from trading_helper.entry_status_report import summarize_interruption_reason
+from trading_helper.models import ValidationError, _decimal, without_commas
+from trading_helper.products import apply_sheet_product
 from trading_helper.position_calibration import scan_position_grid, select_modify_dialog
-from trading_helper.sheets import SheetReader, no_network_text, open_failure_text, plain_sheet_error
+from trading_helper.sheets import SheetReader, no_network_text, open_failure_text, plain_sheet_error, plain_sheet_link
 from trading_helper.windows import AutomationError, WindowInfo
 
 from test_position_calibration_live_structure import Node
@@ -34,6 +38,7 @@ class CloseButtonPlaceTests(unittest.TestCase):
                 (LIST, (1905, 830), True), (LIST, (1950, 830), True),          # the last column, a little past it
                 (LIST, (960, 300), False), (LIST, (400, 70), False),           # the chart's Buy, 「新訂單」
                 (LIST, (100, 830), False), (LIST, (1905, 990), False),
+                ((62, 800, 3400, 970), (1600, 830), True),                     # a very wide screen
                 ((), (1905, 830), False),                                      # MT5 on another tab
                 (None, (960, 300), True)):                                     # cannot be told: as before
             for platform in ("cTrader", "MT5"):
@@ -89,6 +94,7 @@ class CaptureTests(WindowCase):
                 patch.object(self.w.windows, "cursor_position", return_value=at), \
                 patch.object(self.w.windows, "relative_point", return_value={"x": .5, "y": .5, "x_px": 9, "y_px": 9}), \
                 patch.object(gui, "process_id_for_window", return_value=77), \
+                patch.object(gui, "_platform_process_ids", return_value={77}), \
                 patch.object(platform_launch, "program_name", return_value=program), \
                 patch.object(platform_launch, "opened_as_admin", return_value=False), \
                 patch.object(bulk, "position_list_rect", return_value=LIST), \
@@ -134,7 +140,7 @@ class BindingTests(WindowCase):
         return told[0], self.w.store.data["platforms"]["MT5"]["window_title"] == before
 
     def test_only_the_desktop_program_is_bound(self):
-        for title, program, words in (("12345 - Demo: XAUUSD - Chrome", "chrome.exe", "下載電腦版的 MT5"),
+        for title, program, words in (("12345 - MetaTrader 5 Web - Chrome", "chrome.exe", "下載電腦版的 MT5"),
                                       ("12345 - Demo - MetaTrader 4", "terminal.exe", "只能用 MT5")):
             with self.subTest(title):
                 told, kept = self.bind(title, program)
@@ -265,6 +271,24 @@ class OtherSheetTests(unittest.TestCase):
             with self.subTest(title=title, cells=cells):
                 self.assertEqual(sorted(written), ["A6", "C6", "D6", "E6"])
 
+    def test_a_copied_tab_with_an_empty_direction_is_written(self):
+        """The tab copied for a second account, its direction cleared after
+        the close: neither the balance nor LAB's own 多／空 could be written."""
+        columns = {**self.CONFIG["columns"], "internal_lot": "E8"}
+        labels = {"C3": "場內多空(可改)", "C5": "場內餘額(可改)", "E7": "修改後場內手數(倉位)"}
+        for title, cells, direction, fine in (
+                ("「主要計算區」的副本", {}, "C4", True), ("Copy of 主要計算區", {}, "C4", True),
+                ("帳號二", labels, "C4", True), ("帳號二", {"C5": "餘額"}, "C4", False), ("帳號二", {}, "BUY", True)):
+            reader, written = self.reader(title, cells)
+            config = {**self.CONFIG, "columns": {**columns, "direction": direction}}
+            with self.subTest(title=title, cells=cells, direction=direction):
+                if fine:
+                    reader.write_field_values(config, {"internal_balance": "50310"})
+                else:
+                    with self.assertRaisesRegex(ValidationError, "沒有寫入任何數值"):
+                        reader.write_field_values(config, {"internal_balance": "50310"})
+                self.assertEqual(written, ["C6"] if fine else [])
+
     def test_the_words_when_google_is_not_reached(self):
         offline = requests.exceptions.ConnectionError("HTTPSConnectionPool(host='x', port=443): Max retries exceeded")
         for error, words in ((offline, "確認網路"),
@@ -288,6 +312,154 @@ class OtherSheetTests(unittest.TestCase):
             _decimal("#REF!", "場內手數")
         with self.assertRaisesRegex(ValidationError, "還在計算"):
             _decimal("載入中...", "場內手數")
+
+
+class DecimalCommaTests(WindowCase):
+    """「0,40」 is 0.40 where the decimal point is a comma; it was read as 40 lots."""
+
+    def test_only_commas_between_thousands_are_taken_out(self):
+        for text, number in (("50,000.00", "50000.00"), ("-1,234.5", "-1234.5"), ("1,234,567", "1234567"),
+                             ("~50,310.5", "~50310.5"), ("$50,000.00", "$50000.00"), ("=+1,000", "=+1000"),
+                             ("0.40", "0.40"), ("", "")):
+            self.assertEqual(without_commas(text), number)
+        for text in ("0,40", "-6,5", "50,00", "0,400", "50.310,00", "50,0000"):
+            self.assertEqual(without_commas(text), text)
+
+    def test_a_lot_with_a_decimal_comma_is_refused(self):
+        self.assertEqual(_decimal("0.40", "場內手數"), Decimal("0.40"))
+        self.assertEqual(_decimal("1,250.5", "場內手數"), Decimal("1250.5"))
+        with self.assertRaisesRegex(ValidationError, "語言代碼"):
+            _decimal("0,40", "場內手數")
+
+    def test_such_a_sheet_is_neither_read_nor_written(self):
+        from test_sheets_url_gid import SpreadsheetUrlGidTests
+        for region, fine in (("de_DE", False), ("vi_VN", False), ("zh_TW", True), ("en_US", True), ("es_MX", True), ("", True)):
+            fake, book, tabs = SpreadsheetUrlGidTests._book((7, "主要計算區"))
+            tabs[0].spreadsheet = NS(locale=region)
+            config = {"spreadsheet_url": "https://docs.google.com/spreadsheets/d/book/edit#gid=7",
+                      "service_account_file": "key.json"}
+            with self.subTest(region), patch.dict("sys.modules", {"gspread": fake}):
+                reader = SheetReader()
+                if fine:
+                    self.assertIs(reader._open_gspread_worksheet(config), tabs[0])
+                else:
+                    for _again in range(2):
+                        with self.assertRaisesRegex(ValidationError, "語言代碼"):
+                            reader._open_gspread_worksheet(config)
+
+    def test_a_typed_decimal_comma_is_told_and_not_used(self):
+        item = NS(expected_sl_points=Decimal("-5"))
+        for key, typed in (("expected_sl_combined", "-6,5"), ("internal_balance", "50310,5"),
+                           ("internal_entry_price", "4100,3")):
+            for entry in self.w.parameter_inputs.values():
+                entry.clear()
+            self.w.parameter_inputs[key].setText(typed)
+            with self.subTest(key), self.assertRaisesRegex(AutomationError, "小數點請打「.」"):
+                self.w._instruction_with_parameter_overrides(item)
+
+
+class NewUserSettingTests(WindowCase):
+    def test_a_product_lab_does_not_trade_is_not_taken_for_gold(self):
+        values = {"symbol": "GOLD", "point_size": "0.01"}
+        for name in ("US100", "比特幣", "BTCUSD", "白銀", "XAGUSD", "EURUSD", "GBP/JPY.r", "原油"):
+            with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得") as caught:
+                apply_sheet_product(values, name)
+            self.assertIn("NAS100", str(caught.exception))
+        for name in ("", "GOLD", "gold", "黃金", "XAUUSD", "XAUUSD.r", "商品", "50000", "Lark 一階"):   # as always
+            self.assertIs(apply_sheet_product(values, name), values)
+        self.assertEqual(apply_sheet_product(values, "NAS100")["symbol"], "NAS100")
+
+    def test_a_link_of_a_browser_with_several_accounts(self):
+        plain = "https://docs.google.com/spreadsheets/d/made-up_1/edit?gid=5#gid=5"
+        for link in (plain, plain.replace("spreadsheets/", "spreadsheets/u/1/"),
+                     plain.replace("com/", "com/a/school.example/")):
+            self.assertEqual(plain_sheet_link(link), plain)
+        settings = gui.SettingsDialog(self.w)
+        self.addCleanup(settings.deleteLater)
+        box = settings.sheet_fields["spreadsheet_url"]
+        box.setText(plain.replace("spreadsheets/", "spreadsheets/u/1/"))
+        self.assertEqual(box.text(), plain)
+        self.assertIn("GID 5", settings.gid_preview.text())
+
+    def test_the_key_file_window_is_chinese_and_can_be_read(self):
+        settings = gui.SettingsDialog(self.w)
+        dialog, picker = settings._create_service_account_file_dialog()
+        for thing in (settings, dialog):
+            self.addCleanup(thing.deleteLater)
+        self.assertEqual(picker.labelText(gui.QFileDialog.LookIn), "位置：")
+        self.assertEqual(picker.labelText(gui.QFileDialog.Reject), "取消")
+        self.assertIn("QFileDialog QTreeView", dialog.styleSheet())
+        self.assertTrue(picker.sidebarUrls())
+
+    def test_the_line_that_says_where_to_go_is_shown(self):
+        said = summarize_interruption_reason("還沒選金鑰檔。\n請到「編輯」選好。", next_step=True)
+        self.assertEqual(said, "還沒選金鑰檔。\n請到「編輯」選好。")
+        # Where a trade may be open the receipt stays as it was.
+        self.assertEqual(summarize_interruption_reason("甲。\n請到「編輯」選好。"), "甲。\n詳細原因見操作記錄。")
+
+    def test_a_side_without_a_platform_needs_no_binding(self):
+        self.w.external_platform.setCurrentText(gui.SIDE_OTHER)
+        with patch.object(gui.QMessageBox, "information") as told, patch.object(gui.QMessageBox, "warning") as warned:
+            self.assertFalse(self.w.bind_role_window("external"))
+        self.assertIn("不用綁定", told.call_args.args[2])
+        warned.assert_not_called()
+
+    def test_without_a_sheet_link_no_unconfirmed_update_is_left(self):
+        self.w.store.data["sheet"]["spreadsheet_url"] = ""
+        with patch.object(self.w, "_start") as start:
+            self.w._write_trade_parameter_values({"internal_balance": "43210"}, "場內餘額", busy=True)
+        seen = []
+        self.w.signals.sheet_validation.connect(seen.append)
+        with self.assertRaisesRegex(ValidationError, "尚未填入 Google 試算表網址"):
+            start.call_args.args[1]()
+        self.assertEqual(seen, [])
+
+
+class OneSideEntryWordsTests(unittest.TestCase):
+    def stopped(self, presses):
+        port = NS(click_attempts=0, verify_order_form=lambda *_a, **_k: None)
+        with tempfile.TemporaryDirectory() as folder:
+            flow = AutoEntryWorkflow(port, AutoEntryJournal(Path(folder) / "j.json"), lambda: None, lambda _t: None)
+
+            def submit(*_a, **_k):
+                port.click_attempts += presses
+                raise AutomationError("cTrader 帳號欄位不唯一")
+            flow._submit_and_confirm = submit
+            item = NS(internal=NS(lot=Decimal("0.4"), sl_points=1, tp_points=1), internal_direction="BUY")
+            with self.assertRaises(AutomationError) as caught:
+                flow.run_single(item, "internal", "cTrader", "p", "u", prepared=dict(
+                    account=None, key="k", before=(), symbol="GOLD"))
+        return summarize_interruption_reason(str(caught.exception), next_step=True)
+
+    def test_after_the_press_nothing_says_press_again(self):
+        said = self.stopped(1)
+        self.assertIn("看這筆有沒有成交", said)
+        self.assertNotIn("再按一次", said)
+        self.assertIn("再按一次", self.stopped(0))      # nothing was pressed: as before
+
+
+class PhoneBrowserTests(unittest.TestCase):
+    IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15"
+    ANDROID = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
+
+    def hint(self, agent):
+        from PySide6.QtQml import QJSEngine
+        from trading_helper import remote_mobile
+        lines = [line for line in remote_mobile.JS.splitlines()
+                 if line.startswith(("const insideApp=", "const appleDevice=", "const outsideText=", "const whyNoPush="))]
+        self.assertEqual(len(lines), 4)
+        engine = QJSEngine()
+        return engine.evaluate("const navigator={userAgent:%r,platform:'',maxTouchPoints:5};" % agent
+                               + "\n".join(lines) + "\nwhyNoPush()").toString()
+
+    def test_each_phone_is_told_its_own_way(self):
+        self.assertEqual(self.hint(self.IPHONE + " Version/18.5 Mobile Safari/604.1"),
+                         "iPhone 請先加入主畫面，再從圖示開啟以啟用通知。")               # as before
+        self.assertIn("改用 Chrome", self.hint("Mozilla/5.0 (Android 15; Mobile) Gecko Firefox/133.0"))
+        for agent, browser in ((self.IPHONE + " Safari Line/14.20.0", "Safari"), (self.ANDROID + " Line/14.20.0/IAB", "Chrome")):
+            said = self.hint(agent)
+            self.assertIn("用預設瀏覽器開啟", said)
+            self.assertIn(browser, said)
 
 
 if __name__ == "__main__":

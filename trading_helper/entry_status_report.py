@@ -10,7 +10,11 @@ import re
 
 
 # After an order may have gone out nothing may sound like 「press it again」.
-_MAYBE_SENT = re.compile(r"送單後|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
+_MAYBE_SENT = re.compile(r"送單後|已按過送單鍵|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
+def may_have_sent(text: str) -> bool:
+    return bool(_MAYBE_SENT.search(str(text or "")))
+
+
 _WHAT_TO_DO = tuple((re.compile(pattern), advice) for pattern, advice in (
     (r"MT5.*(?:訂單視窗|訂單對話框|下單視窗|送單鍵)",
      "在 MT5 把開著的訂單視窗都關掉，再按一次。如果 Sell、Buy 是灰色的，代表休市、"
@@ -87,6 +91,11 @@ def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> st
     if len(first) > 180:
         first = first[:177].rstrip() + "…"
     advice = what_to_do(raw) if next_step else ""
+    if next_step and not advice:
+        # 「還沒選金鑰檔…」 was shown without its second line, where to choose it.
+        told = next((line for line in lines[1:] if line.startswith("請") and len(line) <= 180), "")
+        if told:
+            return f"{first}\n{told}" + ("" if len(lines) == 2 and lines[0] == first else "\n詳細原因見操作記錄。")
     advice = f"\n\n怎麼做：{advice}" if advice else ""
     if len(lines) > 1 or len(raw) > len(first):
         return f"{first}\n詳細原因見操作記錄。{advice}"

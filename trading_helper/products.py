@@ -1,7 +1,7 @@
 """Built-in product table: gold (unchanged) plus US / world indices.
 
 Only an exact index name in the sheet's product cell (主要計算區 D2) moves
-LAB onto an index. Anything else there - 黃金, blank, 白銀, a typo - keeps
+LAB onto an index. Anything else there - 黃金, blank, a note, a typo - keeps
 every gold path exactly as before; this module then changes nothing.
 
 Index specs are looked up in advance, never typed by the user:
@@ -25,6 +25,8 @@ import re
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+from .models import without_commas
 
 PRODUCT_CELL = "D2"
 # 運算區「目前商品」固定格（試算表 2026-12-07 加）：
@@ -125,6 +127,21 @@ def index_from_sheet(text) -> IndexProduct | None:
         if name in {_plain(alias) for alias in product.sheet_names}:
             return product
     return None
+
+
+_CURRENCY = "(?:USD|EUR|GBP|JPY|CHF|AUD|NZD|CAD|CNH|HKD|SGD|TWD|MXN|ZAR|SEK|NOK|TRY)"
+_OTHER_PRODUCT = re.compile(
+    r"(?:XAG|SILVER|白銀|BTC|XBT|比特幣|ETH|以太幣|USOIL|UKOIL|WTI|BRENT|XTI|XBR|原油|NATGAS|XNG|天然氣|XPT|XPD|白金|鈀金).*"
+    rf"|{_CURRENCY}/?{_CURRENCY}(?:[.+#!_-]?[A-Z]{{0,4}})?")
+
+
+def other_product_named(text) -> bool:
+    """The product cell names something LAB does not trade (US100, 比特幣, 白銀,
+    EURUSD). It was taken for gold without a word. Anything else that is not
+    an index (blank, 黃金, a note in an old sheet) stays gold, as always."""
+    name = _plain(text)
+    return bool(name) and index_from_sheet(text) is None and (
+        index_product(name) is not None or bool(_OTHER_PRODUCT.fullmatch(name)))
 
 
 def index_product(symbol) -> IndexProduct | None:
@@ -441,7 +458,7 @@ def index_currency_block(item) -> str:
 
 
 def _calc_number(calc, cell) -> Decimal | None:
-    raw = str((calc or {}).get(cell, "") or "").replace(",", "").strip()
+    raw = without_commas((calc or {}).get(cell, "") or "").strip()
     try:
         number = Decimal(raw)
     except (InvalidOperation, ValueError):
@@ -486,6 +503,12 @@ def apply_sheet_product(mapped: dict, product_text, calc: dict | None = None) ->
     """
     product = index_from_sheet(product_text)
     if product is None:
+        if other_product_named(product_text):
+            from .models import ValidationError
+            raise ValidationError(
+                f"試算表的商品（主要計算區 {PRODUCT_CELL}）寫的是「{str(product_text).strip()[:20]}」，LAB 不認得這個名字。"
+                "請改成 GOLD 或 " + "、".join(code for code in INDEX_PRODUCTS if code not in PAUSED_INDICES)
+                + "，再按「重新讀取」。")
         return mapped
     original_e4 = mapped.get("original_sl_points", "")
     result = dict(mapped)
@@ -495,7 +518,7 @@ def apply_sheet_product(mapped: dict, product_text, calc: dict | None = None) ->
     result["original_sl_points"] = ""
     step = Decimal(1).scaleb(-product.price_digits)
     for field in _DISTANCE_FIELDS:
-        raw = str(result.get(field, "")).replace(",", "").strip()
+        raw = without_commas(result.get(field, "")).strip()
         try:
             number = Decimal(raw)
         except (InvalidOperation, ValueError):

@@ -199,7 +199,8 @@ def close_button_problem(handle, platform, x, y) -> str:
              else "MT5 下面「交易」分頁（沒有就按 Ctrl+T）")
     if rect:
         left, top, right, bottom = rect
-        if (left + right) / 2 <= x <= right + 40 and top <= y <= bottom:
+        # (a quarter, not half: on a very wide screen the columns may end early)
+        if left + (right - left) / 4 <= x <= right + 40 and top <= y <= bottom:
             return ""
     return f"這個位置不在持倉清單的右邊。平倉按鈕在{where}那筆持倉的最右邊。"
 

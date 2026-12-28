@@ -23,6 +23,8 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 import random
 import time
 
+from .models import without_commas
+
 KEY = "random_tpsl"
 FIELDS = ("tp_up", "tp_down", "sl_down")
 # Shown faintly until the 方案 confirms its own range (final defaults: later).
@@ -119,7 +121,7 @@ def limit_lines_read(values) -> bool:
 
 def _line_number(text) -> Decimal | None:
     try:
-        value = Decimal(str(text).replace(",", "").replace("$", "").strip())
+        value = Decimal(without_commas(text).replace("$", "").strip())
     except (InvalidOperation, ValueError):
         return None
     return value if value.is_finite() else None

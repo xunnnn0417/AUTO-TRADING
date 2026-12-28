@@ -138,7 +138,8 @@ class OpenPlatformsTests(unittest.TestCase):
         self.w.store.data["platforms"]["cTrader"].pop("launch", None)
         with patch.object(self.w, "_show_platform_launch_note") as shown:
             self.w.open_platforms(False)
-        self.assertIn("請重新綁定", shown.call_args.args[0])
+        self.assertIn("還沒記住要開哪個平台", shown.call_args.args[0])
+        self.assertIn("「編輯」綁定", shown.call_args.args[0])
         self.w._refresh_open_platforms_menu()
         self.assertIn("需重新綁定", self.w.open_current_platforms_action.text())
 

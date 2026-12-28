@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .models import DIRECTIONS, TradeInstruction, ValidationError
+from .models import DECIMAL_COMMA_TEXT, DIRECTIONS, TradeInstruction, ValidationError, without_commas
 from .products import (
     INDEX_CALC_CELLS, INDEX_CALC_TAB, PRODUCT_CELL, apply_sheet_product, index_from_sheet,
 )
@@ -222,6 +222,12 @@ def sheet_place(link: str) -> tuple[str, str] | None:
     return (found.group(1), gid) if found and gid else None
 
 
+def plain_sheet_link(link: str) -> str:
+    """The link as Google gives it to a single account: a browser signed in
+    to several puts 「/u/1/」 in it, a company account 「/a/公司/」."""
+    return re.sub(r"(docs\.google\.com/)(?:a/[\w.-]+/)?(spreadsheets/)(?:u/\d+/)?(?=d/)", r"\1\2", str(link or ""))
+
+
 def spreadsheet_gid_from_url(url: str) -> str:
     """Read the selected worksheet ID from a Google Sheets URL, if present."""
     try:
@@ -269,6 +275,11 @@ def _csv_export_url(url: str, gid: str) -> str:
 
 
 MAIN_TAB = "主要計算區"
+# Regions whose sheets write 0,40 for 0.40: read as 40, and 50310.00 written
+# there is a text to its formulas.
+DECIMAL_COMMA = re.compile(
+    r"(?:de_(?:DE|AT)|fr_(?:FR|BE|CA)|es_(?:ES|AR|CL|CO)|it_IT|pt_(?:BR|PT)|nl_(?:NL|BE)|ru_RU|pl_PL|tr_TR|vi_VN|(?:id|in)_ID"
+    r"|da_DK|sv_SE|(?:no|nb)_NO|fi_FI|cs_CZ|sk_SK|hu_HU|ro_RO|bg_BG|uk_UA|el_GR|hr_HR|sl_SI|sr_RS|lt_LT|lv_LV|et_EE)")
 # A tab LAB itself reads by this name beside the 方案's own tab: a link to it
 # is never the 方案's tab.
 OTHER_TABS = ("運算區",)
@@ -394,12 +405,12 @@ class SheetReader:
                 source_rows.append(source_row)
             elif field == "estimated_price":
                 try:
-                    float(str(value).replace(",", ""))
+                    float(without_commas(value))
                 except ValueError:
                     value = ""
             elif field == "point_size":
                 try:
-                    float(str(value).replace(",", ""))
+                    float(without_commas(value))
                 except ValueError:
                     value = defaults.get("point_size", "0.0001")
             elif field == "price_digits":
@@ -453,7 +464,7 @@ class SheetReader:
         return self._run_gspread(lambda: worksheet.get_all_values())
 
     def _open_gspread_worksheet(self, config: dict[str, Any]):
-        spreadsheet_url = str(config.get("spreadsheet_url", "")).strip()
+        spreadsheet_url = plain_sheet_link(str(config.get("spreadsheet_url", "")).strip())
         if not spreadsheet_url:
             raise ValidationError(MISSING_SPREADSHEET_URL_MESSAGE)
         try:
@@ -500,7 +511,8 @@ class SheetReader:
                     # is picked for the user: another tab of the same book
                     # may hold another account's numbers.
                     raise ValidationError(
-                        f"網址裡沒有指定分頁，試算表裡也沒有叫「{worksheet_name}」的分頁。"
+                        "網址裡沒有指定分頁" + ("" if worksheet_name == "Sheet1" else
+                                                f"，試算表裡也沒有叫「{worksheet_name}」的分頁") + "。"
                         "請打開試算表、點到要用的分頁，從瀏覽器網址列複製網址（結尾有 gid=數字），"
                         "貼到「編輯 → 試算表設定」。"
                     )
@@ -512,6 +524,10 @@ class SheetReader:
                             "貼到「編輯 → 試算表設定」。"
                         )
                     raise gspread.exceptions.WorksheetNotFound(worksheet_name)
+                region = getattr(getattr(worksheet, "spreadsheet", None), "locale", "")
+                if isinstance(region, str) and DECIMAL_COMMA.fullmatch(region.replace("-", "_")):
+                    self._workbook_tabs.pop(book_key, None)     # asked again after he changed it
+                    raise ValidationError(DECIMAL_COMMA_TEXT)
                 title = str(getattr(worksheet, "title", "") or "").strip()
                 if target[0] == "gid" and title in OTHER_TABS:
                     # The link was copied with another tab of the book open.
@@ -695,14 +711,28 @@ class SheetReader:
         stood in those cells (2026-12-28). A tab called 主要計算區 is one;
         any other must show a direction in its 方向 cell."""
         title = str(getattr(worksheet, "title", "") or "").strip()
-        if not title or title == MAIN_TAB or config.get("_worksheet_name_override"):
+        # (「主要計算區」的副本, Copy of 主要計算區: the tab copied for another account)
+        if not title or MAIN_TAB in title or config.get("_worksheet_name_override"):
             return
-        reference = str(config.get("columns", {}).get("direction", "")).strip()
-        if not reference:
+        columns = config.get("columns", {})
+        reference = str(columns.get("direction", "")).strip()
+        if not reference or reference.upper() in DIRECTIONS:
             return
         cell = self._target_for_reference(worksheet, config, reference, source_row=source_row)
-        shown = str(self._batch_get_values(worksheet, [cell]).get(cell, "")).strip()
-        if shown.upper() in DIRECTIONS:
+        # A renamed copy whose direction is empty: its labels still tell.
+        labels = {}
+        for field, words in (("direction", ("多空", "方向")), ("internal_balance", ("餘額",)),
+                             ("internal_lot", ("手數", "倉位"))):
+            try:
+                row, column = _cell_position(str(columns.get(field, "")).strip())
+            except ValidationError:
+                continue
+            if row > 0:
+                labels[_a1_notation(row - 1, column)] = words
+        found = self._batch_get_values(worksheet, list(dict.fromkeys((cell, *labels))))
+        shown = str(found.get(cell, "")).strip()
+        if shown.upper() in DIRECTIONS or sum(
+                any(word in str(found.get(place, "")) for word in words) for place, words in labels.items()) >= 2:
             return
         raise ValidationError(
             f"網址指到的「{title}」分頁看起來不是放交易數值的那一頁"

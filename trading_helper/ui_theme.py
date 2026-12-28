@@ -541,6 +541,27 @@ QToolTip {
 }
 """
 
+# The file chooser inside a LAB window: its list was pale words on white.
+FILE_CHOOSER_THEME = """
+QFileDialog QTreeView, QFileDialog QListView {
+    background: #16151b; color: #eae8f0; border: 1px solid #2c2a33; outline: 0;
+    selection-background-color: #4b3a86; selection-color: #ffffff;
+}
+QFileDialog QTreeView::item { padding: 3px 2px; }
+QFileDialog QTreeView::item:selected, QFileDialog QListView::item:selected { background: #4b3a86; color: #ffffff; }
+QFileDialog QHeaderView { background: #1c1a22; }
+QFileDialog QHeaderView::section {
+    background: #1c1a22; color: #c9c5d3; border: none; border-right: 1px solid #2c2a33; padding: 4px 6px;
+}
+QFileDialog QToolButton {
+    background: #d8d5df; border: 1px solid #36343d; border-radius: 4px;
+    min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px; padding: 0;
+}
+QFileDialog QToolButton:hover { background: #ffffff; }
+QFileDialog QToolButton:disabled { background: #3a3842; }
+"""
+
+
 DIALOG_THEME = """
 QDialog {
     background: #101014;

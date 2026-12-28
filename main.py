@@ -162,6 +162,11 @@ def main() -> None:
     from trading_helper.update_ui import UpdateController
 
     qt = QApplication(sys.argv)
+    # Qt's own words (the file chooser, the right-click menu of a box) in Chinese.
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+    words = QTranslator(qt)
+    if words.load("qtbase_zh_TW", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+        qt.installTranslator(words)
     if APP_ICON.exists():
         qt.setWindowIcon(QIcon(str(APP_ICON)))
     mutex, is_first = acquire_single_instance()
