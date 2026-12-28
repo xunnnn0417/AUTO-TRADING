@@ -377,7 +377,8 @@ class NewUserSettingTests(WindowCase):
         for name in ("XAG/XAU", "SILVER/GOLD", "BTCXAU", "XAUEUR", "XAUUSDT", "GOLDMAN SACHS"):
             with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
                 apply_sheet_product(values, name, label=label)
-        for name in ("XAUUSD SILVER", "GOLD SILVER", "Barrick Gold", "XAUUSD/EUR", "GOLD NAS100"):
+        for name in ("XAUUSD SILVER", "GOLD SILVER", "Barrick Gold", "XAUUSD/EUR", "GOLD NAS100", "道瓊(XAUUSD)",
+                     "XAUUSD 那斯達克", "XAUUSD 歐元", "MGC (XAUUSD)"):
             with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
                 apply_sheet_product(values, name, label=label)
         for name in ("Gold (XAUUSD)", "XAUUSD(GOLD)", "XAU/USD Gold", "OANDA:XAUUSD", "XAUUSD Bybit", "GOLD XAUUSD"):

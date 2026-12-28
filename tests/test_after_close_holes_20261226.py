@@ -87,6 +87,55 @@ class ReloadWaitsForTheCloseTests(AfterCloseCase):
         self.assertFalse(card.get("balance"))
         self.assertEqual(self.pushes.call_args.args[0], "平倉後餘額尚未更新")
 
+    def test_a_failed_write_is_told_by_what_the_sheet_holds_afterwards(self):
+        """No permission: the next read said 「餘額已更新」 over the old balance.
+        Written, only the answer was lost: the read that finds it tells so."""
+        cells = {"A6": "-120.00", "C4": "多", "C6": "49,500.00", "D1": "標的", "D2": "黃金", "E4": "-5.8",
+                 "E6": "-6.50", "E8": "0.40", "F6": "9.10", "G6": "-9.6", "G8": "0.30", "H6": "6.0"}
+        self.w.store.data["sheet"].update(mode="service_account", data_layout="cells",
+                                          spreadsheet_url="https://docs.google.com/spreadsheets/d/x/edit#gid=1")
+
+        class Tab:
+            title, id = "主要計算區", 1
+
+            def __init__(self, reached):
+                self.cells, self.reached = dict(cells), reached
+
+            def get_all_values(self):
+                rows = [[""] * 10 for _ in range(60)]
+                for place, text in self.cells.items():
+                    rows[int(place[1:]) - 1][ord(place[0]) - 65] = text
+                return rows
+
+            def batch_get(self, places):
+                return [[[self.cells[place]]] if place in self.cells else [] for place in places]
+
+            def batch_update(self, data, **_kw):
+                if self.reached:
+                    self.cells.update({row["range"]: row["values"][0][0] for row in data})
+                raise RuntimeError("made-up")
+
+        for reached, titles in ((False, []), (True, ["餘額已更新 · 交易資料待確認"])):
+            tab, started = Tab(reached), []
+            with self.subTest(reached=reached), \
+                    patch.object(self.w.reader, "_open_gspread_worksheet", return_value=tab), \
+                    patch.object(self.w, "_refresh_ruler"), patch.object(gui.QMessageBox, "warning"), \
+                    patch.object(self.w, "_start", side_effect=lambda _name, task, **_kw: started.append(task)), \
+                    patch.object(self.w, "_after_close_notice") as told:
+                self.w._read_sheet_task()
+                self.qtapp.processEvents()
+                card = self.close_by_tp(ticket=f"made-up-{reached}")
+                self.balance_read("50310.25")
+                self.assertEqual(len(started), 1)
+                with self.assertRaises(RuntimeError):
+                    started[0]()
+                self.qtapp.processEvents()
+                told.reset_mock()
+                self.w._read_sheet_task()
+                self.qtapp.processEvents()
+                self.assertEqual([call.args[0] for call in told.call_args_list], titles)
+                self.assertEqual(bool(card.get("balance_verified")), reached)
+
     def test_a_write_that_started_is_still_told_by_its_read_back(self):
         self.close_by_tp()
         self.writes()

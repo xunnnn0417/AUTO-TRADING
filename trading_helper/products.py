@@ -136,6 +136,10 @@ _OTHER_PRODUCT = re.compile(
     rf"|{_CURRENCY}/?{_CURRENCY}(?:[.+#!_-]?[A-Z]{{0,4}})?")
 
 
+# What may stand beside gold's name in the product cell; any other word is another product.
+_WHERE_TRADED = {"BYBIT", "OANDA", "TVC", "FOREXCOM", "ICMARKETS", "CTRADER", "MT5", "CFD", "CUR", "SPOT", "CASH", "現貨"}
+
+
 def other_product_named(text, label="") -> bool:
     """The product cell names something LAB does not trade (US100, Bitcoin,
     歐元, NVDA). It was taken for gold without a word. Under the sheet's own
@@ -153,8 +157,8 @@ def other_product_named(text, label="") -> bool:
     parts = [part for part in re.split(r"[\s()（）\[\]:：,，]+", str(text).upper()) if part]
     return not (re.search(r"黃金|黄金", name) or gold_position(name) or gold_name(text)
                 or all(gold_position(part) for part in parts)
-                or any(part.startswith("XAU") and gold_code(part) for part in parts)
-                and not any(_OTHER_PRODUCT.fullmatch(part) or index_product(part) for part in parts))
+                or any(gold_position(part) for part in parts)
+                and all(gold_position(part) or part in _WHERE_TRADED for part in parts))
 
 
 def index_product(symbol) -> IndexProduct | None:

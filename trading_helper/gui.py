@@ -1558,7 +1558,7 @@ class UiSignals(QObject):
     sheet_busy = Signal(str)
     stopped_note = Signal(str)     # a fill stopped by Esc / right click / the phone (快訊)
     parameter_write_retry = Signal()
-    close_cash_refused = Signal()          # LAB's own 餘額 update after a close: nothing was written
+    close_cash_refused = Signal()          # LAB's own 餘額 update after a close: not written, or not confirmed
     external_price_result = Signal(object)
     ctrader_decimal_suggestion = Signal(object)
     ctrader_learned = Signal(object)
@@ -6203,13 +6203,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.read_internal_balance("auto")
 
     def _close_cash_refused(self) -> None:
-        """The sheet was not written (its own words are already on the
-        screen). The next read told 「餘額已更新」 with the old balance."""
+        """The sheet was not written, or that is not known (its own words are
+        already on the screen). The next read told 「餘額已更新」 over the old
+        balance; now it tells that only when the balance has moved."""
         if getattr(self, "_after_close_notify_at", None) is None:
             return
         self._after_close_notify_at = None
         card = self._close_followup_card()
         if card is not None:
+            before = self._cash_reference_values()[0]
+            if card.get("balance_before_retry") is None and before is not None:
+                card["balance_before_retry"] = str(before)
             card.update(balance_recovery_pending=True, balance_status="error")
             self._refresh_after_close_card()
 
@@ -13122,7 +13126,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             except Exception as exc:
                 # (without a link to a sheet nothing was sent to one)
                 self._nothing_written = isinstance(exc, NothingWritten)
-                if self._nothing_written and not by_hand:
+                if not by_hand and not hasattr(exc, "display_values"):
                     self.signals.close_cash_refused.emit()
                 if (not hasattr(exc, "display_values") and not self._nothing_written
                         and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE)):
