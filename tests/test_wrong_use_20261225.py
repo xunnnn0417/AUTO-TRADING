@@ -1326,7 +1326,7 @@ class RestClosedLaterTests(WindowCase):
         """LAB recorded a newer entry than that record: it is the trade before."""
         self.half_then_written()
         newer = {"id": "row-2", "entry_at": self.card()["observed_at"] + 60}
-        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-2", row=lambda rid: dict(newer), left_row=lambda *a: None,
+        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-2", row=lambda rid: dict(newer), left_row=lambda *a: None, row_ended_by_press=lambda *a: None,
                                                upsert=lambda *a, **k: None)
         self.addCleanup(self.w.__dict__.pop, "close_history", None)
         with patch.object(self.w, "_record_close_card"):
@@ -1354,7 +1354,7 @@ class RestClosedLaterTests(WindowCase):
     def test_the_same_trades_open_row_still_counts(self):
         self.half_then_written()
         same = {"id": "row-1", "entry_at": self.card()["observed_at"] - 600}
-        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-1", row=lambda rid: dict(same), left_row=lambda *a: None,
+        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-1", row=lambda rid: dict(same), left_row=lambda *a: None, row_ended_by_press=lambda *a: None,
                                                upsert=lambda *a, **k: None)
         self.addCleanup(self.w.__dict__.pop, "close_history", None)
         with patch.object(self.w, "_record_close_card"):
