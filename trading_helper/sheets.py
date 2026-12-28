@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .models import TradeInstruction, ValidationError
+from .models import DIRECTIONS, TradeInstruction, ValidationError
 from .products import (
     INDEX_CALC_CELLS, INDEX_CALC_TAB, PRODUCT_CELL, apply_sheet_product, index_from_sheet,
 )
@@ -78,11 +78,38 @@ NO_EDIT_TEXT = ("試算表沒有編輯權限，沒有寫入。請把試算表共
                 "（到「編輯 → 試算表設定」可以看到那個帳號），再按「重新讀取」。")
 
 
+PROTECTED_CELL_TEXT = ("試算表這一格被設成「保護」，沒有寫入。請打開試算表的「資料 → 保護工作表和範圍」，"
+                       "點那一個範圍，把金鑰檔裡的服務帳號加進可以編輯的人，再按「重新讀取」。")
+
+
+def no_network_text(exc: BaseException, *, opening: bool = False) -> str:
+    """Plain words when Google was not reached at all ("" = another error):
+    it was shown as 「HTTPSConnectionPool(host=…): Max retries exceeded…」.
+    A time-out of Python's own is only Google's while a sheet is opened:
+    the same words are asked for errors of the trading platforms."""
+    if not opening and not {cls.__module__.split(".")[0] for cls in type(exc).__mro__} & {
+            "requests", "google", "urllib3"}:
+        return ""
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if "ProxyError" in names or "ProxyError" in str(exc):
+        return ("連不上 Google：這台電腦設定的代理伺服器（Proxy）沒有回應。請到 Windows 設定的"
+                "「網路和網際網路 → Proxy」把它關掉或改對，再按「重新讀取」。")
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc) or "CertVerification" in str(exc):
+        return ("連不上 Google：安全連線被擋下來。多半是這台電腦的時間不對，"
+                "或防毒軟體、公司網路在檢查連線；請先確認時間，或換一個網路再按「重新讀取」。")
+    if names & {"ConnectionError", "Timeout", "TimeoutError", "TransportError", "gaierror", "SSLError"}:
+        return "連不上 Google（網路中斷或逾時）。請確認網路後再按「重新讀取」。"
+    return ""
+
+
 def no_edit_permission_text(exc: BaseException) -> str:
     """Plain words when Google refused a step for lack of permission (a sheet
-    shared as 檢視者: reading works, every write is a 403); "" otherwise.
-    A 403 that is about the number of requests is not this one."""
+    shared as 檢視者: reading works, every write is a 403; a protected cell:
+    a 400); "" otherwise. A 403 that is about the number of requests is not
+    this one."""
     text = str(exc)
+    if "protected cell" in text:
+        return PROTECTED_CELL_TEXT
     if re.search(r"quota|rate.?limit|RESOURCE_EXHAUSTED", text, re.IGNORECASE):
         return ""
     status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -96,7 +123,7 @@ def plain_sheet_error(exc: BaseException) -> str:
     was busy or refused for lack of permission (it was shown as 「APIError:
     [403]: The caller does not have permission」), else the error's own text
     as before."""
-    return sheet_busy_text(exc) or no_edit_permission_text(exc) or str(exc)
+    return sheet_busy_text(exc) or no_edit_permission_text(exc) or no_network_text(exc) or str(exc)
 
 
 def open_failure_text(exc: BaseException) -> str:
@@ -127,12 +154,14 @@ def open_failure_text(exc: BaseException) -> str:
             # gspread raises a bare PermissionError for Google's 403 (a
             # sheet not shared with the service account): no file in it.
             return f"沒有權限開這份試算表。請把試算表分享給金鑰檔裡的服務帳號，權限選「編輯者」（{where}可以看到那個帳號）。"
-        import socket
-        import ssl
-        if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError)):
-            return "連不上 Google（網路中斷或逾時）。請確認網路後再按「重新讀取」。"
-        return ""
-    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)) or "not in the expected format" in text:
+        return no_network_text(exc, opening=True)
+    if no_network_text(exc):
+        return no_network_text(exc)
+    if "not supported for this document" in text:
+        return ("這個網址是 Excel 檔（.xlsx），不是 Google 試算表，讀不到。請打開它，按「檔案 → 儲存為 Google 試算表」，"
+                f"用新開的那一份；新的那份也要分享給服務帳號，再{where[1:]}貼上它的網址。")
+    if (isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)) or "not in the expected format" in text
+            or "PEM file" in text or "Could not deserialize key data" in text):
         return f"金鑰檔的內容不對（不是 Google 服務帳號的 JSON 金鑰）。{where}重新選擇金鑰檔。"
     if name == "NoValidUrlKeyFound":
         return f"試算表網址不對：這不是 Google 試算表的網址。{where}重新貼上網址。"
@@ -659,6 +688,28 @@ class SheetReader:
             lambda: worksheet.batch_update(data, value_input_option="USER_ENTERED")
         )
 
+    def _refuse_other_sheet(self, worksheet, config: dict[str, Any], source_row=None) -> None:
+        """Nothing is written into a tab that is not a trade sheet. With a
+        link to another tab of the book, or to another file, the values
+        could not be read, but the balance was still written over whatever
+        stood in those cells (2026-12-28). A tab called 主要計算區 is one;
+        any other must show a direction in its 方向 cell."""
+        title = str(getattr(worksheet, "title", "") or "").strip()
+        if not title or title == MAIN_TAB or config.get("_worksheet_name_override"):
+            return
+        reference = str(config.get("columns", {}).get("direction", "")).strip()
+        if not reference:
+            return
+        cell = self._target_for_reference(worksheet, config, reference, source_row=source_row)
+        shown = str(self._batch_get_values(worksheet, [cell]).get(cell, "")).strip()
+        if shown.upper() in DIRECTIONS:
+            return
+        raise ValidationError(
+            f"網址指到的「{title}」分頁看起來不是放交易數值的那一頁"
+            f"（方向 {cell} {f'是「{shown[:12]}」' if shown else '是空的'}），所以沒有寫入任何數值。"
+            f"請打開正確的分頁（通常叫「{MAIN_TAB}」），從瀏覽器網址列複製網址，"
+            "貼到「編輯 → 試算表設定」；如果就是這一頁，請先在那一格選好 多 或 空。")
+
     def write_field_values(
         self,
         config: dict[str, Any],
@@ -669,6 +720,7 @@ class SheetReader:
         if config.get("mode") != "service_account":
             raise ValidationError("寫回試算表需要 service_account 讀取模式。")
         worksheet = self._open_gspread_worksheet(config)
+        self._refuse_other_sheet(worksheet, config, source_row)
         targets = self.resolve_field_targets(
             config,
             list(values),
@@ -694,6 +746,7 @@ class SheetReader:
         if not reference:
             raise ValidationError(f"{field} 尚未設定寫回位置。")
         worksheet = self._open_gspread_worksheet(config)
+        self._refuse_other_sheet(worksheet, config, source_row)
         target = self._target_for_reference(
             worksheet,
             config,
@@ -799,6 +852,7 @@ class SheetReader:
         if config.get("mode") != "service_account":
             raise ValidationError("寫回試算表需要 service_account 讀取模式。")
         worksheet = self._open_gspread_worksheet(config)
+        self._refuse_other_sheet(worksheet, config)
         self._batch_update_values(worksheet, values)
 
     def _target_for_reference(

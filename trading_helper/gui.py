@@ -101,12 +101,12 @@ from .waiting_text import set_waiting_label
 from . import crash_log
 from . import random_targets
 from .field_detection import inspect_uia_window
-from .calibration_scan import Candidate as ScanCandidate, ScanReport, inspect_all_targets
+from .calibration_scan import MT5_LANGUAGE, Candidate as ScanCandidate, ScanReport, inspect_all_targets
 from .bulk_close_calibration import (
     targets as bulk_close_targets, is_bulk_key as is_bulk_close_key,
     inspect_bulk_targets, open_mt5_context, platform_windows as bulk_platform_windows,
     hover_mt5_bulk_actions, find_mt5_menu_item, last_mt5_menu_items,
-    ctrader_account_type, find_ctrader_confirmation, ctrader_close_all_rect,
+    ctrader_account_type, find_ctrader_confirmation, ctrader_close_all_rect, NO_BULK_MENU,
 )
 from .calibration_confirm import (
     CalibrationConfirmationError, candidate_calibration_points,
@@ -1183,6 +1183,7 @@ def plain_task_error(exc) -> str:
     text = plain_sheet_error(exc)
     for english, plain in (
             ("No visible window matched", "找不到綁定的平台視窗，請先打開平台；視窗或帳號換過，就到「編輯」重新綁定。"),
+            ("綁定帳號對應 0 個主視窗", "開著的都不是綁定的那個帳號。請在平台換回綁定的帳號；要換成現在這個，就到「編輯」重新綁定。"),
             ("Window title pattern is empty", "還沒綁定平台視窗，請到「編輯」按「綁定場內視窗」或「綁定場外視窗」。"),
             ("Invalid window title pattern", "綁定的視窗名稱規則有誤，請到「編輯」重新綁定視窗。")):
         at = text.find(english)
@@ -1324,6 +1325,9 @@ def capture_over_wrong_program(app, platform: str, active) -> str:
     if platform in {"GooeyTrade", "cTrader", "MT5", "BYBIT MT5", "原版MT5"}:
         if platform_launch.opened_as_admin(under):
             return platform_launch.as_admin_text(platform)
+        other = platform_launch.not_the_desktop_program(platform, under, title)
+        if other:
+            return other + "沒有儲存。"
         if any(name in title.lower() for name in _platform_title_names(platform)):
             return ""
         allowed = _platform_process_ids(app, platform)
@@ -9629,6 +9633,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
             def task() -> None:
                 item = self._require_instruction()
+                self._recheck_products()
                 self.automation.fill(platforms[role], role, item)
                 fill_progress.notify("form_" + role)
             _start("填入場內" if role == "internal" else "填入場外",
@@ -10740,7 +10745,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if result.get("error"):
             self.log(f"讀取場內餘額失敗：{result['error']}")
             self._balance_read_error = True
-            self._balance_read_message = f"讀取場內餘額失敗：{result['error']}。本次未更新餘額與每日盈虧。"
+            why = plain_task_error(result["error"]).rstrip("。")
+            self._balance_read_message = f"讀取場內餘額失敗：{why}。本次未更新餘額與每日盈虧。"
             self._cancel_balance_reentry()
             QMessageBox.warning(self, "讀取場內餘額", self._balance_read_message)
             return
@@ -12156,6 +12162,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         raise refused
 
     @timed_operation("填入兩邊與自動進場")
+    def _recheck_products(self) -> None:
+        """只填入 (no auto entry): nothing checks the product again before he
+        presses Buy himself, so cTrader's order panel is read again even when
+        it showed this product the last time."""
+        seen = getattr(getattr(self, "automation", None), "product_seen", None)
+        if isinstance(seen, dict):
+            seen.clear()
+
     def _fill_both_task(
         self, internal_platform: str, external_platform: str,
         auto_entry_requested: bool = False,
@@ -12172,6 +12186,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if not self._entry_sl_ready():
             raise AutomationError("下一筆 SL 尚未準備完成，未填寫或送單。")
         item = self._require_instruction()
+        if not auto_entry_requested:
+            self._recheck_products()
         if (auto_entry_requested and not test_scenario and not authorized_reentry_id
                 and duplicate_confirmation is None
                 and refreshed_confirmation is None
@@ -13622,6 +13638,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             "最前景仍是對沖小幫手。請切換到目標交易平台後重新綁定。"
                         )
                     title = str(target.title)
+                    other = platform_launch.not_the_desktop_program(platform, target_pid, title)
+                    if other:
+                        raise AutomationError(other + "原綁定不變。")
                     if platform == "cTrader" and not (
                         "ctrader" in title.lower()
                         or "gooeytrade" in title.lower()
@@ -13984,7 +14003,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             jobs = [job for job in jobs if f"{job[0]} 的 {job[2]}" in only]
         if not jobs:
             self._show_platform_launch_note(
-                ("還沒記住要開哪個平台，請重新綁定：" + "、".join(missing)) if missing
+                ("還沒記住要開哪個平台：" + "、".join(missing)
+                 + "。請先自己打開平台、登入帳號，再到「編輯」綁定場內／場外") if missing
                 else "沒有要開的平台")
             return
         self._launching_platforms = True
@@ -16710,16 +16730,25 @@ class CalibrationDialog(ThemedDialog):
         if is_bulk:
             stage = {selected_key}  # the 全關 page searches one field at a time
         if is_position_modify:
+            opened=[]
             other=select_modify_dialog(
                 target, self.app.windows.list_windows(), self.platform,
-                process_id_for_window,
+                process_id_for_window, count=opened,
             )
+            if other is None and opened and opened[0] > 1:
+                QMessageBox.warning(
+                    self, "修改視窗開了好幾個",
+                    f"請在 {self.platform} 只留一個修改視窗，其他的都關掉，再回來按「自動尋找欄位」。")
+                return
             if other is None:
                 QMessageBox.warning(
                     self, "還沒打開修改視窗",
                     f"請先在 {self.platform} 下面的持倉清單，用滑鼠雙擊那筆持倉的 "
                     + ("TP" if self.platform=="cTrader" else "SL")
                     + "，跳出修改視窗後不要關，再回來按「自動尋找欄位」。"
+                    + ("\n\n已經打開了還是這樣：" + (
+                        "cTrader 要用英文介面（Settings → Application → General，Language 選 English）。"
+                        if self.platform == "cTrader" else MT5_LANGUAGE + "。"))
                 )
                 return
             target=other
@@ -16739,7 +16768,8 @@ class CalibrationDialog(ThemedDialog):
                 QMessageBox.warning(
                     self, "還沒打開 MT5 的新訂單視窗" if not order_dialogs else "MT5 開了好幾個訂單視窗",
                     "請先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」，"
-                    "不要關掉它，再回來按「自動尋找欄位」。" if not order_dialogs else
+                    "不要關掉它，再回來按「自動尋找欄位」。\n\n已經打開了還是這樣：" + MT5_LANGUAGE + "。"
+                    if not order_dialogs else
                     "請在 MT5 只留一個「新訂單」視窗，其他的都關掉，再回來按「自動尋找欄位」。"
                 )
                 return
@@ -17335,6 +17365,11 @@ class CalibrationDialog(ThemedDialog):
                             self._saved_points(), lambda: self.app.windows.see_quote(active, point))
                         if problem:
                             raise AutomationError(problem)
+                    if key == "position_close_button":
+                        from .bulk_close_calibration import close_button_problem
+                        problem = close_button_problem(active.handle, self.platform, x, y)
+                        if problem:
+                            raise AutomationError(problem + "沒有儲存，請再指一次。")
                     if bulk_main is not None:
                         from .calibration_scan import Control
                         from .bulk_close_calibration import match_controls
@@ -17478,7 +17513,7 @@ class CalibrationDialog(ThemedDialog):
             if open_confirmation and not (isinstance(button_point, dict) and button_point):
                 raise AutomationError("請先完成「全部平倉按鈕」那一欄。")
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", str(exc))
+            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
         if open_confirmation:
             box = QMessageBox(self)
@@ -17549,7 +17584,7 @@ class CalibrationDialog(ThemedDialog):
         Returns (points, reason, yes_rect, dismiss_target)."""
         pid = process_id_for_window(window.handle)
         account = ctrader_account_type(window)
-        if account != "Demo":
+        if account.casefold() != "demo":
             raise AutomationError(
                 f"帳戶類型讀到「{account or '讀不到'}」，不是 Demo，沒有按「全部平倉」。"
                 "請切到模擬帳戶，或自己開好平倉確認視窗後再試。")
@@ -17564,7 +17599,8 @@ class CalibrationDialog(ThemedDialog):
                                                   process_id_for_window)
         if found is None:
             return {}, ("按下「全部平倉」後沒有出現確認視窗。需要至少一筆模擬持倉；"
-                        "也請到 cTrader 確認持倉狀態。"), None, None
+                        "也請到 cTrader 確認持倉狀態。如果持倉已經直接平掉了，"
+                        "代表 cTrader 關掉了平倉確認，請到它的 Settings 打開再試。"), None, None
         report = ScanReport(self.platform, (("bulk_close_confirm", "平倉確認視窗的 Yes"),))
         report.candidates["bulk_close_confirm"] = ScanCandidate("bulk_close_confirm", found["yes"], "")
         points = candidate_calibration_points(
@@ -17609,7 +17645,7 @@ class CalibrationDialog(ThemedDialog):
                 raise AutomationError("請先校準「③ 持倉列表」的 SL 欄，再自動尋找全關欄位。")
             main = _bound_broker_main(self.app, self.platform, self._bulk_window_role(), display_only=True)
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", str(exc))
+            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
         self._inventory_running = True
         set_waiting_label(self.result, "正在開啟 MT5 右鍵選單並尋找全關欄位；不會點平倉……")
@@ -17720,6 +17756,7 @@ class CalibrationDialog(ThemedDialog):
             self.result.setText("已取消自動尋找；沒有儲存。")
             return
         if result.get("error"):
+            result["error"] = plain_task_error(result["error"])
             self.result.setText(f"自動尋找失敗：{result['error']}")
             self._dismiss_preview_confirmation()
             self._restore_calibration_operation()
@@ -17732,6 +17769,9 @@ class CalibrationDialog(ThemedDialog):
             self.result.setText("沒有找到這個欄位；沒有儲存。")
             where = "畫面上" if self.platform == "cTrader" else "右鍵選單裡"
             reason = result.get("reason") or ""
+            if self.platform != "cTrader":
+                reason = (NO_BULK_MENU.split("。", 1)[1] if seen else
+                          "右鍵沒有跳出選單：MT5 最下面要停在「交易」分頁、要有一筆持倉，也不要被別的視窗擋住。")
             self._dismiss_preview_confirmation()
             self._restore_calibration_operation()
             self._offer_manual_capture(

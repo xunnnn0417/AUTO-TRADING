@@ -73,18 +73,20 @@ ORDER_KEYS_NOT_SEEN = (
 # What to do on the platform when a field was not found: the search's own
 # reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
 _CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
+_CT_GREY = "（按鈕是灰的代表休市或唯讀帳號，換一個開盤中的商品再尋找）"
 _CT_LIST = "下面要停在「Positions」、剛好只有一筆持倉（兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
 _CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
 _MT5_ORDER = "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」"
 _MT5_LIST = "MT5 最下面停在「交易」分頁（沒有就按 Ctrl+T），剛好只有一筆持倉（兩筆以上認不出來）"
 _MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
 _CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
+MT5_LANGUAGE = "MT5 的語言要用中文或英文（檢視 View → Languages）"
 HOW_TO_SHOW = {
     True: {
         "account_number": "把 cTrader 視窗最大化，右上角的帳號號碼要看得到",
-        **dict.fromkeys(("lot_input", "sl_checkbox", "sl_input", "tp_checkbox", "tp_input",
-                         "buy_button", "sell_button"), _CT_PANEL),
-        "order_submit_button": _CT_PANEL + "，最下面的「Place order」要看得到",
+        **dict.fromkeys(("lot_input", "sl_checkbox", "sl_input", "tp_checkbox", "tp_input"), _CT_PANEL),
+        **dict.fromkeys(("buy_button", "sell_button"), _CT_PANEL + _CT_GREY),
+        "order_submit_button": _CT_PANEL + "，最下面的「Place order」要看得到" + _CT_GREY,
         "positions_entry_price": _CT_LIST + "Entry price",
         "position_order_lot": _CT_LIST + "Quantity",
         "position_order_row": _CT_LIST + "TP",
@@ -92,7 +94,8 @@ HOW_TO_SHOW = {
         **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _CT_MODIFY),
     },
     False: {
-        "new_order_button": "MT5 上面的工具列要看得到「新訂單」：把視窗拉寬，還是沒有就到「檢視 → 工具列」打開「標準」",
+        "new_order_button": "MT5 上面的工具列要看得到「新訂單」：把視窗拉寬，還是沒有就到「檢視 → 工具列」打開「標準」；"
+                            "看得到但是灰的，代表用唯讀密碼登入，要用交易密碼登入。" + MT5_LANGUAGE,
         "trade_tab": "MT5 最下面要看得到「交易、敞口、歷史」那一排分頁；沒有就按 Ctrl+T",
         "position_close_button": _CLOSE_KEY,
         **dict.fromkeys(("lot_input", "sl_input", "tp_input"), _MT5_ORDER),
@@ -559,6 +562,12 @@ def match_all(
                 if ctrl.automation_id else
                 f"UIA 可見名稱符合「{label}」的候選 / {ctrl.kind}"
             )
+            if (platform == "cTrader" and key in {"buy_button", "sell_button"}
+                    and not ctrl.automation_id.startswith("AspNewMarketOrder")):
+                # Never by name alone: with the order pane closed, the chart's
+                # own quick trade Buy / Sell keys (one click = one order)
+                # were taken for the direction keys.
+                continue
             matches.append(Candidate(key, ctrl.rect, evidence))
         if len(matches) == 1:
             result.candidates[key] = matches[0]
@@ -827,6 +836,14 @@ def inspect_all_targets(
             report.warnings += (
                 "畫面擷取不可用，保留手動校準，不會猜測任何按鈕位置。",
             )
+    keys = {"order_submit_buy", "order_submit_sell"}
+    if keys <= requested and not keys & set(report.candidates):
+        # Without the two market keys it may be the 「掛單」 page of the same
+        # window: its 交易量 / 止損 / 止盈 are in other places, and saving
+        # them would type into the wrong boxes of a market order.
+        for key in ("lot_input", "sl_input", "tp_input"):
+            if report.candidates.pop(key, None) is not None:
+                report.reasons[key] = report.how_to("order_submit_buy")
     if pending:
         report.warnings = ("UIA 掃描達到時間或控制項上限；結果可能不完整",)
     if scan_related and platform in {"MT5", "BYBIT MT5", "原版MT5", "cTrader"}:

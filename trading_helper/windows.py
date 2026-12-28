@@ -1037,7 +1037,9 @@ class WindowController:
                         observed = account_reader(candidate)
                     except Exception as exc:
                         guard()
-                        raise AutomationError("有平台帳號無法辨識，請展開平台視窗後再試。") from exc
+                        raise AutomationError(
+                            f"有一個 {platform} 的帳號讀取不到：可能還沒登入，或視窗縮得太小。"
+                            f"請把它登入、放大（用不到的 {platform} 關掉也可以），再試一次。") from exc
                     if not inspection:
                         note_display_account(candidate.handle, observed)
                     if observed == account:

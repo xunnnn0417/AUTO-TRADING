@@ -100,6 +100,24 @@ def program_name(pid: int) -> str:
         return ""
 
 
+_BROWSERS = ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe")
+
+
+def not_the_desktop_program(platform: str, pid: int, title: str) -> str:
+    """The window carries the platform's name but is not the program this
+    works on: its web version in a browser, MT4, a folder ("" = fine, or it
+    cannot be told). It was bound or calibrated and failed later."""
+    program = program_name(pid)
+    if program in _BROWSERS:
+        return (f"這是瀏覽器裡的網頁，小幫手按不到網頁版的 {platform}。"
+                f"請到券商網站下載電腦版的 {platform}，安裝好、登入後再來一次。")
+    if "MT5" in platform.upper() and re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE):
+        return "這是 MT4，小幫手只能用 MT5。請安裝券商的 MT5，登入後再來一次。"
+    if program in ("explorer.exe", "notepad.exe"):
+        return f"這不是 {platform}，是別的程式（{program}）。請點 {platform} 的視窗。"
+    return ""
+
+
 def opened_as_admin(pid: int) -> bool:
     """Windows lets no ordinary program press or read a program that was
     opened as administrator: every click is dropped without a word. True only

@@ -28,7 +28,12 @@ def _decimal(
     except (InvalidOperation, AttributeError):
         shown = str(value if value is not None else "").strip()
         now = f"（現在是「{shown[:20]}」）" if shown else "（現在是空的）"
-        raise ValidationError(f"{label} 必須是數字{now}。") from None
+        todo = ""
+        if shown.startswith("#"):
+            todo = "試算表那一格的公式壞了，請打開試算表修好，再按「重新讀取」。"
+        elif shown.startswith(("載入中", "Loading")):
+            todo = "試算表還在計算，等幾秒再按「重新讀取」。"
+        raise ValidationError(f"{label} 必須是數字{now}。{todo}") from None
     if absolute:
         number = abs(number)
     if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):
@@ -41,6 +46,13 @@ def _internal_take_profit(value: object, display_values: dict[str, object]) -> D
     if number <= 0:
         raise InvalidInternalTakeProfit(display_values)
     return number
+
+
+# What the 方向 cell of the sheet may hold.
+DIRECTIONS = {
+    "BUY": "BUY", "LONG": "BUY", "多": "BUY", "做多": "BUY", "買": "BUY", "買入": "BUY",
+    "SELL": "SELL", "SHORT": "SELL", "空": "SELL", "做空": "SELL", "賣": "SELL", "賣出": "SELL",
+}
 
 
 @dataclass(frozen=True)
@@ -93,21 +105,7 @@ class TradeInstruction:
     @classmethod
     def from_mapping(cls, row_number: int, values: dict[str, object]) -> "TradeInstruction":
         raw_direction = str(values.get("direction", "")).strip()
-        direction_aliases = {
-            "BUY": "BUY",
-            "LONG": "BUY",
-            "多": "BUY",
-            "做多": "BUY",
-            "買": "BUY",
-            "買入": "BUY",
-            "SELL": "SELL",
-            "SHORT": "SELL",
-            "空": "SELL",
-            "做空": "SELL",
-            "賣": "SELL",
-            "賣出": "SELL",
-        }
-        direction = direction_aliases.get(raw_direction.upper())
+        direction = DIRECTIONS.get(raw_direction.upper())
         if direction is None:
             raise ValidationError(
                 "方向必須是 BUY／SELL、多／空，或做多／做空。"

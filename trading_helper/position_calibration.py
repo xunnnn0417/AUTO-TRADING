@@ -25,18 +25,16 @@ def scan_position_grid(handle: int, platform: str, targets):
                 and x.is_visible()
             ]
             if not grids:
-                raise ValueError(
-                    "找不到 cTrader Positions 持倉表格；請先在平台底部顯示 "
-                    "Positions 頁面，再重新掃描"
-                )
+                raise ValueError("cTrader 最下面要切到 Positions 頁面，看得到持倉清單，再尋找一次")
             if len(grids)!=1:
                 raise ValueError(
-                    f"無法確認唯一的 cTrader Positions 表格，目前辨識 {len(grids)} 個"
+                    f"cTrader 畫面上有 {len(grids)} 張持倉清單；只留一張，再尋找一次"
                 )
             grid=grids[0]
             rows=grid.descendants(control_type="DataItem")
             if len(rows)!=1:
-                raise ValueError(f"需要恰好一筆持倉，目前辨識 {len(rows)} 筆")
+                raise ValueError(f"要剛好一筆持倉才認得出來，現在看到 {len(rows)} 筆"
+                                 + ("；先在模擬帳戶進一筆小單" if not rows else ""))
             row=rows[0].rectangle()
             headers={}
             for h in grid.descendants(control_type="HeaderItem"):
@@ -53,6 +51,7 @@ def scan_position_grid(handle: int, platform: str, targets):
                 "position_order_lot": ("quantity",),
                 "position_order_row": ("tp",),
             }
+            english=any(name in headers for names in columns.values() for name in names)
             for key,label in targets:
                 if key == "position_close_button":
                     out.reasons[key] = (
@@ -63,7 +62,9 @@ def scan_position_grid(handle: int, platform: str, targets):
                 names=columns.get(key,())
                 matches=[headers[n] for n in names if n in headers]
                 if len(matches)!=1:
-                    out.reasons[key]=f"找不到唯一的欄位標題 {names}"
+                    out.reasons[key]=(f"找不到唯一的欄位標題 {names}" if english else
+                        "cTrader 要用英文介面：左下角 Settings → Application → General，"
+                        "Language 選 English，再尋找一次")
                     continue
                 h=matches[0]
                 rect=(max(row.left,h.left),row.top,min(row.right,h.right),row.bottom)
@@ -80,9 +81,16 @@ def scan_position_grid(handle: int, platform: str, targets):
                 if v.class_name()=="SysListView32" and v.control_id()==10328
                 and v.is_visible()
             ]
-            if len(views)!=1:raise ValueError("MT5 Trade 清單不唯一或未顯示")
+            if len(views)!=1:
+                raise ValueError("MT5 最下面要停在「交易」分頁，看得到持倉清單（沒有那一塊就按 Ctrl+T），再尋找一次")
             view=views[0]
-            if len(view.columns())<9:raise ValueError("MT5 持倉欄位不足")
+            shown=view.columns()
+            # Which column on the screen holds entry 6, volume 5, SL 7 (their
+            # numbers in MT5 itself): a hidden column moves all behind it.
+            try:place={int(c["subitem"]):i for i,c in enumerate(shown)}
+            except Exception:
+                if len(shown)<9:raise ValueError(_MT5_COLUMNS)
+                place={6:5,5:4,7:6}
             rows=[]
             unreadable=0
             for i in range(view.item_count()):
@@ -91,7 +99,7 @@ def scan_position_grid(handle: int, platform: str, targets):
                     unreadable+=1
                     continue
                 if not cells[1].isdigit() or len(cells[1])<5:
-                    raise ValueError("MT5 Trade 清單存在無法辨識的訂單列")
+                    raise ValueError("MT5 最下面要停在「交易」分頁，而且只有一筆持倉、沒有掛單，再尋找一次")
                 rows.append(i)
             ownerdraw_preview=False
             if not rows and unreadable==2 and view.item_count()==2:
@@ -109,8 +117,8 @@ def scan_position_grid(handle: int, platform: str, targets):
             origin=view.rectangle()
             # Visual MT5 columns: symbol 0, order 1, time 2, type 3,
             # volume 4, entry 5, SL 6, TP 7.
-            columns={"positions_entry_price":5,"position_order_lot":4,
-                     "position_order_row":6}
+            columns={"positions_entry_price":place.get(6),"position_order_lot":place.get(5),
+                     "position_order_row":place.get(7)}
             for key,label in targets:
                 if key == "position_close_button":
                     out.reasons[key] = (
@@ -119,6 +127,9 @@ def scan_position_grid(handle: int, platform: str, targets):
                     )
                     continue
                 if key not in columns:continue
+                if columns[key] is None:
+                    out.reasons[key]=_MT5_COLUMNS
+                    continue
                 raw=view.get_item(rows[0],columns[key]).rectangle()
                 rect=(origin.left+raw.left,origin.top+raw.top,
                       origin.left+raw.right,origin.top+raw.bottom)
@@ -137,10 +148,11 @@ def scan_position_grid(handle: int, platform: str, targets):
             out.scanned=view.item_count()
     except Exception as exc:
         out.warnings=(f"持倉列表無法安全辨識：{exc}",)
+        said=str(exc) if isinstance(exc,ValueError) else "要剛好一筆持倉才認得出來；請在只有一筆持倉時再尋找一次"
         for key,_ in targets:
             out.reasons[key]=(
                 "平倉圖示要自己指；請用手動校準" if key=="position_close_button"
-                else "要剛好一筆持倉才認得出來；請在只有一筆持倉時再尋找一次")
+                else said)
         out.candidates.clear()
     return out
 
@@ -211,8 +223,13 @@ def select_broker_main_window(
     return main[0] if len(main)==1 else None
 
 
-def select_modify_dialog(main,windows,platform,pid_lookup):
-    """Identify one already OPEN native modify dialog of the SAME process."""
+_MT5_COLUMNS=("持倉清單有欄位被藏起來：在 MT5 的持倉清單上按右鍵，把「欄位（Columns）」裡的"
+              "交易量、價位、止損、止盈都打開，再尋找一次")
+
+
+def select_modify_dialog(main,windows,platform,pid_lookup,*,count=None):
+    """Identify one already OPEN native modify dialog of the SAME process.
+    count: a list that gets how many there are (none, or more than one)."""
     candidates=[]
     main_pid=pid_lookup(main.handle)
     for win in windows:
@@ -229,6 +246,7 @@ def select_modify_dialog(main,windows,platform,pid_lookup):
                 r"^(?:持倉|持仓|position)\s*:\s*#?\d{5,}\s+(?:buy|sell)\b",
                 title,re.I))
         if valid:candidates.append(win)
+    if count is not None:count.append(len(candidates))
     return candidates[0] if len(candidates)==1 else None
 
 

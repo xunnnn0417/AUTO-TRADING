@@ -115,7 +115,10 @@ def match_controls(platform, requested, controls):
             control = next(iter(unique.values()))
             report.candidates[key] = Candidate(key, control.rect, '同一平台程序內的唯一批量平倉控制項；範圍仍須核對')
         else:
-            report.reasons[key] = '請開啟對應的平倉確認視窗' if platform == 'cTrader' and field == 'confirm' else '請展開對應選單；不猜測位置或方向'
+            report.reasons[key] = (
+                '請開啟對應的平倉確認視窗' if platform == 'cTrader' and field == 'confirm' else
+                'cTrader 最下面要停在「Positions」分頁，「Close all」按鈕在那一排的右邊；看不到就把 cTrader 放到最大。'
+                if platform == 'cTrader' else '請展開對應選單；不猜測位置或方向')
     return report
 
 
@@ -161,6 +164,44 @@ def _find_by_automation_id(handle, automation_id):
     root = uia.iuia.ElementFromHandle(handle)
     condition = uia.iuia.CreatePropertyCondition(uia.UIA_dll.UIA_AutomationIdPropertyId, automation_id)
     return root.FindFirst(uia.tree_scope['descendants'], condition)
+
+
+def position_list_rect(handle, platform):
+    """Where the platform's list of open positions is on the screen; None when
+    it cannot be told, () when MT5 shows another tab (or no 工具箱). Read only."""
+    try:
+        if platform in ("cTrader", "GooeyTrade"):
+            element = _find_by_automation_id(handle, "PositionListDataGrid_AId")
+            rect = element.CurrentBoundingRectangle if element else None
+            rect = rect and (rect.left, rect.top, rect.right, rect.bottom)
+        else:
+            import win32gui
+            found = []
+            win32gui.EnumChildWindows(handle, lambda child, _: found.append(child), None)
+            found = [child for child in found if win32gui.GetClassName(child) == "SysListView32"
+                     and win32gui.GetDlgCtrlID(child) == 10328 and win32gui.IsWindowVisible(child)]
+            if not found:
+                return ()
+            rect = win32gui.GetWindowRect(found[0]) if len(found) == 1 else None
+        return tuple(int(v) for v in rect) if rect and rect[2] > rect[0] and rect[3] > rect[1] else None
+    except Exception:
+        return None
+
+
+def close_button_problem(handle, platform, x, y) -> str:
+    """Why (x, y) cannot be the 平倉 button of a position ("" = fine, or it
+    cannot be told). It is pressed to close one position: pointed at by
+    mistake, the chart's own Buy or 「新訂單」 was saved and would be pressed."""
+    rect = position_list_rect(handle, platform)
+    if rect is None:
+        return ""
+    where = ("cTrader 下面「Positions」" if platform in ("cTrader", "GooeyTrade")
+             else "MT5 下面「交易」分頁（沒有就按 Ctrl+T）")
+    if rect:
+        left, top, right, bottom = rect
+        if (left + right) / 2 <= x <= right + 40 and top <= y <= bottom:
+            return ""
+    return f"這個位置不在持倉清單的右邊。平倉按鈕在{where}那筆持倉的最右邊。"
 
 
 def ctrader_close_all_rect(main):
