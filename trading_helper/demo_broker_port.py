@@ -1875,11 +1875,12 @@ class DemoUiBrokerPort:
         under a code only; when LAB does not know that code, the full name
         checked right before Send says what it is, and the code is learned."""
         wanted=self._named.get((platform,role),"")
+        if ("MT5" in platform.upper() or not wanted
+                or position.direction!=direction or position.volume!=volume):
+            return position
         # As cTrader writes it: known from another 方案, it is kept for this one too.
         code=self._shown_codes.get(position.ticket,position.symbol)
-        if ("MT5" in platform.upper() or not wanted or same_symbol(code,wanted)
-                or position.direction!=direction or position.volume!=volume
-                or not remember_position_code(code,wanted)):
+        if same_symbol(code,wanted) or not remember_position_code(code,wanted):
             return position
         reader=getattr(self.automation,"learned_ctrader",None)
         if reader is not None and reader("held",platform,role,wanted)!=code:
