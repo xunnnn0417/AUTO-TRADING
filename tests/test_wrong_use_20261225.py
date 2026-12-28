@@ -1286,7 +1286,8 @@ class RestClosedLaterTests(WindowCase):
     def test_not_while_the_inside_is_not_known_to_be_closed(self):
         self.half_then_written()
         self.card()["observed_at"] -= 100                            # another trade's close: a new card
-        self.card()["ticket"] = "earlier"
+        self.card().update(ticket="earlier", left_open={})           # (a record from before 「left_open」)
+        self.w._record_close_card(self.card())
         self.w._show_close_both_result(self.REST)
         self.assertIn("internal_settled_before", self.card())
         self.assertNotIn("internal_closed_confirmed_at", self.card())
@@ -1325,7 +1326,7 @@ class RestClosedLaterTests(WindowCase):
         """LAB recorded a newer entry than that record: it is the trade before."""
         self.half_then_written()
         newer = {"id": "row-2", "entry_at": self.card()["observed_at"] + 60}
-        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-2", row=lambda rid: dict(newer),
+        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-2", row=lambda rid: dict(newer), left_row=lambda *a: None, row_ended_by_press=lambda *a: None,
                                                upsert=lambda *a, **k: None)
         self.addCleanup(self.w.__dict__.pop, "close_history", None)
         with patch.object(self.w, "_record_close_card"):
@@ -1353,7 +1354,7 @@ class RestClosedLaterTests(WindowCase):
     def test_the_same_trades_open_row_still_counts(self):
         self.half_then_written()
         same = {"id": "row-1", "entry_at": self.card()["observed_at"] - 600}
-        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-1", row=lambda rid: dict(same),
+        self.w.close_history = SimpleNamespace(open_entry=lambda name: "row-1", row=lambda rid: dict(same), left_row=lambda *a: None, row_ended_by_press=lambda *a: None,
                                                upsert=lambda *a, **k: None)
         self.addCleanup(self.w.__dict__.pop, "close_history", None)
         with patch.object(self.w, "_record_close_card"):

@@ -175,7 +175,7 @@ class NothingFilledFromAStaleScreenTests(AfterCloseCase):
         thread.return_value.start.assert_called_once()
         self.assertTrue(self.w._close_background_pending())
         left = self.w._close_bg_running[self.name] - time.monotonic()
-        self.assertTrue(110 < left <= 120, left)
+        self.assertTrue(110 < left < 120.01, left)       # (a clock's sum is rounded)
 
     def done(self, **result):
         result = dict(dict(profile=self.name, kind="done", value="50180.00", pnl="180.00", state=None, warnings=""),

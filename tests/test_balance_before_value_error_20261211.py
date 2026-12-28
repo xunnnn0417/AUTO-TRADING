@@ -3,6 +3,7 @@
 昨天達標／虧損上限會讓試算表算出「場外手數 0」；今天第一單要先寫入今天的
 餘額與盈虧，不能先跳通知等人按確定。Offline: fake sheet and balance only.
 """
+import threading
 import time
 import unittest
 from decimal import Decimal
@@ -87,15 +88,14 @@ class BalanceBeforeValueErrorTests(unittest.TestCase):
         return w
 
     def run_until_idle(self, timeout=8):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
+        # Between two steps nothing is busy for an instant: only when it stays
+        # so is it finished. (A real wait: one test replaces time.sleep, and
+        # failed about 1 time in 15 for looking too early, 2026-12-28.)
+        end, wait, idle = time.monotonic() + timeout, threading.Event().wait, 0
+        while idle < 10 and time.monotonic() < end:
             self.qtapp.processEvents()
-            if not self.w._active_tasks and not self.manager.busy and not self.manager.held:
-                break
-            time.sleep(0.01)
-        for _ in range(5):
-            self.qtapp.processEvents()
-            time.sleep(0.01)
+            idle = 0 if self.w._active_tasks or self.manager.busy or self.manager.held else idle + 1
+            wait(0.01)
         self.assertFalse(self.manager.busy)
 
     def test_first_trade_of_the_day_is_fixed_by_the_balance_without_any_dialog(self):

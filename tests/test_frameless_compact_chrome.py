@@ -264,6 +264,27 @@ class FramelessHeaderTests(unittest.TestCase):
         dialog.deleteLater()
         settings.close()
 
+    def test_the_key_file_is_easy_to_give(self):
+        # The picker opened in LAB's own folder, and a path copied in Windows
+        # (it comes in quotes) was 「尚未選擇有效的 JSON 檔案」.
+        with tempfile.TemporaryDirectory() as folder:
+            key=Path(folder)/"key.json"
+            key.write_text('{"client_email": "synthetic-service@example.invalid"}',encoding="utf-8")
+            settings=gui.SettingsDialog(self.w)
+            field=settings.sheet_fields["service_account_file"]
+            field.setText("")
+            with patch("PySide6.QtCore.QStandardPaths.writableLocation",return_value=folder):
+                dialog,picker=settings._create_service_account_file_dialog()
+            self.assertEqual(Path(picker.directory().absolutePath()).resolve(),Path(folder).resolve())
+            dialog.close();dialog.deleteLater()
+            field.setText(f'"{key}"')
+            self.assertEqual(field.text(),str(key))
+            self.assertEqual(settings.credential_email.text(),"synthetic-service@example.invalid")
+            dialog,picker=settings._create_service_account_file_dialog()
+            self.assertEqual(Path(picker.directory().absolutePath()).resolve(),Path(folder).resolve())
+            dialog.close();dialog.deleteLater()
+            settings.close()
+
     def test_open_calibration_hides_main_and_restores_its_geometry(self):
         w=self.w
         original=w.geometry()

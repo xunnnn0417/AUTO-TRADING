@@ -21,7 +21,7 @@ FIELDS=('profile','ticket','side','outcome','balance','tp','sl','counter_side','
         'half','entry_ticket','entry_account',
         # the entry's position per side, {'internal': …, 'external': …}: which
         # close belongs to this row (another order of the same account does not)
-        'tickets')
+        'tickets','left_open')
 
 
 def current_day_rows(store, app):
@@ -134,6 +134,43 @@ class CloseHistory:
     def row(self, identifier):
         found = self._rows.get(identifier) if identifier else None
         return dict(found) if found else None
+
+    def left_row(self, profile, role, ticket=''):
+        """The row of a close that left this side open. By its position number
+        it is found at any time (LAB restarted, 方案 renamed, day changed);
+        without one ("") only while it is the 方案's latest row."""
+        found = [r for r in self._rows.values() if r.get('profile') == profile and r.get('outcome')
+                 and role in (r.get('left_open') or {}) and (not ticket or r['left_open'][role] == ticket)]
+        if not found:
+            return None
+        newest = max(found, key=lambda r: r.get('recorded_at') or 0)
+        if not ticket and any(r.get('profile') == profile and (r.get('recorded_at') or 0) > (newest.get('recorded_at') or 0)
+                              for r in self._rows.values()):
+            return None
+        return dict(newest)
+
+    def row_ended_by_press(self, profile, sides, tickets):
+        """The row whose side left open is closed by this press. ``sides``:
+        what it found, {role: closed / empty / review}; ``tickets``: the
+        position numbers it saw, {role: [...]}. The number decides. Without
+        one (cTrader) only when nothing was open where that row had closed
+        already, and no number is another one: else it is another trade (it
+        was written over the one before, 2026-12-28)."""
+        closed = [role for role, status in sides.items() if status == 'closed']
+        found = {role for role, status in sides.items() if status != 'empty'}
+        for role in closed:
+            for ticket in filter(None, tickets.get(role) or ()):
+                row = self.left_row(profile, role, ticket)
+                if row is not None:
+                    return row
+        for role in closed:
+            row = self.left_row(profile, role)
+            if row is None or not found <= set(row['left_open']):
+                continue
+            known = {**(row.get('tickets') or {}), **{r: t for r, t in row['left_open'].items() if t}}
+            if all(ticket == known[r] for r in known if known[r] for ticket in tickets.get(r) or ()):
+                return row
+        return None
 
     def rows(self):
         return sorted((dict(row) for row in self._rows.values()),key=lambda row:row.get('recorded_at',0),reverse=True)

@@ -217,10 +217,22 @@ class CloseLifecycleMixin:
             captured=getattr(self,'_close_both_target_roles',{})
             ticket=next((t for (n,t),r in captured.items() if n==name and r==side),None)
             previous=self._close_followup_card(name)
+            # What an earlier press left open is closed by this one: the same
+            # trade, so the same row (兩邊平倉 again, 休市平倉 again: it made a
+            # second row, 2026-12-28).
+            history=getattr(self,'close_history',None)
+            seen={}
+            for (n,t),r in captured.items():
+                if n==name:seen.setdefault(r,[]).append(str(t))
+            left=history.row_ended_by_press(name,roles,seen) if history is not None else None
+            before=tuple((previous or {}).get('manual_closed_sides') or ()) if left is not None else ()
+            if left is not None and (previous is None or previous.get('close_id')!=left['id']):
+                previous=dict(left,close_id=left['id'],profile=name,ticket=left.get('ticket') or 'manual-'+str(time.time_ns()),
+                              observed_at=time.time())
             # (within 30 s it is the same close pressed again - unless the 方案
             # was entered again in between: that close then got the time and
             # the 本筆盈虧 of the trade before, 2026-12-26)
-            if previous and ((ticket and str(previous.get('ticket'))==str(ticket)) or
+            if previous and (left is not None or (ticket and str(previous.get('ticket'))==str(ticket)) or
                              (time.time()-previous.get('observed_at',0)<30
                               and not entered_again_after(self,name,previous))):
                 card=previous
@@ -230,7 +242,12 @@ class CloseLifecycleMixin:
                 card=dict(profile=name,ticket=ticket or 'manual-'+str(time.time_ns()),side=side,
                           outcome='closed',balance='',tp='',sl='',close_id=entry or str(time.time_ns()),
                           observed_at=time.time())
-            card.update(manual_operation=True,manual_closed_sides=tuple(closed),balance_verified=False,
+            if left is not None:
+                self._left_side_ends(card,left,tuple(closed))
+                card['observed_at']=time.time()      # what MT5 tells next is of this press
+                if card.get('balance_verified') and not card.get('balance_recovery_pending'):
+                    card.pop('balance_before_retry',None)      # written since: the sheet has the balance to compare with
+            card.update(manual_operation=True,manual_closed_sides=tuple(dict.fromkeys((*before,*closed))),balance_verified=False,
                         balance_recovery_pending=True,close_reason='休市前平倉' if rest else reason,
                         followup_context=self._close_followup_context(name))
             card['counter_side']=self._close_counter_side(name)
@@ -243,6 +260,8 @@ class CloseLifecycleMixin:
                 # still ended with 「場內平倉尚待確認 · 仍有持倉」.)
                 card.pop('closure_note',None)
                 card['internal_close_state']='closed'
+            elif left is not None and card.get('internal_closed_confirmed_at'):
+                pass                                 # closed by the press before
             elif self._profile_config(name).get('ui',{}).get('internal_platform') in ('cTrader','MT5'):
                 card.setdefault('closure_note','場內平倉尚待確認')
             self.__dict__.setdefault('_close_followups',{})[name]=card

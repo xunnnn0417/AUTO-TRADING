@@ -45,7 +45,7 @@ jobs:
       - name: Compile complete LAB code
         run: python -m compileall -q main.py trading_helper tests
       - name: Run all isolated offline unit tests (NO BROKERS)
-        run: python -m unittest discover -s tests -p 'test_*.py' -v
+        run: python scripts/run_offline_tests.py
       - name: Verify no generated differences
         run: git diff --exit-code
       - name: Identify the tested dependency environment

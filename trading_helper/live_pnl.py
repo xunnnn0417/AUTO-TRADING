@@ -308,7 +308,7 @@ class LivePnlMonitor:
                 # Only a real close counts: same account, and MT5's own
                 # history shows the closing deal.
                 if self._has_closing_deal(mt, ticket):
-                    event = {"ticket": ticket, "profile": profile,
+                    event = {"ticket": ticket, "profile": profile, "still_open": [str(t) for t in now_open],
                              "outcome": self._close_outcome(mt, ticket, entry.get("mt5_role"))}
                     saved_role = self._targets.get(ticket, {}).get("mt5_role")
                     role = saved_role or (entry.get("mt5_role") if profile == entry["profile"] else None)
