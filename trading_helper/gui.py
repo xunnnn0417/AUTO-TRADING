@@ -14520,14 +14520,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <h2>建立方案與試算表權限</h2>
             <p>新方案會清空試算表網址與場內／場外視窗綁定；欄位校準保留，
             自動進場選項會關閉。看到紅點時，按該按鈕完成設定。</p>
-            <p>目前使用 Google 服務帳戶，可讀取並更新試算表。選好 JSON 後，
-            把程式顯示的服務帳戶電子郵件加入該試算表的「共用」清單，權限設為「編輯者」，
-            再貼上新試算表網址。網址中的 GID 會自動讀取。CSV 是公開匯出方式，只能讀取，
-            本程式不使用它來更新資料。</p>
-            <p><a href="https://developers.google.com/workspace/guides/create-credentials">
-            Google Workspace：建立憑證與服務帳戶</a>　
-            <a href="https://docs.cloud.google.com/iam/docs/service-accounts-create">
-            Google Cloud：建立服務帳戶</a></p>
+            <p>第一次設定試算表：按<b>編輯 → 試算表設定 →「一步一步教我設定」</b>，
+            每一步都有連結，照著做就好（共 7 步，免費，不用綁信用卡）。
+            之後的新方案只要把試算表分享給同一個 email，再貼上網址。</p>
             <h2>校準前建立模擬帳戶</h2>
             <p>若還沒有方便測試的持倉，可前往
             <b>IC Markets 官方網站</b>申請模擬帳戶，分別選擇
@@ -18873,12 +18868,14 @@ class SettingsDialog(ThemedDialog):
             str(self.draft["sheet"].get("service_account_file", ""))
         )
         credential.setObjectName("serviceAccountJsonPath")
-        credential.setPlaceholderText("選擇服務帳戶 JSON 檔案")
+        credential.setPlaceholderText("把 JSON 金鑰檔拖到這裡，或按「選擇檔案」")
+        credential.setAcceptDrops(False)       # the window takes the file: the box wrote 「file:///…」
+        self.setAcceptDrops(True)
         self.sheet_fields["service_account_file"] = credential
         account_path_row.addWidget(credential, 1)
         browse = QPushButton("選擇檔案")
         browse.setObjectName("browseServiceAccountJson")
-        browse.clicked.connect(self._browse_service_account_file)
+        browse.clicked.connect(lambda: self._browse_service_account_file())
         account_path_row.addWidget(browse)
         account_layout.addLayout(account_path_row)
         email_form = QFormLayout()
@@ -18893,7 +18890,7 @@ class SettingsDialog(ThemedDialog):
         account_layout.addWidget(account_note)
         help_row = QHBoxLayout()
         help_row.addStretch(1)
-        help_button = QPushButton("如何設定服務帳戶")
+        help_button = QPushButton("一步一步教我設定")
         help_button.setObjectName("serviceAccountHelpButton")
         help_button.clicked.connect(self._show_service_account_help)
         help_row.addWidget(help_button)
@@ -19037,9 +19034,10 @@ class SettingsDialog(ThemedDialog):
         )
 
     def _create_service_account_file_dialog(
-        self,
+        self, owner: QWidget | None = None,
     ) -> tuple[ThemedDialog, QFileDialog]:
-        dialog = ThemedDialog(self)
+        dialog = ThemedDialog(owner or self)
+        dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)     # as the window it is opened from
         dialog.setWindowTitle("選擇服務帳戶 JSON")
         dialog.resize(820, 560)
         layout = QVBoxLayout(dialog)
@@ -19063,8 +19061,8 @@ class SettingsDialog(ThemedDialog):
         dialog.install_chrome()
         return dialog, picker
 
-    def _browse_service_account_file(self) -> None:
-        dialog, picker = self._create_service_account_file_dialog()
+    def _browse_service_account_file(self, owner: QWidget | None = None) -> None:
+        dialog, picker = self._create_service_account_file_dialog(owner)
         if dialog.exec() == QDialog.Accepted:
             paths = picker.selectedFiles()
             if paths:
@@ -19114,37 +19112,28 @@ class SettingsDialog(ThemedDialog):
         )
 
     def _show_service_account_help(self) -> None:
-        dialog = ThemedDialog(self)
-        dialog.setWindowTitle("試算表設定說明")
-        dialog.resize(620, 420)
-        layout = QVBoxLayout(dialog)
-        browser = QTextBrowser(dialog)
-        browser.setOpenExternalLinks(True)
-        browser.setHtml(
-            "<h3>設定新方案</h3>"
-            "<ol>"
-            "<li>先在 Google Cloud 建立服務帳戶並下載 JSON 金鑰。</li>"
-            "<li>選擇這個 JSON 檔；程式會顯示服務帳戶電子郵件。</li>"
-            "<li>在每一份試算表按「共用」，把這個電子郵件加入為「編輯者」。</li>"
-            "<li>貼上試算表網址並儲存。工作表 GID 會從網址自動讀取。</li>"
-            "</ol>"
-            "<p><b>CSV 是公開匯出格式，只能讀取。</b>目前方案使用服務帳戶，"
-            "可讀取並更新試算表。請保管 JSON 金鑰，不要傳給別人。</p>"
-            '<p><a href="https://developers.google.com/workspace/guides/create-credentials">'
-            "Google Workspace：建立憑證與服務帳戶</a></p>"
-            '<p><a href="https://docs.cloud.google.com/iam/docs/service-accounts-create">'
-            "Google Cloud：建立服務帳戶</a></p>"
-        )
-        layout.addWidget(browser)
-        close = QPushButton("關閉")
-        close.clicked.connect(dialog.accept)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(close)
-        layout.addLayout(row)
-        dialog.setStyleSheet(DIALOG_THEME)
-        dialog.install_chrome()
-        dialog.exec()
+        from .sheet_setup_guide import SheetSetupGuide
+        guide = SheetSetupGuide(self, _service_account_email)
+        finished = guide.run()
+        guide.deleteLater()
+        if finished:
+            self.save()
+
+    # A key file can be dropped anywhere on this window (使用者 2026-12-28).
+    def dragEnterEvent(self, event) -> None:
+        from .sheet_setup_guide import dropped_file
+        if dropped_file(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        from .sheet_setup_guide import dropped_file
+        path = dropped_file(event.mimeData())
+        event.acceptProposedAction()
+        if _service_account_email(path):
+            self.sheet_fields["service_account_file"].setText(str(Path(path)))
+        else:
+            QMessageBox.warning(self, "金鑰檔",
+                                "這個檔案不是 Google 服務帳號的金鑰（JSON 檔），沒有更換。")
 
     def save(self) -> None:
         try:
