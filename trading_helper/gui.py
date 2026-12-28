@@ -1601,6 +1601,13 @@ class ProfileItemDelegate(QStyledItemDelegate):
         option.text = f"☰  {option.text}"
 
 
+class FolderNameDelegate(QStyledItemDelegate):
+    """The names Windows shows for these folders (on disk they are English)."""
+    def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:
+        super().initStyleOption(option, index)
+        option.text = {"Downloads": "下載", "Desktop": "桌面", "Documents": "文件"}.get(option.text, option.text)
+
+
 class ChevronCombo(QComboBox):
     """Native QComboBox behaviour, with an always-visible optical chevron.
 
@@ -19330,9 +19337,8 @@ class SettingsDialog(ThemedDialog):
             QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation, QStandardPaths.DocumentsLocation)]
         picker.setSidebarUrls([QUrl.fromLocalFile(place) for place in places if place])
         side = picker.findChild(QListView, "sidebar")
-        for row, word in enumerate(("下載", "桌面", "文件")):
-            if side is not None and all(places) and side.model().rowCount() == 3:
-                side.model().setData(side.model().index(row, 0), word)
+        if side is not None:
+            side.setItemDelegate(FolderNameDelegate(side))
         files = picker.findChild(QTreeView)
         if files is not None:
             files.sortByColumn(3, Qt.DescendingOrder)       # the key just downloaded is on top
