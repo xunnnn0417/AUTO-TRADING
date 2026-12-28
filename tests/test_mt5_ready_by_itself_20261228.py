@@ -87,6 +87,8 @@ class ChartTests(unittest.TestCase):
                 ("GOLD", ["XAUUSD-DEC26", "XAUUSD.c", "XAUUSD+"], "XAUUSD+"),
                 ("GOLD", ["GOLD", "XAUUSDm"], "XAUUSDm"),
                 ("GOLD", ["XAUUSD-DEC26"], ""),                 # only a future: the user's choice
+                ("NAS100", ["US100_Z"], ""),
+                ("NAS100", ["US100_Z", "USTEC.r"], "USTEC.r"),
                 ("NAS100", ["US100", "NAS100"], ""),            # two that could be meant: too
                 ("GOLD", ["XAUUSD", "XAUUSD+"], "")):
             with self.subTest(symbol=symbol, listed=listed):
@@ -426,6 +428,37 @@ class CloseOneSideTests(unittest.TestCase):
                              self.really("cTrader", (1, 0), ("Close 2", "Close 2", "Nothing to close"))):
             self.assertIn("沒有平倉", said)
             self.assertEqual(clicks, [])
+
+    def test_an_empty_look_before_the_press_is_not_a_close(self):
+        """Nothing pressed: never told as closed, the position is still open."""
+        for said, clicks in (self.really("MT5", (1, 0)),
+                             self.really("cTrader", (1, 0), ("Nothing to close",))):
+            self.assertIn("沒有按平倉", said)
+            self.assertEqual(clicks, [])
+
+    def test_a_menu_covered_for_long_is_not_pressed(self):
+        """Another position may have come in meanwhile."""
+        clock, clicks, keys = [100.0], [], []
+
+        def clear(*_a):
+            clock[0] += 5
+            return True
+
+        def close(only_one):
+            return close_both.close_mt5(
+                NS(focus=lambda window: window), MAIN, {"position_order_row": {"x": 1}}, lambda _h: 7,
+                NS(guard=lambda: None), lambda x, y: clicks.append((x, y)), keys.append,
+                clear=clear, tab_ready=True, only_one=only_one)
+
+        with patch.multiple(close_both, open_mt5_context=lambda *_a: None, hover_mt5_bulk_actions=lambda *_a: None,
+                            find_mt5_menu_item=lambda *_a, **_k: (10, 10, 20, 20), last_mt5_match_enabled=lambda: True), \
+                patch.object(close_both.time, "monotonic", lambda: clock[0]), \
+                patch("trading_helper.bulk_close_calibration.mt5_menu_at", lambda *_a: None):
+            with self.assertRaisesRegex(AutomationError, "沒有平倉"):
+                close(True)
+            self.assertEqual((clicks, keys), ([], ["esc"] * 3))
+            close(False)                                    # 兩邊平倉: as ever
+            self.assertEqual(clicks, [(15, 15)])
 
     def test_the_window_hands_over_exactly_that_side(self):
         sides = []

@@ -11587,7 +11587,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 self.windows, main, points, process_id_for_window,
                 self.emergency, lambda x, y: pyautogui.click(x, y), pyautogui.press,
                 read_positions=reader, before_click=before_click, confirm_later=pending,
-                clear=clear, tab_ready=prepared)
+                clear=clear, tab_ready=prepared, only_one=bool(only))
         return text, (pending[0] if pending else None)
 
     def _show_close_half(self, text: str) -> None:

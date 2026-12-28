@@ -201,8 +201,11 @@ def ordinary_code(text, symbol) -> bool:
     names = (("XAUUSD", "XAU/USD", "GOLD") if gold_code(symbol)
              else ("XAGUSD",) if symbol in ("SILVER", "XAGUSD")
              else index.aliases if index is not None else (str(symbol).upper(),))
+    # US100_Z, US30-M: there a letter is a future's month.
+    ending = (rf"(?:[.+#!_-]?{_GOLD_LETTERS})?" if index is None
+              else r"(?:[.+#!_-]?(?:I|R|S|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH))?")
     return bool(re.fullmatch(
-        rf"[.#]?(?:{'|'.join(map(re.escape, names))})(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?",
+        rf"[.#]?(?:{'|'.join(map(re.escape, names))}){ending}[.+#!_-]?",
         str(text or "").strip().upper()))
 
 

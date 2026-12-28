@@ -2088,6 +2088,12 @@ class DemoUiBrokerPort:
         told = self.close_whole_side(pos, role) if self.close_whole_side is not None else ""
         if "沒有平倉" in told:
             raise AutomationError(told)
+        if "已略過" in told:
+            # Nothing was pressed: a list just being refreshed is empty for a
+            # moment, that is no proof that this position is gone.
+            raise AutomationError(
+                f"要按平倉的時候 {pos.platform} 剛好讀不到這筆持倉，沒有按平倉；"
+                f"可能它剛好自己結束了，也可能清單還在更新，請到 {pos.platform} 看一下。")
         if not told:
             self._press_saved_close_button(pos, role)
         deadline = time.monotonic() + 15.0

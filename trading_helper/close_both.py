@@ -346,8 +346,9 @@ def click_mt5_trade_tab(controller, window, points) -> None:
 
 def close_mt5(controller, main, points, pid_for_window, abort, click_at, press_key,
               read_positions=None, before_click=None, confirm_later=None, clear=None,
-              tab_ready=False) -> str:
-    """clear: WindowController.close_click_guard(), asked before each click.
+              tab_ready=False, only_one=False) -> str:
+    """only_one: 「平掉場內／場外」 is about the one position just read.
+    clear: WindowController.close_click_guard(), asked before each click.
     tab_ready: ready_mt5() opened the 「交易」 tab a moment ago."""
     def menu_clear(x, y) -> None:
         if clear is not None:
@@ -388,7 +389,10 @@ def close_mt5(controller, main, points, pid_for_window, abort, click_at, press_k
         if before_click is not None:
             before_click()  # menu is open on 「所有持倉平倉」: click it at zero
             abort.guard()
+        began = time.monotonic()
         menu_clear(*_centre(rect))
+        if only_one and time.monotonic() - began > 3:
+            raise AutomationError("MT5 的平倉選單剛才被別的視窗擋住了一陣子，沒有平倉。請把那個視窗移開再按一次。")
     except _NoPositions:
         for _ in range(3):
             press_key("esc")
