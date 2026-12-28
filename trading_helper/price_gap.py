@@ -85,7 +85,7 @@ def _sampled_symbol(symbol) -> str:
     """Gold and others as given; an index as all its MT5 codes."""
     from .products import index_product
     index = index_product(symbol)
-    return "|".join(index.aliases) if index is not None else str(symbol)
+    return "|".join(index.codes) if index is not None else str(symbol)
 
 
 def _vendor() -> str:

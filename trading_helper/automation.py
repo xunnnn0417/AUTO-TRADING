@@ -16,7 +16,7 @@ from .products import (
     contract_record, platform_contract, foreign_money_reading, index_currency_block,
     index_product,
     learned_contract, lot_for_contract, same_contract, sheet_contract,
-    usd_per_point, ordinary_code,
+    usd_per_point, pickable_index_code,
 )
 from .test_mode import active_test_symbol_override, effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
@@ -315,12 +315,12 @@ class PlatformAutomation:
             pass
         label = product_name(target)
         self.log(f"{role_text} cTrader 下單面板不是 {label}，自動切換商品。")
-        codes = port.ctrader_symbol_codes(platform, role, target)
+        codes, index = port.ctrader_symbol_codes(platform, role, target), index_product(target)
         tried, others = "、".join(codes), []
         while codes:
             picked = self.windows.ctrader_pick_symbol(
                 window, codes, near=_symbol_name_box(controls),
-                like=lambda code: ordinary_code(code, target))
+                like=(lambda code: pickable_index_code(code, index)) if index is not None else None)
             # Nothing picked: a slow cTrader may have taken the last click late.
             controls, other = self._ctrader_panel_after_pick(port, platform, role, window)
             if not other:
@@ -1770,6 +1770,31 @@ class PlatformAutomation:
         if left is not None:
             left(message)
 
+    def _ctrader_row_now(self, platform, role, instruction, window, point):
+        """Where the one position of this product, side and lots is in
+        cTrader's list now (read only); None when there is not exactly one or
+        it is not in sight."""
+        from .auto_entry import same_symbol
+        from .demo_broker_port import DemoUiBrokerPort
+        side = instruction.external if role == "external" else instruction.internal
+        direction = getattr(instruction, f"{role}_direction")
+        port = DemoUiBrokerPort(self, self.log)
+        try:
+            found = [p for p in port.snapshot_positions(platform, role, _window=window)
+                     if same_symbol(p.symbol, effective_test_symbol(instruction.symbol))
+                     and str(p.direction).upper() == str(direction).upper()
+                     and _decimal_close(p.volume, side.lot, Decimal("0.001"))]
+        except EmergencyStopped:
+            raise
+        except Exception as exc:
+            self.log(f"{platform} 持倉清單沒有讀到：{exc}")
+            return None
+        place = port._ctrader_row_places.get((role, found[0].ticket)) if len(found) == 1 else None
+        if place is None:
+            return None
+        self.log(f"{platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
+        return self.windows.row_point_now(window, point, rect=place)
+
     def _modify_external_sl_tp(
         self, instruction: TradeInstruction, external_platform: str, entry_price: Decimal,
     ) -> dict[str, str] | None:
@@ -1898,12 +1923,15 @@ class PlatformAutomation:
                 except AutomationError:
                     detected_lot = None
 
-                if not (
-                    detected_lot is not None
-                    and _decimal_close(
-                        detected_lot, instruction.external.lot, Decimal("0.001")
-                    )
-                ):
+                position_point = points["position_order_row"]
+                same_lot = detected_lot is not None and _decimal_close(
+                    detected_lot, instruction.external.lot, Decimal("0.001"))
+                if not same_lot and isinstance(self.windows, WindowController):
+                    # The list may have been dragged since the calibration.
+                    position_point = self._ctrader_row_now(
+                        external_platform, "external", instruction, bound_window, position_point)
+                    same_lot = position_point is not None
+                if not same_lot:
                     self.log(
                         f"{external_platform} 第一筆場外訂單手數不符合，"
                         "未開啟修改視窗；"
@@ -1918,7 +1946,6 @@ class PlatformAutomation:
                         if detected_lot is None
                         else _plain(detected_lot),
                     }
-                position_point = points["position_order_row"]
                 self.log(
                     f"{external_platform} 場外持倉核對符合，"
                     "正在開啟持倉修改視窗。"

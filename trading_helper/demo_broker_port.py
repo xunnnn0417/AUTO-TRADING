@@ -15,7 +15,7 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position, same_symbol
-from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code
+from .products import INDEX_PRODUCTS, ctrader_position_symbol, gold_code, gold_name, index_name_matches, index_product, ordinary_code
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
@@ -335,19 +335,26 @@ class DemoUiBrokerPort:
         accepted=(
             ("XAUUSD",) if verification_symbol in ("GOLD","XAUUSD")
             else ("XAGUSD",) if verification_symbol in ("SILVER","XAGUSD")
-            else index.aliases if index is not None
+            else index.codes if index is not None
             else (verification_symbol,)
         )
         # Index codes end in digits: NAS100 must not match NAS1000.
         tail=r"(?![A-Z0-9])" if index is not None else r"(?![A-Z])"
         patterns=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in accepted]
         gold=gold_code(verification_symbol)
-        sure=lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+        # An index by its code only: a fund's or a future's description says
+        # 「SPDR S&P500 ETF」, 「NAS100 future」 too.
+        read=mt5_title_code if index is not None else (lambda text: text)
+        sure=lambda text: any(p.search(str(read(text) or "").upper()) for p in patterns)
         matches=lambda text: sure(text) or (gold and mt5_title_is_gold(text))
         # With charts of several, XAUUSD+ is taken before XAUUSDm, and one
         # called GOLD (at some brokers a mining share) last.
+        # An index's less usual codes (NDX100) only when no usual one is there.
+        usual=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in index.aliases] if index is not None else None
         matches.rank=lambda text: (
-            0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
+            0 if usual is not None and any(p.search(mt5_title_code(text).upper()) for p in usual)
+            else 2 if usual is not None
+            else 0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
             else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
         matches.ordinary=lambda code: ordinary_code(code,verification_symbol)
         return matches
@@ -378,7 +385,7 @@ class DemoUiBrokerPort:
         index=index_product(symbol)
         usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
-               else (*index.aliases[:5],*index.search) if index is not None else (symbol,))
+               else (*index.aliases,*index.more[:4],index.held[0]) if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
         learned=reader("code",platform,role,symbol) if reader is not None else ""
         codes=[]
@@ -1015,6 +1022,12 @@ class DemoUiBrokerPort:
         headers=self._ctrader_columns(grid)
         required=self.CTRADER_COLUMNS
         found=[]
+        places=self._ctrader_row_places={
+            key:place for key,place in getattr(self,"_ctrader_row_places",{}).items() if key[0]!=role}
+        try:
+            edge=int(grid.rectangle().bottom)
+        except Exception:                   # only the places are not known then
+            edge=-1
         for row in rows:
             rr=row.rectangle()
             children=row.descendants()
@@ -1056,9 +1069,10 @@ class DemoUiBrokerPort:
                  values["direction"]+"|"+created).encode("utf-8")
             ).hexdigest()[:20]
             h=headers["tp"]
-            self._ctrader_row_places={(role,ticket):(max(rr.left,h.left),rr.top,min(rr.right,h.right),rr.bottom)}
+            if rr.top>=h.bottom-2 and rr.bottom<=edge+2:       # the whole line is in sight
+                places[(role,ticket)]=(max(rr.left,h.left),rr.top,min(rr.right,h.right),rr.bottom)
             found.append(Position(
-                ticket,account.account_id,platform,values["symbol"],
+                ticket,account.account_id,platform,ctrader_position_symbol(values["symbol"]),
                 self._side(values["direction"]),
                 self._ctrader_quantity_lots(values["quantity"]),
                 self._decimal(values["entry price"]),
@@ -1229,13 +1243,15 @@ class DemoUiBrokerPort:
         index=index_product(expected_symbol)
         accepted=aliases.get(
             expected_symbol,
-            set(index.aliases) if index is not None else {expected_symbol},
+            set(index.codes) if index is not None else {expected_symbol},
         )
 
         def same_symbol(actual):
             actual=str(actual or "").strip().upper()
             if gold_code(expected_symbol) and gold_code(actual):
                 return True
+            if index is not None:
+                return index_product(actual) is index
             return any(
                 actual==candidate or any(
                     actual.startswith(candidate+suffix)

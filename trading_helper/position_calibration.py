@@ -24,13 +24,18 @@ def _first_ctrader_row(grid,header):
 
 def mt5_row_rect(handle: int, row: int = 0):
     """Where the SL cell of that line of MT5's position list is on the screen
-    now (read only, some 5 ms); None when it is not in sight."""
+    now (read only, some 5 ms); None when that line is not all in sight."""
     from pywinauto import Desktop
     views=[v for v in Desktop(backend="win32").window(handle=handle).descendants()
            if v.class_name()=="SysListView32" and v.control_id()==10328 and v.is_visible()]
     if len(views)!=1 or not 0<=row<views[0].item_count():
         return None
     view=views[0]
+    # LVM_GETTOPINDEX, LVM_GETCOUNTPERPAGE: a line scrolled away lies under the
+    # column names, a click there opens nothing.
+    first,shown=view.send_message(0x1027),view.send_message(0x1028)
+    if not first<=row<first+shown:
+        return None
     place={int(c["subitem"]):i for i,c in enumerate(view.columns())}.get(7)
     if place is None:
         return None

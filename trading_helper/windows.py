@@ -2141,8 +2141,9 @@ class WindowController:
     def ctrader_pick_symbol(self, window: WindowInfo, codes: list[str], near=None, like=None) -> str:
         """Order panel's product menu -> search box -> the result named like
         one of `codes` (tried in order), else the first one that is like()
-        the product (US100.cash), else the first. Returns the code typed, "" when
-        nothing could be picked. Only the panel changes; the caller checks
+        the product (US100.cash), else - when the rows cannot be read, or
+        without like() - the first. Returns the code typed, "" when nothing
+        could be picked. Only the panel changes; the caller checks
         the product's full name before anything is typed - that decides."""
         import pyautogui
         from pywinauto.controls.uiawrapper import UIAWrapper
@@ -2237,8 +2238,11 @@ class WindowController:
                 # and does not when nothing is (IC: GER40).
                 rows = self._menu_has_rows(menu, box_rect)
                 if rows and time.monotonic() >= settle:
-                    if like is not None:
-                        exact = next((item for item in results if like(item.window_text())), None)
+                    written = [item for item in results if str(item.window_text() or "").strip()]
+                    if like is not None and written:
+                        # Read, and none is this product: the next code.
+                        exact = next((item for item in written if like(item.window_text())), None)
+                        rows = exact is not None
                     break
             if exact is not None:
                 exact.click_input()

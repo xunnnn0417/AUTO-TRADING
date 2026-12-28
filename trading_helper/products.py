@@ -52,7 +52,7 @@ class IndexProduct:
     pip: Decimal               # GooeyTrade cTrader: price move of 1 pip
     price_digits: int          # decimals used for prices and distances
     contract: Decimal          # money per 1.0 point per lot (quote currency)
-    aliases: tuple[str, ...]   # every accepted code (MT5 brokers differ)
+    aliases: tuple[str, ...]   # the usual codes (MT5 brokers differ)
     sheet_names: tuple[str, ...]
     # Words that identify this index in any broker's full name (lower case).
     keywords: tuple[str, ...] = ()
@@ -63,54 +63,70 @@ class IndexProduct:
     # platform JP225: ¥1, whole lots). The sheet's B43 says which one this
     # 方案 trades; the order panel's $ row still has to match it.
     other_contracts: tuple[Decimal, ...] = ()
-    # What LAB types in cTrader's product search after the codes above: every
-    # broker writes them in its own way (US100.cash, NDX100, NSDQ100).
-    search: tuple[str, ...] = ()
+    # Other brokers' codes for the same index, tried after the usual ones.
+    # Never a word that is also a share or another index (NDX, DAX, DOW).
+    more: tuple[str, ...] = ()
+    # cTrader only: codes without the number. Shares and funds are called
+    # DAX and DOW elsewhere, so MT5 titles are never matched with these.
+    held: tuple[str, ...] = ()
+    # Its full name besides `keywords`: the words, then the number.
+    words: str = ""
+    number: str = ""
+
+    @property
+    def codes(self) -> tuple[str, ...]:
+        return self.aliases + self.more
 
 
 INDEX_PRODUCTS: dict[str, IndexProduct] = {
     "NAS100": IndexProduct(
         "NAS100", "那斯達克 100", "US Nasdaq 100", Decimal("1"), 1,
-        Decimal("1"), ("NAS100", "USTEC", "US100", "NDX100", "NASDAQ100",
-                       "NSDQ100", "USTECH100", "USTECH", "USA100"),
+        Decimal("1"), ("NAS100", "USTEC", "US100"),
         ("NAS100", "那斯達克", "那斯達克100", "納斯達克", "納斯達克100"),
-        ("nasdaq", "tech 100", "ustec", "nas100", "us100", "us 100", "nas 100",
-         "usa 100", "ndx", "nsdq", "tech100"),
-        search=("NDX", "NASDAQ", "NSDQ"),
+        ("nasdaq", "us tech 100", "ustec", "nas100", "us100"),
+        more=("NDX100", "USTECH100", "NSDQ100", "USNDAQ100", "USTECH", "USA100", "NASDAQ100"),
+        held=("NDX", "NASDAQ", "NSDQ"),
+        words="nasdaq|nas|ndx|nsdq|ndaq|ustech|us tech|tech|ustec|usa?", number="100",
     ),
     "US30": IndexProduct(
         "US30", "道瓊 30", "US Dow Jones 30", Decimal("1"), 1,
-        Decimal("1"), ("US30", "DJ30", "WS30", "DJI30", "DOW30", "USA30"),
+        Decimal("1"), ("US30", "DJ30", "WS30"),
         ("US30", "道瓊", "道瓊30", "道瓊工業"),
-        ("dow jones", "wall street", "us30", "dj30", "ws30", "us 30", "dow 30",
-         "usa 30", "dow30", "dji30"),
-        search=("DJI", "DOW"),
+        ("dow jones", "wall street 30", "us30", "dj30", "ws30"),
+        more=("DJI30", "USA30", "DOW30"),
+        held=("DJI", "DOW", "DJIA"),
+        words="dow jones|dow|dji?|wall st(?:reet)?|ws|usa?", number="30",
     ),
     # Full GooeyTrade names of the indices below are not known yet: they are
     # confirmed by keywords the first time an order panel shows them.
     "SPX500": IndexProduct(
         "SPX500", "標普 500", "", Decimal("1"), 1,
-        Decimal("1"), ("SPX500", "US500", "SP500", "USSPX500", "USA500", "S&P500"),
+        Decimal("1"), ("SPX500", "US500", "SP500", "USSPX500"),
         ("SPX500", "US500", "標普", "標普500"),
-        ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500", "sp 500", "usa 500"),
-        search=("SPX", "S&P"),
+        ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500"),
+        more=("USA500",),
+        held=("SPX",),
+        words="s ?& ?p|spx|sp|usa?", number="500",
     ),
     # Lark (GooeyTrade) GER40 €1, JPN225 ¥100 per point per lot; Bybit MT5
     # GER40 €1 (0.1 lots, max 1,500), Nikkei225 ¥1 (whole lots, max 20,000).
     "GER40": IndexProduct(
         "GER40", "德指 40", "German DAX 40", Decimal("1"), 1,
-        Decimal("1"), ("GER40", "DE40", "DAX40", "GER30", "DE30", "DEU40", "GERMANY40"),
+        Decimal("1"), ("GER40", "DE40", "DAX40", "GER30", "DE30"),
         ("GER40", "DE40", "德指", "德國40", "DAX"),
-        ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30", "german 40",
-         "ger 40", "de 40", "germany40", "deu40"),
-        "EUR", search=("DAX", "GERMANY"),
+        ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30"),
+        "EUR", more=("DEU40", "GERMANY40"),
+        held=("DAX",),
+        words="german dax|dax|germany|german|ger|deu?", number="40|30",
     ),
     "JPN225": IndexProduct(
         "JPN225", "日經 225", "Japan Nikkei 225", Decimal("1"), 1,
-        Decimal("100"), ("JPN225", "JP225", "NIKKEI225", "NI225", "JAPAN225", "NK225"),
+        Decimal("100"), ("JPN225", "JP225", "NIKKEI225", "NI225"),
         ("JPN225", "JP225", "日經", "日經225"),
-        ("nikkei", "japan 225", "jpn225", "jp225", "japan225", "jpn 225", "jp 225"),
-        "JPY", Decimal("1"), (Decimal("1"),), search=("NIKKEI", "JAPAN"),
+        ("nikkei", "japan 225", "jpn225", "jp225"),
+        "JPY", Decimal("1"), (Decimal("1"),), more=("NK225", "JAPAN225"),
+        held=("NIKKEI", "N225", "NKY"),
+        words="japan nikkei|nikkei|nk|ni|japan|jpn?", number="225",
     ),
 }
 
@@ -119,8 +135,19 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
 _NAME_EXCLUDE = ("mini", "micro")
 _NAME_OTHER = re.compile(
     r"\b(?:futures?|fut|inc|corp|plc|ltd|etf|shares?|stocks?|trust|funds?|bonds?|treasury|years?|yrs?"
-    r"|yields?|volatility|vix|equal|inverse|leveraged|ultra\w*|[2-5]x)\b"
-    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[ -]?'?\d{2,4}\b")
+    r"|yields?|notes?|volatility|vix|equal|inverse|leveraged|ultra\w*|[2-5]x"
+    r"|sectors?|composite|dividends?|energy|banks?|esg|biotech\w*|transport\w*|utilit\w*|next"
+    r"|bear|bull|short|long|calls?|puts?|options?|weekend|gold|silver|oil|oz"
+    r"|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+    r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b"
+    r"|\d ?(?:y|yr|yrs|oz|x)\b"                                        # US 30Y
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[ '-]?\d")
+# What brokers write around an index's name without meaning another product.
+_NAME_AROUND = re.compile(r"\b(?:index|indices|cash|cfds?|spot|the|usd|eur|jpy)\b|[()/,|]|(?<= )-(?= )")
+# An index called by its name alone.
+_NAME_ALONE = {
+    "NAS100": r"nasdaq|ustec", "US30": r"dow jones(?: (?:ia|industrial)(?: average)?)?",
+    "SPX500": r"spx", "GER40": r"(?:german )?dax(?: performance)?", "JPN225": r"(?:japan )?nikkei"}
 _CURRENCY_TEXT = {"EUR": "歐元", "JPY": "日圓"}
 
 _SUFFIXES = (".", "+", "-", "_")
@@ -183,11 +210,16 @@ def index_product(symbol) -> IndexProduct | None:
     if not name:
         return None
     for product in INDEX_PRODUCTS.values():
-        for alias in product.aliases:
+        for alias in product.codes:
             if name == alias or any(name.startswith(alias + s) for s in _SUFFIXES):
                 return product
-    return None
+    # #US30, .US30Cash: a broker's mark in front (the position shows it too).
+    return index_product(name[1:]) if name[0] in "#." and name[1:2].isalnum() else None
 
+
+# What brokers add to an index's code for the same contract. US100_Z, US30-M:
+# there a letter is a future's month.
+_INDEX_ENDING = r"(?:[.+#!_-]?(?:I|R|S|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH))?"
 
 # What brokers add to gold's code: XAUUSD+, XAUUSD.r, XAUUSDm, GOLD#. Not c
 # (cent accounts), not months or "fut" (futures).
@@ -215,13 +247,24 @@ def ordinary_code(text, symbol) -> bool:
     index = index_product(symbol)
     names = (("XAUUSD", "XAU/USD", "GOLD") if gold_code(symbol)
              else ("XAGUSD",) if symbol in ("SILVER", "XAGUSD")
-             else index.aliases if index is not None else (str(symbol).upper(),))
-    # US100_Z, US30-M: there a letter is a future's month.
-    ending = (rf"(?:[.+#!_-]?{_GOLD_LETTERS})?" if index is None
-              else r"(?:[.+#!_-]?(?:I|R|S|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH))?")
+             else index.codes if index is not None else (str(symbol).upper(),))
+    ending = rf"(?:[.+#!_-]?{_GOLD_LETTERS})?" if index is None else _INDEX_ENDING
     return bool(re.fullmatch(
         rf"[.#]?(?:{'|'.join(map(re.escape, names))}){ending}[.+#!_-]?",
         str(text or "").strip().upper()))
+
+
+def ctrader_position_symbol(text) -> str:
+    """The code of a position cTrader shows, as LAB knows it. Before an order
+    cTrader shows only the full name (「Nasdaq 100 Index」, checked) and only
+    this code after it: an index it took as NDX must not be called another
+    product, or gold, once it is in. Every other code stays as it is."""
+    code = str(text or "").strip()
+    if index_product(code) is None:
+        for product in INDEX_PRODUCTS.values():
+            if re.fullmatch(rf"[.#]?(?:{'|'.join(product.held)}){_INDEX_ENDING}[.+#!_-]?", code.upper()):
+                return product.code
+    return code
 
 
 _GOLD_HELD = re.compile(
@@ -253,17 +296,36 @@ def index_name_matches(product: IndexProduct, text) -> bool:
     name = " ".join(str(text or "").casefold().split())
     if not name or any(word in name for word in _NAME_EXCLUDE) or _NAME_OTHER.search(name):
         return False
+    bare = " ".join(_NAME_AROUND.sub(" ", name).split())
+    numbers = set(re.findall(r"\d+", name)) - {"1"}
 
     def names(item: IndexProduct) -> bool:
-        # 「US 100」 is not in 「US 1000」 or 「Plus 100」.
-        return any(re.search(
-            (r"(?<![a-z])" + re.escape(word) + r"(?!\d)") if word[-1].isdigit() else re.escape(word),
-            name) for word in item.keywords)
+        its = set(item.number.split("|"))
+        if numbers - its:
+            return False                    # MDAX 50, US 1000
+        if not numbers:                     # 「Nasdaq」, not 「Amazon.com (NASDAQ)」
+            return bool(re.fullmatch(rf"(?:us |usa )?(?:{_NAME_ALONE[item.code]})", bare))
+        return bool(re.fullmatch(rf"(?:usa? )?(?:{item.words})(?: (?:{item.words}))?[ -]?(?:{item.number})", bare)
+                    or any(re.search(r"(?<![a-z])" + re.escape(word), name) for word in item.keywords))
 
     return names(product) and not any(
         names(other) for other in INDEX_PRODUCTS.values()
         if other.code != product.code
     )
+
+
+def pickable_index_code(text, index: IndexProduct) -> bool:
+    """A code read in cTrader's own list that LAB may choose for this index:
+    one it also knows once the position is in. Not a future (US100_Z26, US30-M)
+    or a mini."""
+    code = str(text or "").strip().upper()
+    if index_product(code) is None:
+        return ctrader_position_symbol(code) == index.code       # NDX, DAX.cash
+    ending = next((code.lstrip("#.")[len(alias):] for alias in sorted(index.codes, key=len, reverse=True)
+                   if code.lstrip("#.").startswith(alias)), "")
+    return index_product(code) is index and (
+        ordinary_code(code, index.code)
+        or bool(re.fullmatch(r"[.+#!_-]?[A-Z]{2,}", ending)) and not re.search(r"MINI|MICRO|FUT", ending))
 
 
 def is_foreign_index(symbol) -> bool:

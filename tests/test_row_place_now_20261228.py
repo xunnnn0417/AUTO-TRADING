@@ -10,8 +10,12 @@ from unittest.mock import MagicMock, patch
 
 import win32gui
 
+import test_result_told_at_once_20261224 as sync_fixture
+from test_models import valid_values
 from trading_helper import bulk_close_calibration, close_both, position_calibration
+from trading_helper.automation import PlatformAutomation
 from trading_helper.demo_broker_port import DemoUiBrokerPort, Position
+from trading_helper.models import TradeInstruction
 from trading_helper.windows import WindowController, WindowInfo
 
 MAIN = WindowInfo(500, "Example MT5", 100, 50, 1900, 1000)
@@ -75,10 +79,11 @@ class RowPlaceTests(unittest.TestCase):
 
 
 class RowRectTests(unittest.TestCase):
-    def rect(self, count=2, cells=(1160, 82, 1344, 107), row=0, place=6):
+    def rect(self, count=2, cells=(1160, 82, 1344, 107), row=0, place=6, first=0, shown=5):
         area = NS(left=27, top=816, right=1920, bottom=963)
         view = NS(class_name=lambda: "SysListView32", control_id=lambda: 10328, is_visible=lambda: True,
                   item_count=lambda: count, rectangle=lambda: area,
+                  send_message=lambda message: {0x1027: first, 0x1028: shown}[message],
                   columns=lambda: [{"subitem": n} for n in (0, 1, 3, 4, 5, 6, 7, 8)][:place + 1],
                   get_item=lambda r, c: NS(rectangle=lambda: NS(left=cells[0], top=cells[1] + 25 * r, right=cells[2], bottom=cells[3] + 25 * r)))
         with patch("pywinauto.Desktop", lambda backend: NS(window=lambda handle: NS(descendants=lambda: [view]))):
@@ -90,6 +95,13 @@ class RowRectTests(unittest.TestCase):
         self.assertIsNone(self.rect(row=2))                                # no such line
         self.assertIsNone(self.rect(place=5))                              # that column is hidden
         self.assertIsNone(self.rect(cells=(1160, 145, 1344, 170)))         # below the edge of the list
+
+    def test_a_line_scrolled_away_is_not_in_sight(self):
+        """It lies under the column names: a right click there opens nothing
+        and the close stopped."""
+        self.assertIsNone(self.rect(count=9, row=0, first=1))
+        self.assertIsNone(self.rect(count=9, row=4, first=0, shown=4))     # cut off at the bottom
+        self.assertEqual(self.rect(count=9, row=1, first=1), (1187, 923, 1371, 948))
 
 
 class ModifyTests(unittest.TestCase):
@@ -137,6 +149,66 @@ class ModifyTests(unittest.TestCase):
         self.assertEqual(clicks, [("read", cell()), POINT])
         clicks, _logs = self.run_modify("cTrader", None, {("internal", "another"): cell()})
         self.assertEqual(clicks, [POINT])                                  # not read: as calibrated
+
+
+class CTraderFarSideTests(unittest.TestCase):
+    """同步 with 場外 on cTrader: the calibrated line does not show these lots
+    (the list was dragged): the position is looked for in the list as it is."""
+
+    def sync(self, positions, places, lot_there):
+        clicks = []
+
+        class Windows(sync_fixture.CTraderReadBackTests.Windows):
+            read_number_near = lambda self, _w, _p, expected: expected if lot_there else D("9.99")
+            double_click = lambda self, _w, point: clicks.append(point)
+            row_point_now = lambda self, _w, point, row=0, rect=None: dict(point, moved=rect)
+        points = {name: dict(x=.5, y=.5, id=name, window_width=100, window_height=100) for name in (
+            "position_sl_input", "position_tp_input", "position_order_lot", "position_order_row", "position_modify_confirm")}
+        auto = PlatformAutomation({"platforms": {"cTrader": dict(
+            window_title=dict(internal="cTrader", external="cTrader"), points=points)}},
+            None, NS(guard=lambda: None), lambda _text: None)
+        auto.windows = Windows()
+        self.item = TradeInstruction.from_mapping(2, valid_values())
+        made = [Position(ticket, "1", "cTrader", symbol, side or self.item.external_direction,
+                         D(lot) if lot else self.item.external.lot, D("100"), D(1), D(1)) for ticket, symbol, side, lot in positions]
+        reads = []
+
+        def read(port, *_args, **_kwargs):
+            reads.append(1)
+            port._ctrader_row_places = places
+            return made
+        clock = iter(range(0, 100000, 3))
+        with patch.object(PlatformAutomation, "_verify_ctrader_account"), \
+                patch("trading_helper.automation.time", NS(sleep=lambda _s: None, monotonic=lambda: next(clock))), \
+                patch.object(DemoUiBrokerPort, "snapshot_positions", read):
+            copy = auto.sync_external_sl_tp(self.item, internal_platform="其他裝置", external_platform="cTrader",
+                                            entry_price_override=D("100"))
+        return clicks, copy, auto.windows.typed
+
+    def test_the_calibrated_line_is_right(self):
+        clicks, copy, _typed = self.sync([("5", "EURUSD", "", "")], {}, True)
+        self.assertEqual([c["id"] for c in clicks], ["position_order_row"])
+        self.assertNotIn("moved", clicks[0])
+        self.assertIsNone(copy)
+
+    def test_a_dragged_list_is_followed(self):
+        clicks, copy, typed = self.sync(
+            [("4", "XAUUSD", "", ""), ("5", "EURUSD", "", ""), ("6", "EURUSD", "", "7.77")],
+            {("external", "5"): (1, 2, 3, 4), ("external", "6"): (5, 6, 7, 8)}, False)
+        self.assertEqual([c["moved"] for c in clicks], [(1, 2, 3, 4)])
+        self.assertEqual(len(typed), 2)
+        self.assertIsNone(copy)
+
+    def test_not_exactly_one_changes_nothing(self):
+        two = [("5", "EURUSD", "", ""), ("6", "EURUSD", "", "")]
+        place = {("external", "5"): (1, 2, 3, 4), ("external", "6"): (5, 6, 7, 8)}
+        for positions, places in ((two, place), ([], place), ([("5", "EURUSD", "", "")], {}),
+                                  ([("5", "NAS100", "", "")], place), ([("5", "EURUSD", "", "3.33")], place)):
+            clicks, copy, typed = self.sync(positions, places, False)
+            self.assertEqual((clicks, typed), ([], {}))
+            self.assertIn("sl", copy)                                      # shown to be typed by hand, as before
+        other = "BUY" if str(self.item.external_direction).upper() == "SELL" else "SELL"
+        self.assertEqual(self.sync([("5", "EURUSD", other, "")], place, False)[0], [])
 
 
 if __name__ == "__main__":
