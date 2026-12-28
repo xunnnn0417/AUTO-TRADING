@@ -21,7 +21,8 @@ import threading
 import time
 import uuid
 
-from .windows import AutomationError
+from .windows import AutomationError, EmergencyStopped
+from .entry_status_report import may_have_sent
 from .products import gold_position, index_entry_block, index_product
 from . import fill_progress
 from .recovery_policy import validate_terminal_rejection
@@ -1310,8 +1311,12 @@ class AutoEntryWorkflow:
                 platform,role,direction,side.lot,account,before,symbol,key,
                 before_click=gate if before_click is not None else None,
             )
-        except BaseException:
+        except BaseException as exc:
             presses=self._send_key_presses()
+            if (reached["click"] and presses!=presses_at_start and isinstance(exc,AutomationError)
+                    and not isinstance(exc,EmergencyStopped) and not may_have_sent(str(exc))):
+                # The words for a failure before the press end with 「再按一次」.
+                exc.args=(f"已按過送單鍵，先到 {platform} 平台看這筆有沒有成交，看清楚之前不要再按進場。"+str(exc),)
             if not reached["click"]:
                 # Stopped while waiting for zero: the click never happened.
                 self.journal.record(key,"cancelled_before_click","倒數中取消，未送單")
@@ -1324,7 +1329,17 @@ class AutoEntryWorkflow:
             raise
         self.journal.record_verified_leg(key,role,pos)
         if role=="internal":
-            self.port.verify_internal_protection(pos,side.sl_points,side.tp_points)
+            try:
+                self.port.verify_internal_protection(pos,side.sl_points,side.tp_points)
+            except EmergencyStopped:
+                raise
+            except Exception as exc:
+                # (「…再按一次」 was said over a position that is already open)
+                filled=f"這筆已經成交（單號 {pos.ticket}），請到 {platform} 平台核對止損、止盈，不要再按進場。"+str(exc)
+                if not isinstance(exc,AutomationError):
+                    raise AutomationError(filled) from exc
+                exc.args=(filled,)
+                raise
         self.journal.record(key,"complete",pos.ticket)
         self.log(f"單邊進場完成：{side_word(role)} {platform} {pos.ticket}，成交價 {pos.entry_price}")
         return pos

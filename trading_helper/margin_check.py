@@ -19,6 +19,8 @@ import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
+from .models import without_commas
+
 # 主要計算區 E8／C6 跟 運算區 一起、同一次讀（B31 會照 E8 查槓桿級距）。
 MARGIN_SHEET_REFERENCES = {"運算區": ("A31", "B31", "A32", "B32", "A33", "B33", "B43"),
                            "主要計算區": ("E8", "C6")}
@@ -49,7 +51,7 @@ class MarginCheck:
 
 
 def _number(value) -> Decimal | None:
-    text = str(value if value is not None else "").replace(",", "").strip()
+    text = without_commas(value if value is not None else "").strip()
     if not text:
         return None
     try:
@@ -72,7 +74,7 @@ def parse_leverage(value) -> Decimal | None:
 
 def parse_percent(value) -> Decimal | None:
     """「20%」→ 0.2；沒有 % 的數字 ≤ 1 當成比例，> 1 當成百分比。"""
-    text = str(value if value is not None else "").replace(",", "").strip()
+    text = without_commas(value if value is not None else "").strip()
     if text.endswith("%"):
         number = _number(text[:-1])
         return None if number is None else number / 100

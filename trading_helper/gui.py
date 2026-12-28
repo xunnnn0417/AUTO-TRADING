@@ -101,12 +101,12 @@ from .waiting_text import set_waiting_label
 from . import crash_log
 from . import random_targets
 from .field_detection import inspect_uia_window
-from .calibration_scan import Candidate as ScanCandidate, ScanReport, inspect_all_targets
+from .calibration_scan import MT5_LANGUAGE, Candidate as ScanCandidate, ScanReport, inspect_all_targets
 from .bulk_close_calibration import (
     targets as bulk_close_targets, is_bulk_key as is_bulk_close_key,
     inspect_bulk_targets, open_mt5_context, platform_windows as bulk_platform_windows,
     hover_mt5_bulk_actions, find_mt5_menu_item, last_mt5_menu_items,
-    ctrader_account_type, find_ctrader_confirmation, ctrader_close_all_rect,
+    ctrader_account_type, find_ctrader_confirmation, ctrader_close_all_rect, NO_BULK_MENU,
 )
 from .calibration_confirm import (
     CalibrationConfirmationError, candidate_calibration_points,
@@ -130,17 +130,18 @@ from .margin_check import (
     DAY_HIGH_PRICE, MARGIN_SHEET_REFERENCES, LiveQuote, after_entry_message, block_message,
     check_margin, mt5_quote_factory, percent_text, read_ctrader_day_high,
 )
-from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError
+from .models import InvalidInternalTakeProfit, NothingWritten, TradeInstruction, ValidationError, without_commas
 from . import fill_progress
 from .automation import REQUIRED_POINTS
 from .sheets import (
-    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, spreadsheet_gid_from_url,
+    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, plain_sheet_link, sheet_place,
+    spreadsheet_gid_from_url,
 )
 from .trading_day import trading_day_key
 from .compact_controls import SmallDisclosureButton
 from . import platform_launch
 from .ui_theme import (
-    DIALOG_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
+    DIALOG_THEME, FILE_CHOOSER_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
 )
 from .delayed_help import DelayedHoverHelp
 from .calibration_status import completion
@@ -1183,6 +1184,7 @@ def plain_task_error(exc) -> str:
     text = plain_sheet_error(exc)
     for english, plain in (
             ("No visible window matched", "找不到綁定的平台視窗，請先打開平台；視窗或帳號換過，就到「編輯」重新綁定。"),
+            ("綁定帳號對應 0 個主視窗", "開著的都不是綁定的那個帳號。請在平台換回綁定的帳號；要換成現在這個，就到「編輯」重新綁定。"),
             ("Window title pattern is empty", "還沒綁定平台視窗，請到「編輯」按「綁定場內視窗」或「綁定場外視窗」。"),
             ("Invalid window title pattern", "綁定的視窗名稱規則有誤，請到「編輯」重新綁定視窗。")):
         at = text.find(english)
@@ -1229,6 +1231,11 @@ def typed_number_problem(key: str, value) -> str:
     return ""
 
 
+def _comma_hint(raw: str) -> str:
+    """After 「必須是數字」, for a comma that is not between thousands."""
+    return f"「{raw[:20]}」的小數點請打「.」，不是逗號。" if "," in str(raw) else ""
+
+
 def _checked_number(key: str, value):
     problem = typed_number_problem(key, value)
     if problem:
@@ -1237,7 +1244,7 @@ def _checked_number(key: str, value):
 
 
 def _resolve_relative_decimal(raw: str, base: Decimal | None) -> Decimal:
-    text = raw.replace(",", "").strip()
+    text = without_commas(raw).strip()
     if text.startswith(("=+", "=-")):
         return (base or Decimal("0")) + Decimal(text[1:])
     return Decimal(text)
@@ -1309,6 +1316,15 @@ def _platform_may_be_open(app, platform: str) -> bool:
         name in str(window.title or "").lower() for window in windows for name in names)
 
 
+def recheck_products(app) -> None:
+    """只填入 (no auto entry): nothing checks the product again before he
+    presses Buy himself, so cTrader's order panel is read again even when it
+    showed this product the last time."""
+    seen = getattr(getattr(app, "automation", None), "product_seen", None)
+    if isinstance(seen, dict):
+        seen.clear()
+
+
 def capture_over_wrong_program(app, platform: str, active) -> str:
     """Why the window under the pointer is not taken for a calibration point
     ("" = fine): this program itself, or a program that is not the platform.
@@ -1322,6 +1338,11 @@ def capture_over_wrong_program(app, platform: str, active) -> str:
         return ("游標停在對沖小幫手上，沒有儲存。"
                 f"請把游標移到 {platform} 的欄位上，再等倒數結束。")
     if platform in {"GooeyTrade", "cTrader", "MT5", "BYBIT MT5", "原版MT5"}:
+        if platform_launch.opened_as_admin(under):
+            return platform_launch.as_admin_text(platform)
+        other = platform_launch.not_the_desktop_program(platform, under, title)
+        if other:
+            return other + "沒有儲存。"
         if any(name in title.lower() for name in _platform_title_names(platform)):
             return ""
         allowed = _platform_process_ids(app, platform)
@@ -1348,6 +1369,12 @@ MANUAL_FIELD_HINTS = {
 _MT5_NAMES = ("MT5", "BYBIT MT5", "原版MT5")
 
 
+def _wrapped(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setWordWrap(True)
+    return label
+
+
 def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> str:
     """Why the place pointed at cannot be this MT5 field ("" = fine). A wrong
     one is clicked at the next entry: MT5's ✕, or the chart's own Sell/Buy."""
@@ -1355,7 +1382,7 @@ def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> s
     order_window = bool(re.search(r"\border\b|新訂單|訂單|订单|下單", title, re.I))
     if key in ("bid_price_left", "ask_price_right"):
         if not order_window:
-            return "游標不在 MT5 的「新訂單」視窗上。請先打開新訂單視窗，類型選「市場執行」。"
+            return "游標不在 MT5 的「新訂單」視窗上。請先在 MT5 按 F9 打開它，類型選「市場執行」。"
         if kind in ("Edit", "ComboBox"):
             return "這是輸入欄，不是報價。請停在下面兩個大的報價數字上。"
         other = points.get("ask_price_right" if key == "bid_price_left" else "bid_price_left")
@@ -1531,6 +1558,7 @@ class UiSignals(QObject):
     sheet_busy = Signal(str)
     stopped_note = Signal(str)     # a fill stopped by Esc / right click / the phone (快訊)
     parameter_write_retry = Signal()
+    close_cash_refused = Signal()          # LAB's own 餘額 update after a close: not written, or not confirmed
     external_price_result = Signal(object)
     ctrader_decimal_suggestion = Signal(object)
     ctrader_learned = Signal(object)
@@ -1572,6 +1600,13 @@ class ProfileItemDelegate(QStyledItemDelegate):
     def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:
         super().initStyleOption(option, index)
         option.text = f"☰  {option.text}"
+
+
+class FolderNameDelegate(QStyledItemDelegate):
+    """The names Windows shows for these folders (on disk they are English)."""
+    def initStyleOption(self, option: QStyleOptionViewItem, index) -> None:
+        super().initStyleOption(option, index)
+        option.text = {"Downloads": "下載", "Desktop": "桌面", "Documents": "文件"}.get(option.text, option.text)
 
 
 class ChevronCombo(QComboBox):
@@ -2053,6 +2088,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.parameter_inputs_reset.connect(self._clear_parameter_inputs)
         self.signals.parameter_write_busy.connect(self._set_parameter_write_busy)
         self.signals.parameter_write_retry.connect(self._retry_parameter_write)
+        self.signals.close_cash_refused.connect(self._close_cash_refused)
         self.signals.external_price_result.connect(self._show_external_price_result)
         self.signals.operation_hint_text.connect(self.set_operation_hint_text)
         self.signals.single_entry_done.connect(self._show_single_entry_done)
@@ -4053,7 +4089,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle("填入沒有完成")
             box.setIcon(QMessageBox.Critical)
-            box.setText(summarize_interruption_reason(message)
+            box.setText(summarize_interruption_reason(message, next_step=True)
                         + "\n\n還沒有送出任何單。要再填入兩邊一次嗎？")
             again = box.addButton("再填入兩邊", QMessageBox.AcceptRole)
             box.addButton("關閉", QMessageBox.RejectRole)
@@ -4066,7 +4102,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # From 側邊快捷 it is filled again the side-panel way.
                 QTimer.singleShot(0, self, self.fill_both_from_side_panel if side else self.fill_both)
         else:
-            QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message))
+            QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message, next_step=True))
 
     def _show_duplicate_entry_decision(self, data: dict) -> None:
         """GUI-thread-only question, never an implicit send/retry."""
@@ -4233,7 +4269,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         price = self.parameter_inputs["internal_entry_price"].text().strip()
         try:
             sl = self._parse_expected_sl_combined(sl)[0] if sl else getattr(item, "expected_sl_points", None)
-            price = Decimal(price.replace(",", "")) if price else getattr(item, "internal_entry_price", None)
+            price = Decimal(without_commas(price)) if price else getattr(item, "internal_entry_price", None)
         except (ValueError, InvalidOperation, AutomationError):
             pass  # changed/invalid text never matches the previously verified values
         return (self._balance_context(), self.auto_entry_on_fill_both.isChecked(),
@@ -6166,6 +6202,21 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         self.read_internal_balance("auto")
 
+    def _close_cash_refused(self) -> None:
+        """The sheet was not written, or that is not known (its own words are
+        already on the screen). The next read told 「餘額已更新」 over the old
+        balance; now it tells that only when the balance has moved."""
+        if getattr(self, "_after_close_notify_at", None) is None:
+            return
+        self._after_close_notify_at = None
+        card = self._close_followup_card()
+        if card is not None:
+            before = self._cash_reference_values()[0]
+            if card.get("balance_before_retry") is None and before is not None:
+                card["balance_before_retry"] = str(before)
+            card.update(balance_recovery_pending=True, balance_status="error")
+            self._refresh_after_close_card()
+
     def _close_cash_not_written(self, why: str) -> None:
         # Nothing was written: the next sheet read is not the read back of
         # this update. (It was told as 「餘額已更新」 with the old balance.)
@@ -6188,6 +6239,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         with it, a half-typed one stopped it without a word (the card stayed
         at 更新中), and a balance read by hand meanwhile took the 「~」 away -
         the trade's result was then left out of 每日盈虧 (2026-12-26)."""
+        if ((self.instruction is not None or self._balance_warning_active())
+                and self._cash_reference_values()[0] is None):
+            self._close_cash_not_written("試算表的場內餘額是空的或不是數字，算不出這筆賺賠。請先在試算表填好場內餘額。")
+            return
         try:
             balance, pnl = self._resolve_internal_balance_delta_input("~" + format(value, "f"))
             _checked_number("internal_balance", balance)
@@ -6458,9 +6513,19 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         try:
             sheet = copy.deepcopy(config["sheet"])
             row, old_balance, old_pnl = self._profile_sheet_cash(sheet)
-            old_pnl = old_pnl or Decimal("0")
-            if old_balance is not None:
-                result["balance_before_retry"] = str(old_balance)
+            if old_pnl is None:
+                shown = [str(text).strip() for text in self.reader.read_field_values(
+                    sheet, ["daily_pnl"], source_row=row).values()]
+                if any(shown):
+                    # 「載入中...」, 「-120 元」: counted as 0, the day's result was lost.
+                    raise ValidationError(f"試算表的每日獲利/虧損不是數字（現在是「{shown[0][:20]}」），"
+                                          "算不出今天的盈虧，沒有自動寫回。請先在試算表改成數字。")
+                old_pnl = Decimal("0")
+            if old_balance is None:
+                # The whole balance was written as today's profit.
+                raise ValidationError("試算表的場內餘額是空的或不是數字，算不出這筆賺賠，沒有自動寫回。"
+                                      "請先在試算表填好場內餘額。")
+            result["balance_before_retry"] = str(old_balance)
             value = None
             for attempt in range(self.SAME_BALANCE_RETRIES + 1):
                 value = Decimal(str(self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
@@ -8050,7 +8115,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if not missing:
             return ""
         return (f"{'、'.join(missing)} MT5 還沒有 {label} 的圖表，"
-                "進場前請先在 MT5 開一個（任何週期都可以）")
+                "進場前請先在 MT5 開一個（任何週期都可以）。"
+                "按 Ctrl+M 叫出商品清單，把它拖到圖表區放開就會打開")
 
     def _finish_trade_settings_write(self) -> None:
         self._trade_settings_busy = False
@@ -8410,7 +8476,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if (time.monotonic() - pending < 120 and pending_context == context
                     and not meta.get("failed")
                     and recovery_ready
-                    and (kind or self.account_ruler.state is not None or not meta.get("reason"))):
+                    and (kind or self.account_ruler.state is not None or not meta.get("reason")
+                         # the balance that was written stands in the sheet
+                         or actual_balance is not None
+                         and actual_balance == getattr(self, "_after_close_notify_value", None))):
                 self._send_after_close_summary()
         elif (verified and not meta.get("failed") and getattr(self, "_after_close_manual_armed", False)
               and time.monotonic() < getattr(self, "_after_close_manual_until", 0)):
@@ -8760,7 +8829,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _clear_verified_input_warnings(self, item: TradeInstruction) -> None:
         """Only a successful sheet read, matching the current draft, releases a latch."""
         context = self._trade_settings_context()
-        raw = self.parameter_inputs["internal_balance"].text().replace(",", "").strip().removeprefix("~")
+        raw = without_commas(self.parameter_inputs["internal_balance"].text()).strip().removeprefix("~")
         limits = (self.ruler_sheet_values or {}).get("運算區", {})
         floor, goal = decimal_value(limits.get("F7")), decimal_value(limits.get("B9"))
         pending = self._balance_range_warning_latch
@@ -8772,7 +8841,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         pending = self._expected_sl_warning_latch
         if pending is None or pending[0] != context:
             return
-        raw = self.parameter_inputs["expected_sl_combined"].text().replace(",", "").strip()
+        raw = without_commas(self.parameter_inputs["expected_sl_combined"].text()).strip()
         try:
             draft = self._parse_expected_sl_combined(raw)[0] if raw else item.expected_sl_points
         except (AutomationError, InvalidOperation, ValueError):
@@ -9620,6 +9689,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
             def task() -> None:
                 item = self._require_instruction()
+                recheck_products(self)
                 self.automation.fill(platforms[role], role, item)
                 fill_progress.notify("form_" + role)
             _start("填入場內" if role == "internal" else "填入場外",
@@ -10725,13 +10795,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             balance_audit.sample(self, value, None, True)
             self._after_close_notify_at = time.monotonic()
             self._after_close_notify_context = self._trade_settings_context()
+            self._after_close_notify_value = value
             self._set_balance_button_state("idle")
             self._write_close_cash(value)
             return
         if result.get("error"):
             self.log(f"讀取場內餘額失敗：{result['error']}")
             self._balance_read_error = True
-            self._balance_read_message = f"讀取場內餘額失敗：{result['error']}。本次未更新餘額與每日盈虧。"
+            why = plain_task_error(result["error"]).rstrip("。")
+            self._balance_read_message = f"讀取場內餘額失敗：{why}。本次未更新餘額與每日盈虧。"
             self._cancel_balance_reentry()
             QMessageBox.warning(self, "讀取場內餘額", self._balance_read_message)
             return
@@ -10807,10 +10879,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     self._balance_read_message += "完成後請再按一次「填入兩邊」。"
                 self._publish_balance_note(origin, self._balance_read_message)
                 card["expected_recovery_balance"] = str(value)
-                expected_pnl = pnl if pnl is not None else (known_pnl or Decimal("0")) + (value - (sheet or Decimal("0")))
+                expected_pnl = pnl if pnl is not None else (known_pnl or Decimal("0")) + (value - (sheet if sheet is not None else before))
                 card["expected_recovery_pnl"] = str(expected_pnl)
                 self._after_close_notify_at = time.monotonic()
                 self._after_close_notify_context = self._trade_settings_context()
+                self._after_close_notify_value = value
                 if origin == "sync":
                     manager = self._sheet_balance_sync_manager
                     manager.balance_ready(value, expected_pnl, changed)
@@ -11118,7 +11191,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         _tilde, minus, body = self._split_balance_prefix(
             self.parameter_inputs["internal_balance"].text())
         try:
-            current = Decimal(body.replace(",", ""))
+            current = Decimal(without_commas(body))
         except (InvalidOperation, ValueError):
             tell("請先填入場內餘額")
             return
@@ -12004,7 +12077,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
         def apply() -> None:
             try:
-                value = Decimal(price.text().replace(",", "").strip())
+                value = Decimal(without_commas(price.text()).strip())
                 if not value.is_finite():
                     raise InvalidOperation
             except InvalidOperation:
@@ -12163,6 +12236,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if not self._entry_sl_ready():
             raise AutomationError("下一筆 SL 尚未準備完成，未填寫或送單。")
         item = self._require_instruction()
+        if not auto_entry_requested:
+            recheck_products(self)
         if (auto_entry_requested and not test_scenario and not authorized_reentry_id
                 and duplicate_confirmation is None
                 and refreshed_confirmation is None
@@ -12739,7 +12814,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._start("同步到場外", task, restore_after=False)
 
     def update_manual_entry_price(self) -> None:
-        raw = self.entry_price_input.text().replace(",", "").strip()
+        raw = without_commas(self.entry_price_input.text()).strip()
         if not raw:
             self.manual_entry_price = None
             self.entry_price_value.clear()
@@ -12831,7 +12906,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             values["direction"] = "多" if current_direction == "BUY" else "空"
             labels.append("場內多空")
         for key, entry in self.parameter_inputs.items():
-            raw = halfwidth_number_text(entry.text()).replace(",", "").strip()
+            raw = without_commas(halfwidth_number_text(entry.text())).strip()
             if not raw or (key == "internal_balance" and raw == "~"):
                 # (a lone 「~」 is what LAB shows while it reads the balance
                 # after a close: 更新 said 「場內餘額 必須是數字」)
@@ -12862,7 +12937,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     "internal_balance": "場內餘額",
                     "internal_entry_price": "場內進場點位",
                 }.get(key, key)
-                QMessageBox.warning(self, "交易參數", f"{label} 必須是數字。")
+                QMessageBox.warning(self, "交易參數", f"{label} 必須是數字。" + _comma_hint(raw))
                 return
             except AutomationError as exc:
                 QMessageBox.warning(self, "交易參數", str(exc))
@@ -12971,6 +13046,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if getattr(self, "_trade_settings_busy", False):
             QMessageBox.information(self, "正在更新設定", "設定更新完成後，請再調整數值。")
             return
+        self._nothing_written = False
         source_row = self.instruction.source_row if self.instruction else None
         values = self._dedupe_same_sheet_targets(values)
         signature = self._parameter_write_signature(values)
@@ -13044,10 +13120,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.signals.parameter_write_busy.emit(True)
 
         def wrapped_task() -> None:
+            self._nothing_written = False
             try:
                 task()
             except Exception as exc:
-                if not hasattr(exc, "display_values"):
+                # (without a link to a sheet nothing was sent to one)
+                self._nothing_written = isinstance(exc, NothingWritten)
+                if not by_hand and not hasattr(exc, "display_values"):
+                    self.signals.close_cash_refused.emit()
+                if (not hasattr(exc, "display_values") and not self._nothing_written
+                        and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE)):
                     self.signals.sheet_validation.emit((self._trade_settings_context(),
                         "更新結果尚未確認，請重新讀取試算表。"))
                 raise
@@ -13159,7 +13241,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def show_internal_external_sl_tp(self) -> None:
         try:
             item = self._require_instruction()
-            raw_entry = self.parameter_inputs["internal_entry_price"].text().replace(",", "").strip()
+            raw_entry = without_commas(self.parameter_inputs["internal_entry_price"].text()).strip()
             computer_entry = getattr(self, "_last_other_device_entry", None)
             if raw_entry:
                 entry_price = _checked_number("internal_entry_price", Decimal(raw_entry))
@@ -13367,7 +13449,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             "internal_entry_price": "場內進場點位",
         }
         for key, entry in self.parameter_inputs.items():
-            raw = halfwidth_number_text(entry.text()).replace(",", "").strip()
+            raw = without_commas(halfwidth_number_text(entry.text())).strip()
             if not raw:
                 continue
             if key == "expected_sl_combined":
@@ -13384,7 +13466,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 else:
                     values[key] = _checked_number(key, Decimal(raw))
             except InvalidOperation:
-                raise AutomationError(f"{labels[key]} 必須是數字。") from None
+                raise AutomationError(f"{labels[key]} 必須是數字。" + _comma_hint(raw)) from None
             if key == "internal_entry_price" and values[key] <= 0:
                 raise AutomationError("場內進場點位必須大於 0。")
         expected_points = values.get(
@@ -13408,7 +13490,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         parts = [raw]
         for separator in separators:
             if separator in raw:
-                parts = raw.split(separator, 1)
+                parts = [without_commas(part.strip()) for part in raw.split(separator, 1)]
                 break
         try:
             points = Decimal(parts[0].replace("%", "").strip()) if parts[0].strip() else None
@@ -13418,13 +13500,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 else None
             )
         except InvalidOperation:
-            raise AutomationError("預期止損點/%數 必須是數字，例如 -6.81 / -1.2。") from None
+            raise AutomationError("預期止損點/%數 必須是數字，例如 -6.81 / -1.2。" + _comma_hint(raw)) from None
         _checked_number("expected_sl_points", points)
         _checked_number("expected_sl_points", percent)
         return points, percent
 
     def _resolve_daily_pnl_input(self, raw: str) -> Decimal:
-        text = raw.replace(",", "").strip()
+        text = without_commas(raw).strip()
         if text.startswith(("=+", "=-")):
             _, base = self._cash_reference_values()
             if base is None and self._balance_warning_active():
@@ -13444,14 +13526,19 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self, raw: str
     ) -> tuple[Decimal, Decimal]:
         old_balance, current_pnl = self._cash_reference_values()
+        if (current_pnl is None and self.instruction is None and self._balance_warning_active()
+                and not str((self._display_trade_values or {}).get("daily_pnl") or "").strip()):
+            current_pnl = Decimal("0")      # an empty cell, as in a sheet whose values are accepted
         if self.instruction is None and (old_balance is None or current_pnl is None):
             raise AutomationError("請先讀取試算表。")
-        text = raw.replace(",", "").strip()
+        text = without_commas(raw).strip()
         if not text.startswith("~"):
             value = Decimal(text)
             return value, current_pnl or Decimal("0")
         new_balance = Decimal(text[1:].strip())
-        return new_balance, (current_pnl or Decimal("0")) + (new_balance - (old_balance or Decimal("0")))
+        # (over an empty balance cell the whole balance was today's profit)
+        return new_balance, (current_pnl or Decimal("0")) + (
+            new_balance - old_balance if old_balance is not None else Decimal("0"))
 
     def open_rest_close_settings(self) -> None:
         """Preference only; does not schedule or execute any close."""
@@ -13523,6 +13610,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             else self.external_platform.currentText()
         )
         role_text = "場內" if role == "internal" else "場外"
+        if platform in (SIDE_OTHER, SIDE_NONE):
+            QMessageBox.information(self, "不用綁定", f"{role_text}選的是「{platform}」，這台電腦不用綁定{role_text}視窗。")
+            return False
         if platform not in PLATFORMS:
             QMessageBox.warning(self, "請選擇平台", f"請先選擇{role_text}交易平台。")
             return False
@@ -13613,6 +13703,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             "最前景仍是對沖小幫手。請切換到目標交易平台後重新綁定。"
                         )
                     title = str(target.title)
+                    other = platform_launch.not_the_desktop_program(platform, target_pid, title)
+                    if other:
+                        raise AutomationError(other + "原綁定不變。")
                     if platform == "cTrader" and not (
                         "ctrader" in title.lower()
                         or "gooeytrade" in title.lower()
@@ -13633,6 +13726,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             + ("請點 MT5 的主視窗（標題開頭是帳號號碼；還沒登入要先登入）。" if platform == "MT5"
                                else "請點 cTrader 的主視窗，不是它的下單或修改小視窗。")
                         )
+                    if platform_launch.opened_as_admin(target_pid):
+                        raise AutomationError(platform_launch.as_admin_text(platform)
+                                              + "原綁定不變，重新打開後再綁定一次。")
                     program = (platform_launch.program_name(target_pid)
                                if "MT5" in platform.upper() else "")
                     if program and not program.startswith("terminal"):
@@ -13667,7 +13763,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         ).get(role, "")
                         if previous_account:
                             raise AutomationError("無法確認新視窗帳號，原綁定已保留。")
-                        account_message = "；帳號位置未校準"
+                        account_message = ("；還沒讀到帳號號碼：cTrader 還沒登入的話，請登入後再綁定一次；"
+                                           "已經登入就把 cTrader 放到最大，再綁定一次")
                     launch, launch_note = self._launch_for_binding(
                         platform, role, target_pid)
                     account_message += launch_note
@@ -13972,7 +14069,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             jobs = [job for job in jobs if f"{job[0]} 的 {job[2]}" in only]
         if not jobs:
             self._show_platform_launch_note(
-                ("還沒記住要開哪個平台，請重新綁定：" + "、".join(missing)) if missing
+                ("還沒記住要開哪個平台：" + "、".join(missing)
+                 + "。請先自己打開平台、登入帳號，再到「編輯」綁定場內／場外") if missing
                 else "沒有要開的平台")
             return
         self._launching_platforms = True
@@ -14571,7 +14669,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <ol>
               <li>按 Ctrl+O，到「交易」分頁勾選<b>一鍵交易</b>（One Click Trading）並同意條款；
               沒開的話，「全部平倉」要用的選單不會出現。</li>
-              <li>打開要交易的商品圖表，按 Ctrl+T 叫出下方工具箱，停在「交易」分頁。</li>
+              <li>左邊沒有商品清單的話，按 <b>Ctrl+M</b> 叫出「市場報價」。找到要交易的商品
+              （黃金通常叫 XAUUSD 或 GOLD，後面可能多幾個字母；找不到就在清單上按右鍵選「顯示全部」），
+              用滑鼠把它<b>拖到中間的圖表區</b>放開，就會打開它的圖表。</li>
+              <li>按 <b>Ctrl+T</b> 叫出下方工具箱，停在「交易」分頁；按 <b>F9</b> 會打開新訂單視窗。</li>
               <li>校準第二階段前先打開新訂單視窗，類型選<b>市場執行</b>。</li>
             </ol>
             <p><b>cTrader</b></p>
@@ -14583,7 +14684,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
               Entry price、SL、TP、Created。</li>
               <li>Quick Trade 裡的「Close all positions without warning」不要勾。</li>
             </ol>
-            <p>兩個平台都先最大化再校準；之後改了螢幕縮放或換螢幕，要重新校準。</p>
+            <p>校準時畫面上是哪個商品都可以，不一定要黃金；真的要填入時，才會核對商品對不對。</p>
+            <p>兩個平台都先最大化再校準；之後改了螢幕縮放或換螢幕，要重新校準。
+            打開平台時不要用「以系統管理員身分執行」，不然小幫手按不到它。</p>
             <h2 id="open_platforms">開啟平台：每個帳號一個 cTrader 捷徑</h2>
             <ol>
               <li>在 cTrader 的「設定」裡，把啟動模式改成<b>多個設定檔（Multiple profiles）</b>。</li>
@@ -14782,9 +14885,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         persisted = self.profiles.load_profile(self.profiles.active_name)
         saved_pattern = persisted["platforms"][platform]["window_title"][role]
         if saved_pattern != pattern:
-            raise RuntimeError(
-                "Window binding was not saved to the active profile."
-            )
+            raise RuntimeError("綁定沒有存進目前的方案，請再綁定一次；還是一樣就重新打開小幫手。")
         self.store.data = persisted
         self.store.save()
         self.automation.config = self.store.data
@@ -15833,25 +15934,30 @@ class CalibrationDialog(ThemedDialog):
                 else:
                     card_layout.addWidget(self._field_row(page, key, radio))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 0:
-                card_layout.addWidget(QLabel("請顯示 MT5 主視窗。"))
+                card_layout.addWidget(_wrapped(
+                    "把 MT5 放到最大。上面要有「新訂單」那排工具列，"
+                    "下面要有「交易」那排分頁（沒有就按 Ctrl+T）。"))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 1:
-                card_layout.addWidget(QLabel(
-                    "先開啟 MT5「新訂單」視窗。"
+                card_layout.addWidget(_wrapped(
+                    "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」。哪個商品都可以。"
                 ))
                 card_layout.addWidget(QLabel(
                     "Bid／Ask 須分開框住完整數字。"
                 ))
             if platform == "cTrader" and stage_index == 0:
                 ctrader_hint = QLabel(
-                    "請保持止盈／止損欄展開，避免下單按鈕移位。"
+                    "把 cTrader 放到最大，右邊的下單面板停在「Market」。"
+                    "止盈／止損要勾起來、保持展開，避免下單按鈕移位。哪個商品都可以。"
                 )
                 ctrader_hint.setWordWrap(True)
                 ctrader_hint.setObjectName("ctraderOrderPanelCalibrationHint")
                 card_layout.addWidget(ctrader_hint)
             if set(stage_keys)==set(POSITION_GRID_KEYS):
                 row_name="TP" if platform=="cTrader" else "SL"
-                card_layout.addWidget(QLabel(
-                    f"先顯示持倉列表；雙擊 {row_name} 欄可開啟修改視窗。"
+                where = ("cTrader 下面停在「Positions」" if platform == "cTrader"
+                         else "MT5 下面停在「交易」分頁（沒有就按 Ctrl+T）")
+                card_layout.addWidget(_wrapped(
+                    f"{where}，要剛好一筆持倉；雙擊它的 {row_name} 會打開修改視窗。"
                 ))
                 close_help = QLabel(
                     "找不到時，手動擷取持倉列最右側平倉按鈕，再以黃框核對；不會點擊或平倉。"
@@ -15861,8 +15967,9 @@ class CalibrationDialog(ThemedDialog):
                 close_help.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 card_layout.addWidget(close_help)
             elif set(stage_keys)==set(POSITION_EDIT_KEYS):
-                card_layout.addWidget(QLabel(
-                    "請先手動開啟持倉修改視窗，再尋找欄位。"
+                card_layout.addWidget(_wrapped(
+                    f"先在平台上雙擊那筆持倉的 {'TP' if platform == 'cTrader' else 'SL'}，"
+                    "修改視窗打開後再按尋找。"
                 ))
             if stage_keys == bulk_keys and bulk_keys:
                 # The close-all scope is a trading preference; it lives in the
@@ -16677,6 +16784,8 @@ class CalibrationDialog(ThemedDialog):
             handle = int(target.handle)
             if not process_id_for_window(handle):
                 raise ValueError("無法確認交易平台主視窗")
+            if platform_launch.opened_as_admin(process_id_for_window(handle)):
+                raise ValueError(platform_launch.as_admin_text(self.platform))
         except Exception as exc:
             QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
@@ -16687,16 +16796,25 @@ class CalibrationDialog(ThemedDialog):
         if is_bulk:
             stage = {selected_key}  # the 全關 page searches one field at a time
         if is_position_modify:
+            opened=[]
             other=select_modify_dialog(
                 target, self.app.windows.list_windows(), self.platform,
-                process_id_for_window,
+                process_id_for_window, count=opened,
             )
+            if other is None and opened and opened[0] > 1:
+                QMessageBox.warning(
+                    self, "修改視窗開了好幾個",
+                    f"請在 {self.platform} 只留一個修改視窗，其他的都關掉，再回來按「自動尋找欄位」。")
+                return
             if other is None:
                 QMessageBox.warning(
-                    self, "尚未辨識已開啟的持倉修改視窗",
-                    "請先在平台持倉列表雙擊目標的 "
+                    self, "還沒打開修改視窗",
+                    f"請先在 {self.platform} 下面的持倉清單，用滑鼠雙擊那筆持倉的 "
                     + ("TP" if self.platform=="cTrader" else "SL")
-                    + " 欄，開啟修改視窗後再掃描。"
+                    + "，跳出修改視窗後不要關，再回來按「自動尋找欄位」。"
+                    + ("\n\n已經打開了還是這樣：" + (
+                        "cTrader 要用英文介面（Settings → Application → General，Language 選 English）。"
+                        if self.platform == "cTrader" else MT5_LANGUAGE + "。"))
                 )
                 return
             target=other
@@ -16714,9 +16832,11 @@ class CalibrationDialog(ThemedDialog):
             ]
             if len(order_dialogs) != 1:
                 QMessageBox.warning(
-                    self, "MT5 新訂單視窗尚未找到",
-                    "請先在 MT5 主視窗點「新訂單」，保持下單視窗開啟，"
-                    "再回到第二階段重新尋找。"
+                    self, "還沒打開 MT5 的新訂單視窗" if not order_dialogs else "MT5 開了好幾個訂單視窗",
+                    "請先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」，"
+                    "不要關掉它，再回來按「自動尋找欄位」。\n\n已經打開了還是這樣：" + MT5_LANGUAGE + "。"
+                    if not order_dialogs else
+                    "請在 MT5 只留一個「新訂單」視窗，其他的都關掉，再回來按「自動尋找欄位」。"
                 )
                 return
             target = order_dialogs[0]
@@ -17308,9 +17428,14 @@ class CalibrationDialog(ThemedDialog):
                         problem = manual_field_problem(
                             key, active, x, y, snapshot.control_type if snapshot is not None else "",
                             snapshot.name if snapshot is not None else "",
-                            self._saved_points(), lambda: self.app.windows.read_number(active, point))
+                            self._saved_points(), lambda: self.app.windows.see_quote(active, point))
                         if problem:
                             raise AutomationError(problem)
+                    if key == "position_close_button":
+                        from .bulk_close_calibration import close_button_problem
+                        problem = close_button_problem(active.handle, self.platform, x, y)
+                        if problem:
+                            raise AutomationError(problem + "沒有儲存，請再指一次。")
                     if bulk_main is not None:
                         from .calibration_scan import Control
                         from .bulk_close_calibration import match_controls
@@ -17454,7 +17579,7 @@ class CalibrationDialog(ThemedDialog):
             if open_confirmation and not (isinstance(button_point, dict) and button_point):
                 raise AutomationError("請先完成「全部平倉按鈕」那一欄。")
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", str(exc))
+            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
         if open_confirmation:
             box = QMessageBox(self)
@@ -17525,7 +17650,7 @@ class CalibrationDialog(ThemedDialog):
         Returns (points, reason, yes_rect, dismiss_target)."""
         pid = process_id_for_window(window.handle)
         account = ctrader_account_type(window)
-        if account != "Demo":
+        if account.casefold() != "demo":
             raise AutomationError(
                 f"帳戶類型讀到「{account or '讀不到'}」，不是 Demo，沒有按「全部平倉」。"
                 "請切到模擬帳戶，或自己開好平倉確認視窗後再試。")
@@ -17540,7 +17665,8 @@ class CalibrationDialog(ThemedDialog):
                                                   process_id_for_window)
         if found is None:
             return {}, ("按下「全部平倉」後沒有出現確認視窗。需要至少一筆模擬持倉；"
-                        "也請到 cTrader 確認持倉狀態。"), None, None
+                        "也請到 cTrader 確認持倉狀態。如果持倉已經直接平掉了，"
+                        "代表 cTrader 關掉了平倉確認，請到它的 Settings 打開再試。"), None, None
         report = ScanReport(self.platform, (("bulk_close_confirm", "平倉確認視窗的 Yes"),))
         report.candidates["bulk_close_confirm"] = ScanCandidate("bulk_close_confirm", found["yes"], "")
         points = candidate_calibration_points(
@@ -17585,7 +17711,7 @@ class CalibrationDialog(ThemedDialog):
                 raise AutomationError("請先校準「③ 持倉列表」的 SL 欄，再自動尋找全關欄位。")
             main = _bound_broker_main(self.app, self.platform, self._bulk_window_role(), display_only=True)
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", str(exc))
+            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
         self._inventory_running = True
         set_waiting_label(self.result, "正在開啟 MT5 右鍵選單並尋找全關欄位；不會點平倉……")
@@ -17696,6 +17822,7 @@ class CalibrationDialog(ThemedDialog):
             self.result.setText("已取消自動尋找；沒有儲存。")
             return
         if result.get("error"):
+            result["error"] = plain_task_error(result["error"])
             self.result.setText(f"自動尋找失敗：{result['error']}")
             self._dismiss_preview_confirmation()
             self._restore_calibration_operation()
@@ -17708,6 +17835,9 @@ class CalibrationDialog(ThemedDialog):
             self.result.setText("沒有找到這個欄位；沒有儲存。")
             where = "畫面上" if self.platform == "cTrader" else "右鍵選單裡"
             reason = result.get("reason") or ""
+            if self.platform != "cTrader":
+                reason = (NO_BULK_MENU.split("。", 1)[1] if seen else
+                          "右鍵沒有跳出選單：MT5 最下面要停在「交易」分頁、要有一筆持倉，也不要被別的視窗擋住。")
             self._dismiss_preview_confirmation()
             self._restore_calibration_operation()
             self._offer_manual_capture(
@@ -18444,7 +18574,7 @@ class RestCloseSettingsDialog(ThemedDialog):
         super().keyPressEvent(event)
 
     def _save_day_start(self) -> bool:
-        text = halfwidth_number_text(self.day_start_input.text()).replace(",", "").strip()
+        text = without_commas(halfwidth_number_text(self.day_start_input.text())).strip()
         record = self.app._day_start_record()
         if not text:
             self._show_day_start()        # emptied: keep the current record
@@ -19168,7 +19298,7 @@ class SettingsDialog(ThemedDialog):
         form.addRow("止盈／止損點數輸入", self.ctrader_mode_combo)
         help_label = QLabel(
             "只有此方案及目前試算表網址會使用此設定。\n"
-            "更改方案名稱或試算表網址後，視為新方案並恢復原本方式。\n"
+            "更改方案名稱，或換成另一份試算表（另一個分頁）後，視為新方案並恢復原本方式。\n"
             "原本方式若連續兩次輸入小數只留下整數，程式會停止並詢問"
             "是否切換；不會自行更換，也不會自動下單。\n"
             "綁定的是券商版 cTrader（例如 GooeyTrade cTrader）時，"
@@ -19180,11 +19310,7 @@ class SettingsDialog(ThemedDialog):
     def _profiles_with_this_sheet(self, url: str) -> list[str]:
         """Other 方案 (not 「測試」, which is made to share one) whose link is
         the same book and the same tab as this one."""
-        def place(link):
-            found = re.search(r"docs\.google\.com/spreadsheets/d/([\w-]+)", str(link or ""))
-            gid = spreadsheet_gid_from_url(str(link or ""))
-            return (found.group(1), gid) if found and gid else None
-        here, store = place(url), self.app.profiles
+        here, store = sheet_place(url), self.app.profiles
         if here is None or is_test_profile(store.active_name):
             return []
         same = []
@@ -19195,13 +19321,19 @@ class SettingsDialog(ThemedDialog):
                 other = store.load_profile(name).get("sheet", {}).get("spreadsheet_url", "")
             except Exception:
                 continue
-            if place(other) == here:
+            if sheet_place(other) == here:
                 same.append(name)
         return same
 
     def _update_gid_preview(self) -> None:
         url = self.sheet_fields.get("spreadsheet_url")
         pasted = url.text() if url else ""
+        saved = str(self.app.store.data["sheet"].get("spreadsheet_url", ""))
+        # The one already saved stays as it is: what was learned for this
+        # sheet is kept under its link.
+        if pasted != plain_sheet_link(pasted) and pasted.strip() != saved.strip():
+            url.setText(plain_sheet_link(pasted))       # comes back here
+            return
         gid = spreadsheet_gid_from_url(pasted)
         self.gid_preview.setText(
             # 「檔案 > 共用 > 發布到網路」 gives a link LAB cannot read; it was
@@ -19231,15 +19363,34 @@ class SettingsDialog(ThemedDialog):
         picker.setNameFilters(["JSON 檔案 (*.json)", "所有檔案 (*.*)"])
         # Where the key is: beside the one in use, else in 「下載」 (it opened
         # in LAB's own folder, 使用者 2026-12-28).
-        from PySide6.QtCore import QStandardPaths
+        from PySide6.QtCore import QStandardPaths, QUrl
+        from PySide6.QtWidgets import QListView, QSplitter, QTreeView
         used = self.sheet_fields["service_account_file"].text().strip()
         picker.setDirectory(str(Path(used).parent) if used and Path(used).is_file()
                             else QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))
         picker.setParent(dialog, Qt.Widget)
         picker.accepted.connect(dialog.accept)
         picker.rejected.connect(dialog.reject)
+        for part, word in ((QFileDialog.LookIn, "位置："), (QFileDialog.FileName, "檔名："),
+                           (QFileDialog.FileType, "檔案類型："), (QFileDialog.Accept, "開啟"),
+                           (QFileDialog.Reject, "取消")):
+            picker.setLabelText(part, word)
+        places = [QStandardPaths.writableLocation(place) for place in (
+            QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation, QStandardPaths.DocumentsLocation)]
+        picker.setSidebarUrls([QUrl.fromLocalFile(place) for place in places if place])
+        side = picker.findChild(QListView, "sidebar")
+        if side is not None:
+            side.setItemDelegate(FolderNameDelegate(side))
+        files = picker.findChild(QTreeView)
+        if files is not None:
+            files.sortByColumn(3, Qt.DescendingOrder)       # the key just downloaded is on top
+            files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            files.setColumnHidden(2, True)                  # 「application/json」
+        halves = picker.findChild(QSplitter)
+        if halves is not None:
+            halves.setSizes([130, 670])                     # the places on the left were cut off
         layout.addWidget(picker)
-        dialog.setStyleSheet(DIALOG_THEME)
+        dialog.setStyleSheet(DIALOG_THEME + FILE_CHOOSER_THEME)
         dialog.install_chrome()
         return dialog, picker
 
@@ -19341,6 +19492,12 @@ class SettingsDialog(ThemedDialog):
             # only failed later, in English (2026-12-25). One that was already
             # there is left alone, so the other settings can still be saved.
             typed_url = self.sheet_fields["spreadsheet_url"].text().strip()
+            if typed_url != old_url and sheet_place(typed_url) and sheet_place(typed_url) == sheet_place(old_url):
+                # The same tab, copied from the browser again: not a new
+                # sheet, so what belongs to this one stays (the points
+                # setting below went back to the default without a word).
+                typed_url = old_url
+                self.sheet_fields["spreadsheet_url"].setText(old_url)
             if typed_url and typed_url != old_url and not re.search(
                     r"docs\.google\.com/spreadsheets/d/[\w-]+", typed_url):
                 QMessageBox.warning(

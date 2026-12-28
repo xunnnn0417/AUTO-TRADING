@@ -74,9 +74,16 @@ class ProductTableTests(unittest.TestCase):
 
 
 class SheetReadTests(unittest.TestCase):
+    def test_another_product_by_name_is_refused_not_read_as_gold(self):
+        """白銀 there was filled as a gold trade without a word (2026-12-28)."""
+        from trading_helper.models import ValidationError
+        for product in ("白銀", "US100", "BTCUSD"):
+            with self.subTest(product), self.assertRaisesRegex(ValidationError, "不認得"):
+                read(product)
+
     def test_gold_and_unknown_product_read_exactly_as_before(self):
         no_cell = read("")
-        for product in ("黃金", "白銀", "GOLD"):
+        for product in ("黃金", "一筆備註", "GOLD"):
             self.assertEqual(read(product), no_cell, product)
         self.assertEqual(no_cell.symbol, "GOLD")
         self.assertEqual(no_cell.point_size, D("0.01"))

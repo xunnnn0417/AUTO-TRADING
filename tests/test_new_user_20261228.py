@@ -142,7 +142,7 @@ class CalibrationPageTests(unittest.TestCase):
                     dialog._calibration_abort.event.set()
                 return 4100
             app.windows = NS(window_at_cursor=lambda: PointingByHandTests.ORDER, cursor_position=lambda: (700, 400),
-                             relative_point=lambda *_args: {"x": .2, "y": .3, "x_px": 200, "y_px": 200}, read_number=read)
+                             relative_point=lambda *_args: {"x": .2, "y": .3, "x_px": 200, "y_px": 200}, see_quote=read)
             dialog.radios["bid_price_left"].setChecked(True)
             with patch.object(gui.threading, "Thread") as thread:
                 dialog.capture()

@@ -81,14 +81,21 @@ let socketFresh=false,probeAt=0,pairingRequired=false,draftContext="",draftNeeds
 let installPrompt=null;
 const standalone=()=>matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
 const temporaryHost=()=>location.hostname.endsWith('.trycloudflare.com');
+/* A link opened inside LINE and the like: no notices there, and nothing to add to the home screen. */
+const insideApp=()=>/\bLine\/|FBAN|FBAV|Instagram|MicroMessenger/.test(navigator.userAgent);
+const appleDevice=()=>/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const outsideText=()=>'這一頁是在 LINE 之類的 App 裡面打開的，不能加入桌面，也收不到通知。\n請按那個畫面的選單，選「用預設瀏覽器開啟」（'+(appleDevice()?'Safari':'Chrome')+'），再重新配對一次。';
+const whyNoPush=()=>insideApp()?outsideText():appleDevice()?'iPhone 請先加入主畫面，再從圖示開啟以啟用通知。':'這個瀏覽器收不到通知，請改用 Chrome 開啟這一頁。';
 function installCard(){
  let dismissed=false;try{dismissed=localStorage.getItem('installDismissed')==='1';}catch(error){}
  $('installCard').hidden=standalone()||dismissed;
  $('installHelp').hidden=standalone();
  $('installHint').textContent=temporaryHost()?'目前是臨時網址，重開電腦連線後可能失效。固定入口設定好後，再加入桌面。':'建議先加入桌面，再從圖示開啟並配對，之後可直接連線。';
  $('install').textContent=installPrompt?'加入手機桌面':'查看加入方式';
+ if(insideApp()){$('installCard').hidden=false;$('installCard').querySelector('h2').textContent='請用手機的瀏覽器開啟';$('installHint').textContent=outsideText();$('install').hidden=true;}
 }
 async function installApp(){
+ if(insideApp()){localNotice(outsideText(),'請用手機的瀏覽器開啟');return;}
  if(temporaryHost()){localNotice('目前是臨時網址，重開連線後可能失效。請先在電腦設定固定入口，再加入手機桌面。','先設定固定入口');return;}
  if(installPrompt){const prompt=installPrompt;installPrompt=null;try{await prompt.prompt();await prompt.userChoice;installCard();return;}catch(error){installCard();}}
  const ios=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
@@ -120,7 +127,7 @@ try{localStorage.setItem('noticesTold',JSON.stringify([...kept].slice(-100)));}c
 let openedNotice='',tellingArrived=false;
 async function pushRequest(path,body){const response=await fetch(path,{method:body===undefined?'GET':'POST',credentials:'same-origin',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!response.ok)throw new Error(await response.text());return response.json();}
 async function preparePush(){if(pushChecking)return;pushChecking=true;try{
- if(!pushSupport()){pushDisplay(false,'iPhone 請先加入主畫面，再從圖示開啟以啟用通知。');return;}
+ if(!pushSupport()){pushDisplay(false,whyNoPush());return;}
  pushConfig=await pushRequest('/api/notifications');pushRegistration=await workerReady;
  const sub=pushRegistration&&await pushRegistration.pushManager.getSubscription();
  pushDisplay(!!(pushConfig.enabled&&sub&&Notification.permission==='granted'),Notification.permission==='denied'?'通知已被系統封鎖，請到手機設定開啟。':'');

@@ -200,7 +200,8 @@ class RetryTests(Base):
                 self.assertIs(got, error)
                 self.assertEqual((call.tries, self.clock.waits, self.told), (3, OLD_WAITS, []))
                 self.assertEqual(sheet_busy_text(got), "")
-                self.assertEqual(plain_sheet_error(got), str(error))
+                self.assertEqual(plain_sheet_error(got),       # not reached at all: said plainly since 2026-12-28
+                                 sheets.no_network_text(error) or str(error))
 
     def test_other_errors_are_raised_at_once_as_before(self):
         for error in (google_says(404, "Requested entity was not found."),
@@ -214,7 +215,8 @@ class RetryTests(Base):
                 self.assertIs(got, error)
                 self.assertEqual((call.tries, self.clock.waits, self.told), (1, [], []))
                 self.assertEqual(plain_sheet_error(got),
-                                 sheets.NO_EDIT_TEXT if "does not have permission" in str(error) else str(error))
+                                 sheets.NO_EDIT_TEXT if "does not have permission" in str(error)
+                                 else sheets.no_network_text(error) or str(error))
 
     def test_the_windows_own_thread_never_waits_longer_than_it_did(self):
         """A sheet call made on the window's thread freezes the window while it

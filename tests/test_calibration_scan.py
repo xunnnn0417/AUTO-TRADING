@@ -181,7 +181,9 @@ class CalibrationScanTests(unittest.TestCase):
             c("Text", "Buy", "buy_text", (20, 20, 140, 80)),
             c("Text", "Sell", "sell_text", (20, 130, 140, 160)),
             c("Text", "Stop Loss", "SLLabel", (50, 400, 160, 430)),
-            c("Button", "Buy", "buy_button", (30, 300, 120, 340)),
+            c("Button", "Buy", "AspNewMarketOrderBuyButton_AId", (30, 300, 120, 340)),
+            # The chart's own quick trade key: one click there is one order.
+            c("Button", "Sell", "SellButton_AId", (30, 350, 120, 390)),
         ]
         report = match_all("cTrader", CALIBRATION_TARGETS["cTrader"], controls, WINDOW)
         self.assertEqual(set(report.candidates), {"buy_button"})

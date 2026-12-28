@@ -308,7 +308,7 @@ class PlatformAutomation:
         self.log(f"{role_text} cTrader 下單面板不是 {label}，自動切換商品。")
         failed = AutomationError(
             f"{role_text} cTrader 自動切換商品沒有成功（搜尋不到 {label}，或切完商品名稱不對）；"
-            f"請在 cTrader 右邊下單面板手動選 {label}。")
+            f"請在 cTrader 右邊下單面板手動選 {label}。沒看到下單面板的話，先把它打開、停在「Market」分頁。")
         picked = self.windows.ctrader_pick_symbol(
             window, port.ctrader_symbol_codes(platform, role, target),
             near=_symbol_name_box(controls))
@@ -446,7 +446,7 @@ class PlatformAutomation:
             else:
                 if "new_order_button" not in points:
                     raise AutomationError(
-                        f"{role_text} MT5 新訂單視窗未開啟且尚未校準新訂單按鈕。"
+                        f"{role_text} MT5 新訂單視窗未開啟且尚未校準新訂單按鈕。請到「編輯」按「校準 MT5」做 ①。"
                     )
                 with timed_phase("開啟並確認MT5訂單視窗", platform=platform, role=role):
                     # Bring MT5 to the front first and give it a moment to
@@ -483,6 +483,8 @@ class PlatformAutomation:
                             f"{role_text} MT5 點擊新訂單後未找到唯一、"
                             "商品與校準尺寸均符合的訂單視窗；"
                             "不以主視窗或過時標題代替，已停止填寫。"
+                            "請在 MT5 按 F9 看新訂單會不會打開：打不開多半是還沒有商品圖表，"
+                            "或用唯讀（投資者）密碼登入；打得開就到「編輯」重新校準 MT5 的 ①②。"
                         ) from last_error
             self.log(f"{role_text} {platform} 訂單視窗：{mt5_order_window.title}")
             if (isinstance(self.windows, WindowController)
@@ -1748,7 +1750,8 @@ class PlatformAutomation:
         missing = [name for name in required if name not in points]
         if missing:
             raise AutomationError(
-                f"{external_platform} missing calibration points: {', '.join(missing)}"
+                f"場外 {external_platform} 的「③ 持倉列表」或「④ 修改視窗」還沒校準完，沒有同步。"
+                f"請到「編輯」按「校準 {external_platform}」把紅點的欄位補上。"
             )
 
         modify_window = None
@@ -2247,7 +2250,7 @@ class PlatformAutomation:
         entry_point = internal_points.get("positions_entry_price")
         if entry_point is None:
             raise AutomationError(
-                f"{internal_platform} 尚未校準持倉成交價位置。"
+                f"{internal_platform} 尚未校準持倉成交價位置。請到「編輯」按「校準 {internal_platform}」，做「持倉列表」那一頁。"
             )
         try:
             entry_window = self._window_for_point(

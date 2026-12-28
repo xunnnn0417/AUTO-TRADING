@@ -15,6 +15,7 @@ from trading_helper.automation import (
     PlatformAutomation, product_name, switched_products_line,
 )
 from trading_helper.demo_broker_port import DemoUiBrokerPort, WrongProductError
+from trading_helper.entry_status_report import summarize_interruption_reason
 from trading_helper.windows import AutomationError, WindowController, WindowInfo
 
 MAIN = WindowInfo(500, "Hedge - ICMarketsSC-Demo", 0, 0, 1920, 1040)
@@ -239,6 +240,7 @@ class Mt5ReadyTests(unittest.TestCase):
         self.assertEqual(seen["missing"],
                          "場外 MT5 沒有 日經 225 的圖表，沒辦法自動切換商品；"
                          "請先在 MT5 開一個 日經 225 圖表（任何週期都可以）。")
+        self.assertIn("Ctrl+M", summarize_interruption_reason("場外 MT5 填入失敗：" + seen["missing"], next_step=True))
 
 
 if __name__ == "__main__":
@@ -260,7 +262,8 @@ class ProductChangeNoteTests(unittest.TestCase):
 
     def test_missing_chart_is_said(self):
         self.assertEqual(self.note([(1, "XAUUSD+"), (2, "NAS100")]),
-                         "場外 MT5 還沒有 JPN225 的圖表，進場前請先在 MT5 開一個（任何週期都可以）")
+                         "場外 MT5 還沒有 JPN225 的圖表，進場前請先在 MT5 開一個（任何週期都可以）。"
+                         "按 Ctrl+M 叫出商品清單，把它拖到圖表區放開就會打開")
 
     def test_chart_there_says_nothing(self):
         self.assertEqual(self.note([(1, "XAUUSD"), (2, "JP225")]), "")

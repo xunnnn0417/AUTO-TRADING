@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from decimal import Decimal, InvalidOperation
 
 
@@ -8,11 +9,32 @@ class ValidationError(ValueError):
     pass
 
 
+class NothingWritten(ValidationError):
+    """Refused before anything was sent to the sheet: no result to confirm."""
+
+
 class InvalidInternalTakeProfit(ValidationError):
     def __init__(self, display_values: dict[str, object] | None = None) -> None:
         super().__init__("場內止盈點數必須大於零。\n請確認並修改場內餘額。")
         # Raw sheet values remain display-only; no executable instruction exists.
         self.display_values = dict(display_values or {})
+
+
+def without_commas(text: object) -> str:
+    """The commas between thousands taken out (50,000.00), and the $ of a
+    cell shown as money ($50,000.00, -$120.00). Any other comma
+    stays, so the text is no number: 「0,40」 of a sheet that writes the decimal
+    point as a comma was 40 lots, and a typed 「-6,5」 was -65 points."""
+    # (a bookkeeper's minus: ($120.00), $(120.00))
+    text = re.sub(r"^\s*\$?\s*\(\s*\$?\s*([\d.,]+)\s*\)\s*$", r"-\1", str(text))
+    text = re.sub(r"^(\s*[-+~]?\s*)(?:US|NT)?\$\s*(?=[-+]?[\d.])", r"\1", text)
+    if "," in text and re.fullmatch(r"[^\d,.]*[1-9]\d{0,2}(?:,\d{2,3})*,\d{3}(?:\.\d*)?[^\d,.]*", text):
+        return text.replace(",", "")
+    return text
+
+
+DECIMAL_COMMA_TEXT = ("這份試算表用逗號當小數點（例如 0,40），LAB 不會讀也不會寫。請打開試算表的「檔案 → 設定」，"
+                      "把「語言代碼」改成「台灣」，等數字變成 0.40 這種寫法，再按「重新讀取」。")
 
 
 def _decimal(
@@ -24,11 +46,20 @@ def _decimal(
     allow_negative: bool = False,
 ) -> Decimal:
     try:
-        number = Decimal(str(value).replace(",", "").strip())
+        number = Decimal(without_commas(value).strip())
     except (InvalidOperation, AttributeError):
         shown = str(value if value is not None else "").strip()
         now = f"（現在是「{shown[:20]}」）" if shown else "（現在是空的）"
-        raise ValidationError(f"{label} 必須是數字{now}。") from None
+        todo = ""
+        if shown.startswith("#"):
+            todo = "試算表那一格的公式壞了，請打開試算表修好，再按「重新讀取」。"
+        elif shown.startswith(("載入中", "Loading")):
+            todo = "試算表還在計算，等幾秒再按「重新讀取」。"
+        elif "," in shown and not re.search(r"\d,\d{3}\D", shown):
+            todo = "小數點要用「.」：請打開試算表的「檔案 → 設定」，把「語言代碼」改成「台灣」。"
+        elif shown:
+            todo = "請把那一格改成單純的數字，不要加文字或單位。"
+        raise ValidationError(f"{label} 必須是數字{now}。{todo}") from None
     if absolute:
         number = abs(number)
     if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):
@@ -41,6 +72,13 @@ def _internal_take_profit(value: object, display_values: dict[str, object]) -> D
     if number <= 0:
         raise InvalidInternalTakeProfit(display_values)
     return number
+
+
+# What the 方向 cell of the sheet may hold.
+DIRECTIONS = {
+    "BUY": "BUY", "LONG": "BUY", "多": "BUY", "做多": "BUY", "買": "BUY", "買入": "BUY",
+    "SELL": "SELL", "SHORT": "SELL", "空": "SELL", "做空": "SELL", "賣": "SELL", "賣出": "SELL",
+}
 
 
 @dataclass(frozen=True)
@@ -93,24 +131,12 @@ class TradeInstruction:
     @classmethod
     def from_mapping(cls, row_number: int, values: dict[str, object]) -> "TradeInstruction":
         raw_direction = str(values.get("direction", "")).strip()
-        direction_aliases = {
-            "BUY": "BUY",
-            "LONG": "BUY",
-            "多": "BUY",
-            "做多": "BUY",
-            "買": "BUY",
-            "買入": "BUY",
-            "SELL": "SELL",
-            "SHORT": "SELL",
-            "空": "SELL",
-            "做空": "SELL",
-            "賣": "SELL",
-            "賣出": "SELL",
-        }
-        direction = direction_aliases.get(raw_direction.upper())
+        direction = DIRECTIONS.get(raw_direction.upper())
         if direction is None:
+            now = f"「{raw_direction[:12]}」" if raw_direction else "空白"
             raise ValidationError(
-                "方向必須是 BUY／SELL、多／空，或做多／做空。"
+                f"方向必須是 BUY／SELL、多／空，或做多／做空，試算表現在是{now}。"
+                "如果貼的不是交易用的試算表，請到「編輯 → 試算表設定」換網址。"
             )
         symbol = str(values.get("symbol", "")).strip()
         if not symbol:

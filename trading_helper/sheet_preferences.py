@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import re
 
-from .models import ValidationError
+from .models import ValidationError, without_commas
 
 
 # Labels are concise; confirmation text retains the effect of enabling each rule.
@@ -137,7 +137,7 @@ def redraw_expected_sl(reader, config: dict, product: str, *, rng=None):
 
     def number(text):
         try:
-            value = Decimal(str(text).replace(",", "").strip())
+            value = Decimal(without_commas(text).strip())
         except (InvalidOperation, ValueError):
             return None
         return value if value.is_finite() else None

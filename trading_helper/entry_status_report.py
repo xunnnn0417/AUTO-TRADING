@@ -9,11 +9,51 @@ from __future__ import annotations
 import re
 
 
-def summarize_interruption_reason(reason: str) -> str:
-    """Keep action receipts short while retaining the useful order reference."""
+# After an order may have gone out nothing may sound like 「press it again」.
+_MAYBE_SENT = re.compile(r"送單後|已按過送單鍵|已經成交（單號|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
+def may_have_sent(text: str) -> bool:
+    return bool(_MAYBE_SENT.search(str(text or "")))
+
+
+_WHAT_TO_DO = tuple((re.compile(pattern), advice) for pattern, advice in (
+    (r"MT5.*(?:訂單視窗|訂單對話框|下單視窗|送單鍵)",
+     "在 MT5 把開著的訂單視窗都關掉，再按一次。如果 Sell、Buy 是灰色的，代表休市、"
+     "用投資者密碼登入，或這個帳戶不能交易這個商品。"),
+    (r"cTrader.*帳號", "把 cTrader 視窗最大化，右上角的帳號號碼要看得到，再按一次。"),
+    (r"cTrader.*(?:方向|勾選框|Place order|控制項|下單面板|下單視窗|開單商品)",
+     "看 cTrader 右邊的下單面板：要打開、停在「Market」分頁，止損和止盈都勾起來；看不到面板就把視窗最大化。"
+     "弄好再按一次。"),
+    (r"持倉.*(?:唯一|不只一筆)|唯一.*持倉|Positions|Trade (?:分頁|清單)",
+     "打開平台下面的持倉清單（cTrader 停在「Positions」、MT5 停在「交易」分頁）。"
+     "同一個商品有兩筆以上時，程式分不出要動哪一筆，要自己在平台上處理。"),
+    (r"讀回|重讀|ValuePattern|輸入欄位|可讀欄位|校準尺寸|校準點|calibration points",
+     "平台的視窗大小或版面可能變了：把它最大化，再按一次。還是一樣，就到「編輯」重新校準。"),
+))
+
+
+def what_to_do(text: str) -> str:
+    """The next step for a stopped operation whose reason does not say one.
+    The reasons are written for whoever repairs it (「找不到唯一方向按鈕」)."""
+    from .windows import MT5_OPEN_CHART
+    if re.search(r"MT5.*沒有.*的圖表", text):
+        return MT5_OPEN_CHART
+    if _MAYBE_SENT.search(text):
+        return "" if re.search(r"核對|平台", text) else "先到平台看這筆有沒有成交，看清楚之前不要再按一次進場。"
+    if "請" in text:
+        return ""
+    return next((advice for pattern, advice in _WHAT_TO_DO if pattern.search(text)), "")
+
+
+def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> str:
+    """Keep action receipts short while retaining the useful order reference.
+    next_step: also what to do - only where nothing was sent (a receipt of an
+    entry that stopped half way must not say 「再按一次」)."""
     raw = str(reason or "").strip()
     if not raw:
         return ""
+    if "已經成交（單號" in raw:       # the position is known: never 「無法確認成交」
+        first = raw.splitlines()[0]
+        return first[:220] + ("\n詳細原因見操作記錄。" if len(raw) > len(first[:220]) else "")
     if "cTrader" in raw and any(marker in raw for marker in (
         "持倉表資料列與原生列數不一致", "持倉讀取失敗", "欄沒有唯一原生讀值",
         "持倉表在讀取中更新",
@@ -47,15 +87,25 @@ def summarize_interruption_reason(reason: str) -> str:
         return "\n".join(message)
 
     reason_marker = "原因："
+    sent = may_have_sent(raw)       # (said in front of 「原因：」, which is dropped here)
     if reason_marker in raw:
         raw = raw.split(reason_marker, 1)[1].strip()
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
     first = lines[0] if lines else raw
     if len(first) > 180:
         first = first[:177].rstrip() + "…"
+    advice = what_to_do(raw) if next_step else ""
+    if next_step and sent and not may_have_sent(raw):
+        advice = "先到平台看這筆有沒有成交，看清楚之前不要再按一次進場。"
+    if next_step and not advice:
+        # 「還沒選金鑰檔…」 was shown without its second line, where to choose it.
+        told = next((line for line in lines[1:] if line.startswith("請") and len(line) <= 180), "")
+        if told:
+            return f"{first}\n{told}" + ("" if len(lines) == 2 and lines[0] == first else "\n詳細原因見操作記錄。")
+    advice = f"\n\n怎麼做：{advice}" if advice else ""
     if len(lines) > 1 or len(raw) > len(first):
-        return f"{first}\n詳細原因見操作記錄。"
-    return first
+        return f"{first}\n詳細原因見操作記錄。{advice}"
+    return first + advice
 
 
 def entry_spread(entry: dict) -> str:

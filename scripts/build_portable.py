@@ -37,11 +37,38 @@ shell.CurrentDirectory = root
 command = Chr(34) & python & Chr(34) & " " & Chr(34) & root & "\\main.py" & Chr(34)
 shell.Run command, 1, False
 '''
+# For a computer where the .vbs does not open (blocked, or a file was taken
+# away by the virus scanner): the first line that fails stays on the screen.
+CHECK_LAUNCHER = """@echo off
+chcp 65001 >nul
+cd /d "%~dp0"
+if not exist "runtime\\pythonw.exe" (
+  echo 請先把整個 ZIP 解壓縮，再打開裡面的檔案。
+  pause
+  exit /b 1
+)
+echo 正在檢查檔案，大約 10 秒……
+"runtime\\python.exe" -B -c "import PySide6.QtWidgets, numpy, cv2, onnxruntime, pywinauto, gspread, trading_helper"
+if errorlevel 1 (
+  echo.
+  echo 有檔案打不開。請把這個畫面截圖，傳給給你程式的人。
+  echo 常見原因：防毒軟體刪了檔案，或沒有完整解壓縮。重新下載、解壓縮一次通常就會好。
+  pause
+  exit /b 1
+)
+start "" "runtime\\pythonw.exe" "main.py"
+"""
 FIRST_RUN = """對沖小幫手 Windows 免安裝版
 
 1. 將整個 ZIP 解壓縮到你有寫入權限的資料夾。
 2. 雙擊「啟動對沖小幫手.vbs」。不需另外安裝 Python。
-3. 第一次使用：設定自己的試算表，綁定交易視窗並完成校準。
+   第一次打開，Windows 可能會先問一次：
+   ・「開啟檔案 - 安全性警告」→ 按「開啟」。
+   ・「Windows 已保護您的電腦」→ 按「其他資訊」→「仍要執行」。
+   點了沒反應：改點「打不開時點這個.bat」，它會檢查檔案再打開程式。
+3. 第一次使用：先設定自己的試算表，再綁定交易視窗，最後校準。
+   剛裝好的 MT5、cTrader 有幾個設定要先改，程式最上面的「Help」有一步一步寫。
+4. MT5、cTrader 不要用「以系統管理員身分執行」打開，不然程式按不到它們。
 
 請保留 AUTO-TRADING-lab-unified 資料夾名稱，以便程式自動更新。
 程式、runtime 和 vendor 資料夾需放在一起。
@@ -191,6 +218,8 @@ def assemble(source: Path, runtime: Path, destination: Path, commit: str) -> Non
     (destination / ".lab-update.json").write_text(
         json.dumps({"files": hashes, "commit": commit}), encoding="utf-8")
     (destination / "啟動對沖小幫手.vbs").write_text(LAUNCHER, encoding="utf-16")
+    (destination / "打不開時點這個.bat").write_bytes(
+        CHECK_LAUNCHER.replace("\n", "\r\n").encode("utf-8"))
     (destination / "開始使用.txt").write_text(FIRST_RUN, encoding="utf-8-sig")
 
 

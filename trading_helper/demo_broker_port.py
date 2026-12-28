@@ -1398,7 +1398,8 @@ class DemoUiBrokerPort:
             return profile,None
         if len(matches)!=1:
             extra=(
-                f"；找到的視窗尺寸為 {wrong_sizes}，校準為 {width}x{height}"
+                f"；找到的視窗尺寸為 {wrong_sizes}，校準為 {width}x{height}，"
+                "請把訂單視窗關掉再試，還是一樣就到「編輯」重新校準 MT5 的 ②"
                 if wrong_sizes else ""
             )
             raise AutomationError(
@@ -2061,12 +2062,19 @@ class DemoUiBrokerPort:
         point = profile.get("points", {}).get("position_close_button")
         if not isinstance(point, dict) or not point:
             raise AutomationError(
-                f"{pos.platform} 尚未校準持倉列右側的平倉按鈕。"
+                f"{pos.platform} 尚未校準持倉列右側的平倉按鈕，沒有按平倉。請到「編輯」校準，做「持倉列表」那一頁的平倉按鈕。"
             )
         # Fail before clicking if the terminal window no longer matches the
         # geometry used when the user captured the yellow preview.
-        self.automation.windows.screen_point(window, point)
+        place = self.automation.windows.screen_point(window, point)
         self.automation.emergency.guard()
+        # Pointed at by hand: the chart's Buy or 「新訂單」 could be saved here.
+        from .bulk_close_calibration import close_button_problem
+        problem = close_button_problem(window.handle, pos.platform, *place)
+        if problem:
+            raise AutomationError(
+                f"沒有按平倉：校準的{problem}請自己到 {pos.platform} 平倉，"
+                "再到「編輯」重新校準「已進場持倉的平倉按鈕」。")
         self.automation.windows.click(window, point)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:

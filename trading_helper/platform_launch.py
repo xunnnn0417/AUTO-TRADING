@@ -29,6 +29,7 @@ def _wmi_processes(names: tuple[str, ...]) -> list[dict[str, Any]]:
         return [{"pid": int(row.ProcessId), "exe": str(row.ExecutablePath or ""),
                  "cmd": str(row.CommandLine or "")} for row in rows]
     finally:
+        rows = wmi = None       # let go of them first: a crash inside Windows otherwise, now and then
         pythoncom.CoUninitialize()
 
 
@@ -79,6 +80,19 @@ def info_from_process(exe: str, cmd: str, platform: str) -> dict[str, Any]:
 def program_name(pid: int) -> str:
     """File name of a running program in lower case, e.g. 「terminal64.exe」
     ("" = it cannot be told; nothing is decided from that). Read only."""
+    return os.path.basename(program_path(pid)).lower()
+
+
+def program_version(path: str) -> int:
+    """The first number of a program file's version (0 = cannot be told)."""
+    try:
+        import win32api
+        return int(win32api.GetFileVersionInfo(path, "\\")["FileVersionMS"]) >> 16
+    except Exception:
+        return 0
+
+
+def program_path(pid: int) -> str:
     if not pid:
         return ""
     try:
@@ -93,11 +107,79 @@ def program_name(pid: int) -> str:
             buffer = ctypes.create_unicode_buffer(520)
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
                 return ""
-            return os.path.basename(buffer.value).lower()
+            return buffer.value
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
         return ""
+
+
+_BROWSERS = ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe")
+
+
+def not_the_desktop_program(platform: str, pid: int, title: str) -> str:
+    """The window carries the platform's name but is not the program this
+    works on: its web version in a browser, MT4, a folder ("" = fine, or it
+    cannot be told). It was bound or calibrated and failed later."""
+    program = program_name(pid)
+    named = re.search(r"MetaTrader|MT5" if "MT5" in platform.upper() else r"cTrader|GooeyTrade",
+                      str(title or ""), re.IGNORECASE)
+    if program in _BROWSERS and named:
+        return (f"這是瀏覽器裡的網頁，小幫手按不到網頁版的 {platform}。"
+                f"請到券商網站下載電腦版的 {platform}，安裝好、登入後再來一次。")
+    # (a logged-in MT4 is titled like MT5 and its program is terminal.exe, as an old MT5's)
+    # (and the server of an MT5 may be called 「Broker-MT4」)
+    if "MT5" in platform.upper():
+        named_4 = re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE)
+        version = program_version(program_path(pid)) if named_4 or program == "terminal.exe" else 0
+        if version == 4 or (named_4 and version != 5):
+            return "這是 MT4，小幫手只能用 MT5。請安裝券商的 MT5，登入後再來一次。"
+    if program in ("explorer.exe", "notepad.exe") and named:
+        return f"點到的不是 {platform}，是別的程式（{program}）。請點 {platform} 的視窗。"
+    return ""
+
+
+def opened_as_admin(pid: int) -> bool:
+    """Windows lets no ordinary program press or read a program that was
+    opened as administrator: every click is dropped without a word. True only
+    when that is certain (and this program is not one itself). Read only."""
+    if not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+        kernel32, advapi32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("advapi32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        advapi32.OpenProcessToken.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+        advapi32.GetTokenInformation.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        process = kernel32.OpenProcess(0x1000, False, int(pid))     # QUERY_LIMITED_INFORMATION
+        if not process:
+            return False
+        token = wintypes.HANDLE()
+        try:
+            if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):     # TOKEN_QUERY
+                return False
+            elevated, size = wintypes.DWORD(), wintypes.DWORD()
+            return bool(advapi32.GetTokenInformation(
+                token, 20, ctypes.byref(elevated), 4, ctypes.byref(size)) and elevated.value)   # TokenElevation
+        finally:
+            if token:
+                kernel32.CloseHandle(token)
+            kernel32.CloseHandle(process)
+    except Exception:
+        return False
+
+
+def as_admin_text(platform: str) -> str:
+    return (f"這個 {platform} 是用「系統管理員」身分開的，Windows 不讓小幫手讀它、按它。"
+            f"請把 {platform} 關掉，直接點兩下它的圖示重新打開（不要用右鍵的「以系統管理員身分執行」）。"
+            "如果每次都這樣：在圖示上按右鍵 → 內容 → 相容性，取消「以系統管理員身分執行此程式」。")
 
 
 def launch_info_for_pid(pid: int, platform: str) -> dict[str, Any] | None:
