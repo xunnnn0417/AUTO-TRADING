@@ -1347,7 +1347,7 @@ MANUAL_FIELD_HINTS = {
 _MT5_NAMES = ("MT5", "BYBIT MT5", "原版MT5")
 
 
-def manual_field_problem(key, active, x, y, kind, points, read_price) -> str:
+def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> str:
     """Why the place pointed at cannot be this MT5 field ("" = fine). A wrong
     one is clicked at the next entry: a 平倉 ✕, or the chart's own Sell/Buy."""
     title = str(active.title or "")
@@ -1355,9 +1355,13 @@ def manual_field_problem(key, active, x, y, kind, points, read_price) -> str:
     if key in ("bid_price_left", "ask_price_right"):
         if not order_window:
             return "游標不在 MT5 的「新訂單」視窗上。請先打開新訂單視窗，類型選「市場執行」。"
+        if kind in ("Edit", "ComboBox"):
+            return "這是輸入欄，不是報價。請停在下面兩個大的報價數字上。"
         other = points.get("ask_price_right" if key == "bid_price_left" else "bid_price_left")
         if (isinstance(other, dict) and other.get("x_px") is not None
                 and other.get("window_width") == active.width):
+            if abs(x - active.left - int(other["x_px"])) < 40:
+                return "這跟另一邊是同一個數字。Bid 是左邊的數字，Ask 是右邊的數字。"
             left = x - active.left < int(other["x_px"])
             if left != (key == "bid_price_left"):
                 return "左右弄反了：Bid 是左邊的數字，Ask 是右邊的數字。"
@@ -1370,12 +1374,17 @@ def manual_field_problem(key, active, x, y, kind, points, read_price) -> str:
         return ""
     if order_window:
         return "游標停在新訂單視窗上；這一欄在 MT5 的主視窗。"
+    # Its own name must say so: the cell of a position's 平倉 ✕ is a 「Text」
+    # just above the tabs, and MT5's ✕ or the chart's SELL are buttons too.
+    seen = f"（現在讀到「{name}」）" if str(name or "").strip() else ""
     if key == "trade_tab":
         low = active.bottom - y <= 75 * windows_scale(active.handle) and x < (active.left + active.right) / 2
-        if not low or kind in ("List", "ListItem", "DataItem", "DataGrid", "Table"):
-            return "游標不在 MT5 最下面那排分頁上。請停在那排左邊的「交易」兩個字上（沒有那排就按 Ctrl+T）。"
-    elif kind not in ("Button", "SplitButton", "MenuItem") or y - active.top > active.height * .3:
-        return "游標不在 MT5 上面工具列的按鈕上。請停在「新訂單」按鈕正中間。"
+        if not low or kind != "TabItem" or not re.fullmatch(r"\s*(?:交易|Trade)\s*", str(name or ""), re.I):
+            return ("游標不在 MT5 最下面那排的「交易」分頁上" + seen
+                    + "。請停在那排左邊的「交易」兩個字上（沒有那排就按 Ctrl+T）。")
+    elif (kind not in ("Button", "SplitButton", "MenuItem") or y - active.top > active.height * .3
+          or not re.search(r"new[\s-]*order|新訂單|新订单", str(name or ""), re.I)):
+        return "游標不在 MT5 上面工具列的「新訂單」按鈕上" + seen + "。請停在「新訂單」按鈕正中間。"
     return ""
 
 
@@ -16814,6 +16823,7 @@ class CalibrationDialog(ThemedDialog):
         output.setPlainText(report.as_text())
         panel.addWidget(output)
         details.resize(780, 700)
+        details.setProperty("fitHeight", 700)       # ①② stay on a low screen
         status = QLabel("尚未預覽；預覽成功後才能儲存。")
         panel.addWidget(status)
         preview_all_button = None
@@ -17300,6 +17310,7 @@ class CalibrationDialog(ThemedDialog):
                                 point["bounds_height"] = round(40 * scale)
                         problem = manual_field_problem(
                             key, active, x, y, snapshot.control_type if snapshot is not None else "",
+                            snapshot.name if snapshot is not None else "",
                             self._saved_points(), lambda: self.app.windows.read_number(active, point))
                         if problem:
                             raise AutomationError(problem)
@@ -17329,6 +17340,9 @@ class CalibrationDialog(ThemedDialog):
                     else:
                         point["bounds_source"] = "point_only"
                         preview_source = "只有座標"
+                    if abort.event.is_set():    # Esc while the place was being read
+                        self.capture_finished.emit({"cancelled": True})
+                        return
                     profile = self.app.store.data["platforms"][self.platform]
                     if self.platform == "TradingView":
                         stable_title = r"/\s*常用$"

@@ -103,8 +103,8 @@ def scan_position_grid(handle: int, platform: str, targets):
                 ownerdraw_preview=True
             if len(rows)!=1:
                 raise ValueError(
-                    "MT5 清單無法確定唯一持倉，"
-                    "候選不可靠；請用人工校準"
+                    "MT5 的「交易」清單不是剛好一筆持倉；"
+                    "請在只有一筆持倉時再尋找一次"
                 )
             origin=view.rectangle()
             # Visual MT5 columns: symbol 0, order 1, time 2, type 3,
@@ -138,7 +138,9 @@ def scan_position_grid(handle: int, platform: str, targets):
     except Exception as exc:
         out.warnings=(f"持倉列表無法安全辨識：{exc}",)
         for key,_ in targets:
-            out.reasons[key]="未確認唯一持倉；可使用手動擷取"
+            out.reasons[key]=(
+                "平倉圖示要自己指；請用手動校準" if key=="position_close_button"
+                else "要剛好一筆持倉才認得出來；請在只有一筆持倉時再尋找一次")
         out.candidates.clear()
     return out
 
@@ -308,7 +310,7 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
             if key in dict(requested):
                 report.reasons[key]=(
                     "修改視窗裡的止損／止盈價格欄位置不能確定；"
-                    "請確認上面有 Stop loss 和 Take profit 1 兩個勾選框，或按「手動擷取」")
+                    "請確認上面有 Stop loss 和 Take profit 1 兩個勾選框，再尋找一次")
         if len(labels)==2:
             for key,heading in labels.items():
                 center_x=(heading.left+heading.right)//2

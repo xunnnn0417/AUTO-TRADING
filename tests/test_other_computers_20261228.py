@@ -79,6 +79,13 @@ class OrderPanelPlaceTests(unittest.TestCase):
         with self.assertRaises(AutomationError):
             checked([Text(GOLD, left, top), Text("Silver vs US Dollar", left + 200, top)], window, 1.25)
 
+    def test_a_name_scrolled_out_of_sight_is_not_replaced_by_another_box(self):
+        window, left, top = self.panel(1920, 1080, 1.25)
+        elsewhere = Text(GOLD, 1000, 200)
+        checked([elsewhere], window, 1.25)
+        with self.assertRaises(AutomationError):
+            checked([Text("Silver vs US Dollar", left, top - 140, visible=False), elsewhere], window, 1.25)
+
     def test_owner_window_keeps_exactly_the_old_limits(self):
         with patch.object(port_module, "windows_scale", return_value=1.25):
             self.assertEqual(DemoUiBrokerPort._panel_name_area(WindowInfo(1, "", -9, -9, 1929, 1029)),
@@ -161,8 +168,7 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
                      "XAGUSD", "EURUSD", "NAS100"):
             with self.subTest(code=code):
                 self.assertFalse(accepts(f"Order: {code}, Gold vs Euro") or gold_code(code))
-                if code not in ("GOLD_Z6", "GOLD.fut"):      # (these: only once cTrader holds them)
-                    self.assertNotEqual(canonical_symbol(code), "XAUUSD")
+                self.assertNotEqual(canonical_symbol(code), "XAUUSD")
 
     def test_a_share_called_gold_is_not_gold(self):
         accepts = DemoUiBrokerPort.mt5_symbol_matcher("GOLD")
@@ -176,6 +182,7 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
     def test_the_usual_code_is_taken_before_a_chart_called_gold(self):
         for charts, front, shown in (
             ([(1, "GOLD"), (2, "XAUUSD+")], 1, 2), ([(3, "EURUSD"), (1, "GOLD"), (2, "XAUUSD+")], 3, 2),
+            ([(1, "GOLD"), (2, "XAUUSDm")], 1, 2), ([(1, "XAUUSDm"), (2, "XAUUSD")], 1, 2), ([(1, "XAUUSD"), (2, "XAUUSD+")], 2, 2),
             ([(2, "XAUUSD+"), (1, "GOLD")], 2, 2), ([(3, "EURUSD"), (1, "GOLD")], 3, 1), ([(1, "GOLD")], 1, 1),
         ):
             controller, active = WindowController(MagicMock()), [front]
@@ -190,9 +197,10 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
             self.assertEqual(active[0], shown, charts)
 
     def test_every_code_behind_an_accepted_ctrader_name_is_gold_afterwards(self):
-        for code in ("XAUUSD", "GOLDUSD", "GOLD/USD", "XAU", "XAU/USD", "SPOTGOLD", "GOLD.24", "GOLD_F", "XAUUSD.r"):
+        for code in ("XAUUSD", "GOLDUSD", "GOLD/USD", "XAU", "XAU/USD", "SPOTGOLD", "SPOT_GOLD", "GOLDUSD.r", "XAUUSD.r"):
             self.assertTrue(same_symbol(code, "GOLD"), code)
-        for code in ("XAUEUR", "GOLD/EUR", "GOLDSILVER", "XAUXAG", "XAUUSDT", "GOLDMAN", "SILVER", "NAS100", ""):
+        for code in ("XAUEUR", "GOLD/EUR", "GOLDSILVER", "XAUXAG", "XAUUSDT", "GOLDMAN", "SILVER", "NAS100", "",
+                     "XAU/SEK", "XAU/NOK", "XAU/BTC", "GOLD/PLATINUM", "GOLD.NYSE", "GOLD.24", "GOLD_Z6"):
             self.assertFalse(same_symbol(code, "GOLD"), code)
 
     def test_ctrader_names_of_gold(self):
@@ -332,6 +340,23 @@ class LowScreenTests(unittest.TestCase):
             Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
         self.assertEqual(dialog.number.value(), 15)
 
+    def test_rows_that_grow_wider_are_not_cut_off(self):
+        dialog = self.dialog(300)
+        dialog.hidden.setText("很長" * 60)
+        dialog.hidden.show()
+        for _ in range(4):
+            self.app.processEvents()
+        self.assertGreaterEqual(dialog._rows_scroll.viewport().width(), dialog.hidden.minimumSizeHint().width())
+
+    def test_a_window_that_just_fits_is_moved_onto_the_screen(self):
+        dialog = self.dialog(1000)
+        height = dialog.height()
+        for start, room, top in ((700, 1000, 1000 - height), (10, 1000, 10)):
+            dialog.move(30, start)
+            dialog.fit_screen(height, scroll_rows=True)
+            self.assertEqual((dialog.x(), dialog.y(), dialog.height()), (30, top, height))
+        self.assertIsNone(getattr(dialog, "_rows_scroll", None))
+
     def test_a_normal_screen_changes_nothing(self):
         dialog = self.dialog(1000)
         self.assertIsNone(getattr(dialog, "_rows_scroll", None))
@@ -370,7 +395,7 @@ class ModifyWindowScalingTests(unittest.TestCase):
     def test_not_certain_says_what_to_do(self):
         report = self.found(1.25, step=60)
         self.assertFalse(report.candidates)
-        self.assertIn("手動擷取", report.reasons["position_sl_input"])
+        self.assertIn("再尋找一次", report.reasons["position_sl_input"])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 import os
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -48,8 +48,7 @@ class ReportWordsTests(unittest.TestCase):
         for platform in ("cTrader", "MT5"):
             for key, label in gui.CALIBRATION_TARGETS[platform]:
                 report = ScanReport(platform, ((key, label),), reasons={key: "尚無可靠的 UIA 類型及識別規則；保留手動校準"})
-                if not gui.is_bulk_close_key(key) and key not in ("position_close_button", "new_order_button",
-                                                                 "trade_tab", "ask_price"):
+                if not gui.is_bulk_close_key(key) and key != "ask_price":
                     self.assertNotIn("UIA", report.how_to(key), (platform, key))
 
 
@@ -57,9 +56,9 @@ class PointingByHandTests(unittest.TestCase):
     ORDER = WindowInfo(5, "訂單: XAUUSD, Gold vs US Dollar", 500, 200, 1100, 700)
     MAIN = WindowInfo(4, "12345678 - Example-Demo - [XAUUSD,M5]", 0, 0, 1920, 1030)
 
-    def problem(self, key, window, x, y, kind="", points=None, price=lambda: 1):
+    def problem(self, key, window, x, y, kind="", points=None, price=lambda: 1, name=""):
         with patch.object(gui, "windows_scale", return_value=1.25):
-            return gui.manual_field_problem(key, window, x, y, kind, points or {}, price)
+            return gui.manual_field_problem(key, window, x, y, kind, name, points or {}, price)
 
     def test_only_places_that_can_never_send_or_close(self):
         self.assertEqual(set(gui.MANUAL_FIELD_HINTS),
@@ -76,15 +75,24 @@ class PointingByHandTests(unittest.TestCase):
         self.assertIn("弄反", self.problem("bid_price_left", self.ORDER, 900, 400, points=ask))
         bid = {"bid_price_left": {"x_px": 200, "window_width": 600}}
         self.assertIn("弄反", self.problem("ask_price_right", self.ORDER, 600, 400, points=bid))
+        self.assertIn("同一個", self.problem("ask_price_right", self.ORDER, 700, 400, points=bid))
+        self.assertIn("輸入欄", self.problem("bid_price_left", self.ORDER, 700, 260, "Edit"))
 
     def test_tab_and_toolbar_never_on_a_position_row_or_the_chart(self):
-        self.assertEqual(self.problem("trade_tab", self.MAIN, 40, 985, "TabItem"), "")
-        for x, y, kind in ((40, 900, "Pane"), (1890, 985, "Pane"), (40, 985, "ListItem"), (40, 100, "Button")):
-            self.assertTrue(self.problem("trade_tab", self.MAIN, x, y, kind), (x, y, kind))
-        self.assertEqual(self.problem("new_order_button", self.MAIN, 400, 60, "Button"), "")
-        for x, y, kind in ((60, 140, "Pane"), (60, 140, ""), (400, 800, "Button")):
-            self.assertTrue(self.problem("new_order_button", self.MAIN, x, y, kind), (x, y, kind))
-        self.assertTrue(self.problem("trade_tab", self.ORDER, 520, 690, "TabItem"))
+        for name in ("交易", "Trade"):
+            self.assertEqual(self.problem("trade_tab", self.MAIN, 40, 985, "TabItem", name=name), "")
+        for x, y, kind, name in ((40, 900, "Pane", ""), (1890, 985, "Pane", ""), (40, 985, "ListItem", ""),
+                                 (40, 100, "Button", ""), (900, 960, "Text", "✕"), (900, 960, "Text", ""),
+                                 (900, 960, "Text", "交易"), (160, 985, "TabItem", "歷史"), (40, 985, "TabItem", ""),
+                                 (40, 985, "TabItem", "交易品種"), (40, 985, "", ""), (40, 1020, "StatusBar", "")):
+            self.assertTrue(self.problem("trade_tab", self.MAIN, x, y, kind, name=name), (x, y, kind, name))
+        for kind, name in (("Button", "新訂單"), ("MenuItem", "New Order")):
+            self.assertEqual(self.problem("new_order_button", self.MAIN, 400, 60, kind, name=name), "")
+        for x, y, kind, name in ((60, 140, "Pane", ""), (60, 140, "", ""), (400, 800, "Button", "新訂單"),
+                                 (1890, 15, "Button", "關閉"), (300, 60, "Button", "演算法交易"), (30, 40, "MenuItem", "檔案"),
+                                 (80, 150, "Button", "SELL"), (400, 60, "Button", "")):
+            self.assertTrue(self.problem("new_order_button", self.MAIN, x, y, kind, name=name), (x, y, kind, name))
+        self.assertTrue(self.problem("trade_tab", self.ORDER, 520, 690, "TabItem", name="交易"))
 
 
 class CalibrationPageTests(unittest.TestCase):
@@ -118,6 +126,45 @@ class CalibrationPageTests(unittest.TestCase):
         dialog = self.dialog({})
         self.assertEqual(dialog._calibration_tabs.currentIndex(), 0)
         self.assertTrue(all(dialog._field_capture_buttons[key].isHidden() for key in gui.MANUAL_FIELD_HINTS))
+
+    def test_escape_while_the_number_is_read_saves_nothing(self):
+        for escape in (True, False):
+            dialog = self.dialog({"lot_input": {"x": .5, "y": .5}})
+            app = dialog.app
+            app.operation_hint = QLabel(app)
+            app._hide_for_operation = app._restore_after_operation = app.set_operation_hint_text = Mock()
+            app.log = app.save_config = Mock()
+            app.automation = NS(config=None)
+            app.store.save = Mock()
+            app.profiles = NS(active_name="x", sync_calibration_point=Mock(), load_profile=lambda: app.store.data)
+
+            def read(_window, _point):
+                if escape:
+                    dialog._calibration_abort.event.set()
+                return 4100
+            app.windows = NS(window_at_cursor=lambda: PointingByHandTests.ORDER, cursor_position=lambda: (700, 400),
+                             relative_point=lambda *_args: {"x": .2, "y": .3, "x_px": 200, "y_px": 200}, read_number=read)
+            dialog.radios["bid_price_left"].setChecked(True)
+            with patch.object(gui.threading, "Thread") as thread:
+                dialog.capture()
+            with patch.object(gui, "capture_over_wrong_program", return_value=""), \
+                    patch.object(gui, "_bound_broker_main", side_effect=AutomationError("none")), \
+                    patch.object(gui, "hover_snapshot", side_effect=OSError), \
+                    patch.object(gui, "process_id_for_window", return_value=1), \
+                    patch("trading_helper.mouse_guard.PhysicalMouseGuard"), \
+                    patch.object(type(dialog._calibration_abort.event), "wait", return_value=False), \
+                    patch.object(gui.QMessageBox, "warning"):
+                thread.call_args.kwargs["target"]()
+            saved = "bid_price_left" in app.store.data["platforms"]["MT5"]["points"]
+            with self.subTest(escape=escape):
+                self.assertEqual(saved, not escape)
+                self.assertEqual(app.profiles.sync_calibration_point.called, not escape)
+
+    def test_result_window_fits_a_low_screen(self):
+        dialog, seen = self.dialog({}), []
+        with patch.object(gui.ThemedDialog, "exec", lambda details: seen.append(details.property("fitHeight"))):
+            dialog._finish_inventory(three_of_seven())
+        self.assertEqual(seen, [700])
 
     def test_result_window_names_the_way_out(self):
         dialog = self.dialog({})

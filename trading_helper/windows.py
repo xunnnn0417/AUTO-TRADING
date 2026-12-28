@@ -926,7 +926,8 @@ class WindowController:
             return True
         program = self.window_program(window.handle)
         if re.match(_PLAIN_CTRADER_TITLE, title, re.IGNORECASE):
-            return program not in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe")
+            return program not in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+                                   "vivaldi.exe", "arc.exe", "iexplore.exe")
         return ("ctrader" in program
                 and not re.search(r"\b(?:what|new|about|update|release|install|setup)", title, re.IGNORECASE))
 
@@ -1880,12 +1881,11 @@ class WindowController:
         if not charts:
             return ""          # no chart LAB can read: left as before
         # The usual code first; another one (GOLD) only without a chart of it.
-        sure = getattr(matches, "sure", matches)
-        wanted = sure if any(sure(symbol) for _, symbol in charts) else matches
-        if active and any(handle == active and wanted(symbol) for handle, symbol in charts):
+        rank = getattr(matches, "rank", lambda _symbol: 0)
+        hits = sorted(((handle, symbol) for handle, symbol in charts if matches(symbol)),
+                      key=lambda hit: rank(hit[1]))
+        if active and any(handle == active and rank(symbol) == rank(hits[0][1]) for handle, symbol in hits):
             return ""
-        hits = [(handle, symbol) for handle, symbol in charts if matches(symbol)]
-        hits.sort(key=lambda hit: not sure(hit[1]))
         if not hits:
             raise AutomationError(missing)
         target, symbol = hits[0]

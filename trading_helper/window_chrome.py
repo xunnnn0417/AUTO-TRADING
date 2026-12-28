@@ -266,6 +266,26 @@ class _WheelPasses(QObject):
         return True
 
 
+class _RowsWidth(QObject):
+    """Rows that scroll keep the window wide enough for them, as they did
+    before: 「套用」 was cut off once another box beside it was shown."""
+
+    def __init__(self, scroll: QScrollArea, body: QWidget) -> None:
+        super().__init__(scroll)
+        self.scroll, self.body = scroll, body
+        body.installEventFilter(self)
+        self.fit()
+
+    def fit(self) -> None:
+        bar = self.scroll.verticalScrollBar().sizeHint().width()
+        self.scroll.setMinimumWidth(self.body.minimumSizeHint().width() + bar)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.LayoutRequest:
+            self.fit()
+        return False
+
+
 class ThemedDialog(FramelessNativeMixin, QDialog):
     """Dialog with the same compact title controls and resize behavior as LAB."""
 
@@ -332,6 +352,8 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._center_when_owner_hidden()
+        if self.property("fitHeight"):
+            self.fit_screen(int(self.property("fitHeight")))
         if sys.platform == "win32":
             QTimer.singleShot(0, self, self._ensure_taskbar_entry)
 
@@ -343,6 +365,9 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
         room = area.height() - 8
         if needed <= room:
             self.resize(self.width(), needed)
+            over = self.y() + needed - (area.bottom() + 1)
+            if over > 0:                # it was placed before it grew
+                self.move(self.x(), self.y() - over)
             return
         if scroll_rows and not getattr(self, "_rows_scroll", None):
             self._rows_scroll = scroll = QScrollArea(self)
@@ -369,6 +394,7 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
             for box in body.findChildren(QAbstractSpinBox):
                 box.installEventFilter(self._wheel_passes)
             layout.insertWidget(0, scroll, 1)
+            self._rows_width = _RowsWidth(scroll, body)
             layout.activate()           # else the old lowest height still holds
         self.resize(self.width(), room)
         top = max(area.top() + 4, min(self.y(), area.bottom() - 4 - room))

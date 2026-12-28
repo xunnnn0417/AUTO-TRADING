@@ -160,19 +160,16 @@ def gold_code(text) -> bool:
 
 _GOLD_HELD = re.compile(
     r"(?:SPOT[^A-Z0-9]?)?(?:XAU|GOLD)(?:[^A-Z0-9]?(?:USD|SPOT))*"
-    rf"(?:{_GOLD_LETTERS}|[^A-Z].*)?")
-_NOT_DOLLAR_GOLD = re.compile(
-    r"EUR|GBP|AUD|NZD|CAD|CHF|JPY|CNH|CNY|HKD|SGD|TRY|ZAR|INR|THB|USDT|SILVER|XAG|XPT|XPD")
+    rf"(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")
 
 
 def gold_position(text) -> bool:
     """The code of a position a platform shows, also written the ways no
-    order is accepted by (GOLDUSD, XAU, SPOTGOLD, GOLD.24). cTrader shows
-    only the full name before an order and only this code after it: a gold
-    order it took must not be called another product once it is in."""
-    code = str(text or "").strip().upper()
-    return gold_code(code) or bool(
-        _GOLD_HELD.fullmatch(code) and not _NOT_DOLLAR_GOLD.search(code))
+    order is accepted by (GOLDUSD, XAU, SPOTGOLD). cTrader shows only the
+    full name before an order and only this code after it: a gold order it
+    took must not be called another product once it is in. Only endings that
+    are known: XAU/SEK, GOLD.NYSE (a share), GOLD_Z6 (a future) are not."""
+    return gold_code(text) or bool(_GOLD_HELD.fullmatch(str(text or "").strip().upper()))
 
 
 def gold_name(text) -> bool:

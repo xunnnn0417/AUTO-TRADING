@@ -72,11 +72,12 @@ ORDER_KEYS_NOT_SEEN = (
 # What to do on the platform when a field was not found: the search's own
 # reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
 _CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
-_CT_LIST = "下面要停在「Positions」、至少有一筆持倉，欄名要看得到（在欄名上按右鍵可以勾）："
+_CT_LIST = "下面要停在「Positions」、剛好只有一筆持倉（兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
 _CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
 _MT5_ORDER = "先打開 MT5 的「新訂單」視窗，類型選「市場執行」"
-_MT5_LIST = "MT5 最下面停在「交易」分頁，至少有一筆持倉"
+_MT5_LIST = "MT5 最下面停在「交易」分頁，剛好只有一筆持倉（兩筆以上認不出來）"
 _MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
+_CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
 HOW_TO_SHOW = {
     True: {
         "account_number": "把 cTrader 視窗最大化，右上角的帳號號碼要看得到",
@@ -86,9 +87,13 @@ HOW_TO_SHOW = {
         "positions_entry_price": _CT_LIST + "Entry price",
         "position_order_lot": _CT_LIST + "Quantity",
         "position_order_row": _CT_LIST + "TP",
+        "position_close_button": _CLOSE_KEY,
         **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _CT_MODIFY),
     },
     False: {
+        "new_order_button": "MT5 上面的工具列要看得到「新訂單」：把視窗拉寬，還是沒有就到「檢視 → 工具列」打開「標準」",
+        "trade_tab": "MT5 最下面要看得到「交易、敞口、歷史」那一排分頁；沒有就按 Ctrl+T",
+        "position_close_button": _CLOSE_KEY,
         **dict.fromkeys(("lot_input", "sl_input", "tp_input"), _MT5_ORDER),
         **dict.fromkeys(("bid_price_left", "ask_price_right"), _MT5_ORDER + "，兩個大的報價數字要看得到"),
         **dict.fromkeys(("order_submit_buy", "order_submit_sell"), ORDER_KEYS_NOT_SEEN),

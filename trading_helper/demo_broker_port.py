@@ -20,7 +20,7 @@ from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
     AutomationError, EmergencyStopped, MODIFY_RETYPES, WindowInfo, WindowController,
-    mt5_title_account, mt5_title_is_gold, windows_scale,
+    mt5_title_account, mt5_title_code, mt5_title_is_gold, windows_scale,
 )
 from .uia_inventory import (
     fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, PLACE_ORDER_IDS, PLACE_ORDER_TARGETS,
@@ -344,9 +344,10 @@ class DemoUiBrokerPort:
         gold=gold_code(verification_symbol)
         sure=lambda text: any(p.search(str(text or "").upper()) for p in patterns)
         matches=lambda text: sure(text) or (gold and mt5_title_is_gold(text))
-        # With charts of both, XAUUSD+ is taken before a chart called GOLD
-        # (at some brokers that is a mining share).
-        matches.sure=sure
+        # With charts of several, XAUUSD+ is taken before XAUUSDm, and one
+        # called GOLD (at some brokers a mining share) last.
+        matches.rank=lambda text: (
+            0 if sure(text) else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
         return matches
 
     def switch_symbol(self):
@@ -413,20 +414,23 @@ class DemoUiBrokerPort:
         box in the order panel's column; a wider panel's one only when that
         column has none."""
         column,middle,top_from,top_to=cls._panel_name_area(win)
-        panel,wider=[],[]
+        panel,wider,out_of_sight=[],[],False
         for item in controls:
             if (str(item.element_info.control_type)!="Text"
                     or not str(item.element_info.automation_id).endswith(
-                        "SymbolQuickInfoTemplates__TextBlock_Description_AId")
-                    or not item.is_visible()):
+                        "SymbolQuickInfoTemplates__TextBlock_Description_AId")):
                 continue
             rect=item.rectangle()
+            if not item.is_visible():
+                out_of_sight=out_of_sight or rect.left>=column
+                continue
             entry=(str(item.window_text()).strip(),top_from<=rect.top<=top_to)
             if rect.left>=column:
                 panel.append(entry)
             elif rect.left>=middle:
                 wider.append(entry)
-        return panel or wider
+        # The panel is there, its name scrolled away: another box is not it.
+        return panel or ([] if out_of_sight else wider)
 
     @staticmethod
     def _verify_ctrader_unit(controls) -> None:
