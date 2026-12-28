@@ -93,7 +93,8 @@ def joined(app, entry) -> bool:
         return False
     if not entry.get("half"):
         _save(app, row, half="", internal_dir=entry.get("internal_dir"), external_dir=entry.get("external_dir"),
-              entry_spread=entry.get("spread") or "")
+              entry_spread=entry.get("spread") or "",
+              tickets=dict(row.get("tickets") or {}, **(entry.get("tickets") or {})))
     return True
 
 
@@ -151,6 +152,10 @@ def closed(app, info, by_lab=True) -> None:
         recent = now - getattr(app, "_close_both_at", -1e9) < 120
         profiles = getattr(app, "_close_both_result_profiles", None) if recent else []
         tickets = getattr(app, "_close_both_closed_tickets", None) if recent else ()
+        if profiles:
+            # A 方案 entered again since its own close is not carried along.
+            entered, before = app.__dict__.get("_entered_at", {}), getattr(app, "_close_both_at", -1e9)
+            profiles = [one for one in profiles if one == name or not entered.get(one, -1e9) > before]
         app._close_both_at = now
         app._close_both_result_profiles = None if profiles is None else [*dict.fromkeys([*profiles, name])]
         app._close_both_closed_tickets = None if tickets is None else {*tickets, (name, ticket)}
@@ -205,7 +210,7 @@ def _await_empty(app, name, info, identifier, times) -> None:
         return                          # ended by the list or by LAB's own close
     if not row.get("half") or not times:
         app._half_entry_told[identifier] = "left"
-        app._live_pnl_closed(info)
+        app._live_pnl_closed(dict(info, by_hand=""))      # the row stays (see closed_in_mt5)
         return
     free = app.can_update()             # LAB may be closing it itself: its result comes first
     inventory = getattr(app, "_close_inventory", None)

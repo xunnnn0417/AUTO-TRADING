@@ -61,7 +61,7 @@ class ConfirmSaveQtTests(unittest.TestCase):
 
     def _preview(self,instance,report):
         callbacks=[]
-        with patch.object(gui.QTimer,"singleShot",side_effect=lambda ms,cb:callbacks.append(cb)), \
+        with patch.object(gui.QTimer,"singleShot",side_effect=lambda ms,*rest:callbacks.append(rest[-1])), \
              patch.object(gui,"CandidateOutline") as overlays, \
              patch.object(instance,"setWindowOpacity") as opacity_details, \
              patch.object(self.dialog,"setWindowOpacity") as opacity_dialog, \

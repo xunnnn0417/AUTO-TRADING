@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 import threading
 import time
@@ -72,10 +73,68 @@ def sheet_busy_text(exc: BaseException | None) -> str:
     return "連不上 Google 試算表（連線中斷或逾時），自動重試後仍沒成功。請確認網路，重新讀取試算表後再操作。"
 
 
+NO_EDIT_TEXT = ("試算表沒有編輯權限，沒有寫入。請把試算表共用給金鑰檔裡的服務帳號，權限選「編輯者」"
+                "（到「編輯 → 試算表設定」可以看到那個帳號），再按「重新讀取」。")
+
+
+def no_edit_permission_text(exc: BaseException) -> str:
+    """Plain words when Google refused a step for lack of permission (a sheet
+    shared as 檢視者: reading works, every write is a 403); "" otherwise.
+    A 403 that is about the number of requests is not this one."""
+    text = str(exc)
+    if re.search(r"quota|rate.?limit|RESOURCE_EXHAUSTED", text, re.IGNORECASE):
+        return ""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 403 or "PERMISSION_DENIED" in text or "does not have permission" in text:
+        return NO_EDIT_TEXT
+    return ""
+
+
 def plain_sheet_error(exc: BaseException) -> str:
     """What to show for an error of a sheet step: the plain words when Google
-    was busy, else the error's own text as before."""
-    return sheet_busy_text(exc) or str(exc)
+    was busy or refused for lack of permission (it was shown as 「APIError:
+    [403]: The caller does not have permission」), else the error's own text
+    as before."""
+    return sheet_busy_text(exc) or no_edit_permission_text(exc) or str(exc)
+
+
+def open_failure_text(exc: BaseException) -> str:
+    """Plain words for the usual reasons a sheet cannot be opened ("" = no
+    usual one: the error itself is shown as before). They were shown as
+    「[Errno 2] No such file…」 and 「Expecting value: line 1 column 1」."""
+    where = "請到「編輯 → 試算表設定」"
+    name = type(exc).__name__
+    text = str(exc)
+    if isinstance(exc, FileNotFoundError):
+        return f"找不到 Google 金鑰檔。{where}重新選擇金鑰檔。"
+    if isinstance(exc, OSError) and not hasattr(exc, "response"):
+        if getattr(exc, "filename", None):
+            # the key FILE cannot be read (in use by another program, no
+            # access): not 「把試算表分享給服務帳號」
+            return f"金鑰檔打不開（可能被別的程式佔用，或沒有讀取權限）。關掉佔用它的程式後再試，或{where[1:]}重新選擇金鑰檔。"
+        if isinstance(exc, PermissionError):
+            # gspread raises a bare PermissionError for Google's 403 (a
+            # sheet not shared with the service account): no file in it.
+            return f"沒有權限開這份試算表。請把試算表分享給金鑰檔裡的服務帳號，權限選「編輯者」（{where}可以看到那個帳號）。"
+        import socket
+        import ssl
+        if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError)):
+            return "連不上 Google（網路中斷或逾時）。請確認網路後再按「重新讀取」。"
+        return ""
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)) or "not in the expected format" in text:
+        return f"金鑰檔的內容不對（不是 Google 服務帳號的 JSON 金鑰）。{where}重新選擇金鑰檔。"
+    if name == "NoValidUrlKeyFound":
+        return f"試算表網址不對：這不是 Google 試算表的網址。{where}重新貼上網址。"
+    if name == "WorksheetNotFound":
+        return f"試算表裡找不到分頁「{text}」。請確認這份試算表有這個分頁（名稱要完全一樣），或{where[1:]}換成正確的試算表網址。"
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (403, 429) and re.search(r"quota|rate.?limit|RESOURCE_EXHAUSTED", text, re.IGNORECASE):
+        return "Google 暫時限制了讀取次數（短時間內讀太多次）。請等一分鐘再按「重新讀取」。"
+    if name == "SpreadsheetNotFound" or status == 404:
+        return f"找不到這份試算表。請確認網址正確，並已把試算表分享給金鑰檔裡的服務帳號（{where}可以看到那個帳號）。"
+    if name == "PermissionError" or status == 403:
+        return f"沒有權限開這份試算表。請把試算表分享給金鑰檔裡的服務帳號，權限選「編輯者」（{where}可以看到那個帳號）。"
+    return ""
 
 
 def _column_index(reference: object, headers: list[str]) -> int:
@@ -159,6 +218,12 @@ def _csv_export_url(url: str, gid: str) -> str:
         f"https://docs.google.com/spreadsheets/d/{match.group(1)}/export"
         f"?format=csv&gid={urllib.parse.quote(selected_gid)}"
     )
+
+
+MAIN_TAB = "主要計算區"
+# A tab LAB itself reads by this name beside the 方案's own tab: a link to it
+# is never the 方案's tab.
+OTHER_TABS = ("運算區",)
 
 
 class SheetReader:
@@ -349,7 +414,9 @@ class SheetReader:
             raise ValidationError("請先安裝必要套件，才能使用服務帳戶模式。") from exc
         credential_file = config.get("service_account_file", "").strip()
         if not credential_file:
-            raise ValidationError("必須提供服務帳戶 JSON 檔案路徑。")
+            raise ValidationError(
+                "還沒選金鑰檔（服務帳戶的 JSON 檔）。\n"
+                "請到「編輯」→「試算表設定」按「選擇檔案」選好並儲存，再按「重新讀取」。")
         worksheet_name = str(config.get("worksheet", "Sheet1"))
         gid = spreadsheet_gid_from_url(spreadsheet_url)
         use_name_override = bool(config.get("_worksheet_name_override"))
@@ -380,19 +447,43 @@ class SheetReader:
                     ).open_by_url(spreadsheet_url).worksheets()
                     self._workbook_tabs[book_key] = tabs
                     worksheet = find(tabs)
+                if worksheet is None and not gid and not use_name_override:
+                    # A link without a tab in it (「共用 → 複製連結」). No tab
+                    # is picked for the user: another tab of the same book
+                    # may hold another account's numbers.
+                    raise ValidationError(
+                        f"網址裡沒有指定分頁，試算表裡也沒有叫「{worksheet_name}」的分頁。"
+                        "請打開試算表、點到要用的分頁，從瀏覽器網址列複製網址（結尾有 gid=數字），"
+                        "貼到「編輯 → 試算表設定」。"
+                    )
                 if worksheet is None:
                     if target[0] == "gid":
                         raise ValidationError(
                             f"網址中的工作表 GID {gid} 不存在。"
+                            "這個分頁可能已被刪除；請打開要用的分頁，從瀏覽器網址列重新複製網址，"
+                            "貼到「編輯 → 試算表設定」。"
                         )
                     raise gspread.exceptions.WorksheetNotFound(worksheet_name)
+                title = str(getattr(worksheet, "title", "") or "").strip()
+                if target[0] == "gid" and title in OTHER_TABS:
+                    # The link was copied with another tab of the book open.
+                    # Its cells were shown as trade values, and 更新 / 多空
+                    # wrote the balance, 預期止損 and the direction into it
+                    # (2026-12-26). Nothing is read from or written to it.
+                    raise ValidationError(
+                        f"網址指到的是「{title}」分頁，不是放交易數值的那一頁（通常叫「{MAIN_TAB}」）；"
+                        "LAB 不會讀也不會寫這一頁。請打開正確的分頁，從瀏覽器網址列複製網址"
+                        "（結尾有 gid=數字），貼到「編輯 → 試算表設定」。"
+                    )
                 return worksheet
 
             worksheet = self._run_gspread(open_worksheet)
             self._worksheet_cache[cache_key] = worksheet
             return worksheet
         except Exception as exc:
-            error = ValidationError(f"Google 試算表 API 錯誤：{exc}")
+            error = ValidationError(
+                str(exc) if isinstance(exc, ValidationError)       # its own words already say what to do
+                else open_failure_text(exc) or f"Google 試算表 API 錯誤：{exc}")
             if getattr(exc, "_sheet_busy", None):
                 error._sheet_busy = exc._sheet_busy     # still known as busy in this wrapping
             raise error from exc
@@ -407,6 +498,28 @@ class SheetReader:
             self._open_gspread_worksheet(
                 {**config, "worksheet": name, "_worksheet_name_override": True}
             )
+
+    def other_tab_hint(self, config: dict[str, Any]) -> str:
+        """Words to add to a 「請調整交易數值」 message when the 方案's link
+        points to a tab that is not called 主要計算區 in a book that has one
+        ("" otherwise, and whenever that is not known without asking
+        Google again). The values are then most likely another tab's: he is
+        told before he 「adjusts」 them there."""
+        try:
+            url = str(config.get("spreadsheet_url", "")).strip()
+            key = (str(config.get("service_account_file", "")).strip(), url)
+            gid = spreadsheet_gid_from_url(url)
+            tabs = self._workbook_tabs.get(key) or []
+            if not gid or config.get("_worksheet_name_override"):
+                return ""
+            titles = {str(tab.id): str(getattr(tab, "title", "") or "").strip() for tab in tabs}
+            linked = titles.get(str(gid), "")
+            if not linked or linked == MAIN_TAB or MAIN_TAB not in titles.values():
+                return ""
+            return (f"（網址指到的是「{linked}」分頁，不是「{MAIN_TAB}」；如果連錯分頁，"
+                    "請到「編輯 → 試算表設定」換網址，不要在這裡更新）")
+        except Exception:
+            return ""
 
     def spreadsheet_title(self, config: dict[str, Any]) -> str:
         """The 試算表名稱 of this 方案's sheet only, no tab name (read only)."""
@@ -455,8 +568,8 @@ class SheetReader:
                 if attempt == attempts and self.on_busy is not None and not getattr(_BUSY, "told", False):
                     _BUSY.told = True
                     try:
-                        self.on_busy("Google 試算表暫時沒有回應，自動再試幾秒。" if kind == "server"
-                                     else "連不上 Google 試算表，自動再試幾秒。")
+                        self.on_busy("Google 試算表暫時沒有回應，正在自動重試，請稍等幾秒。" if kind == "server"
+                                     else "連不上 Google 試算表，正在自動重試，請稍等幾秒。")
                     except Exception:
                         pass
                 time.sleep(wait)

@@ -554,7 +554,9 @@ QDialog[appDialogChrome="true"] {
 }
 QDialog QWidget { color: #d8d5df; }
 QDialog QScrollArea#phoneSettingsScroll,
-QDialog QWidget#phoneSettingsBody {
+QDialog QWidget#phoneSettingsBody,
+QDialog QScrollArea#settingsDefaultsScroll,
+QDialog QWidget#settingsDefaultsBody {
     background: #101014;
     border: none;
 }
@@ -708,6 +710,20 @@ QDialog QFrame#calibrationStageCard {
     border-radius: 6px;
 }
 QDialog QCheckBox, QDialog QRadioButton { spacing: 7px; }
+QDialog QRadioButton::indicator {
+    width: 12px;
+    height: 12px;
+    border: 1px solid #6c6779;
+    border-radius: 7px;
+    background: #111116;
+}
+QDialog QRadioButton::indicator:hover { border-color: #a39cb4; }
+QDialog QRadioButton::indicator:checked {
+    border-color: #9486f5;
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 #9486f5, stop:0.46 #9486f5, stop:0.6 #111116, stop:1 #111116);
+}
+QDialog QRadioButton::indicator:disabled { border-color: #3b3844; }
 QDialog QLabel#ctraderOrderPanelCalibrationHint {
     color: #c9b577;
     padding: 3px 0;
@@ -1094,8 +1110,8 @@ QMainWindow#tradingHelperMain QCheckBox#auto_draw_tv_after_entry {
 QMainWindow#tradingHelperMain QCheckBox#auto_entry_on_fill_both::indicator,
 QMainWindow#tradingHelperMain QCheckBox#auto_sync_sl_tp_after_entry::indicator,
 QMainWindow#tradingHelperMain QCheckBox#auto_draw_tv_after_entry::indicator {
-    width: 14px;
-    height: 14px;
+    width: 16px;
+    height: 16px;
 }
 QMainWindow#tradingHelperMain QGroupBox#afterEntryCard {
     background: transparent;
@@ -1937,6 +1953,24 @@ QMainWindow#tradingHelperMain QGroupBox#editWindowGroup QPushButton:hover,
 QMainWindow#tradingHelperMain QGroupBox#editCalibrationGroup QPushButton:hover {
     background: #292635;
     border-color: #6c5c9d;
+}
+"""
+
+# Greyed-out look for the plain buttons of the action cards and the two small
+# text buttons. Their own two-id rules above won over the general :disabled
+# rule, so a locked fill button looked ready to press (2026-12-25). The
+# primary button keeps its own (three-id) rule.
+MAIN_THEME += """
+QMainWindow#tradingHelperMain QGroupBox#actionsCard QPushButton:disabled,
+QMainWindow#tradingHelperMain QGroupBox#afterEntryCard QPushButton:disabled {
+    color: #6d6d79;
+    background: #1b1b22;
+    border-color: #2a2a33;
+}
+QMainWindow#tradingHelperMain QPushButton#reloadSheetButton:disabled,
+QMainWindow#tradingHelperMain QPushButton#accountRulerSettings:disabled {
+    color: #5c5c74;
+    background: transparent;
 }
 """
 

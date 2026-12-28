@@ -591,7 +591,7 @@ class MobileDesktopAdapterTests(unittest.TestCase):
         self.assertFalse(any(b.text() == '複製手機網址' for b in dialog.findChildren(QPushButton)))
         code = dialog.findChild(QLabel, 'phonePairCode')
         self.controller.server.arm_pairing()
-        self.controller.server.pair_until = time.monotonic()+62
+        self.controller.server.pair_until = time.monotonic()+61.9   # a little under: 62.0000001 would show 01:03
         self.controller.server.changed.emit()
         countdown = dialog.findChild(QLabel, 'phonePairCountdown')
         self.assertIn('01:02', countdown.text())

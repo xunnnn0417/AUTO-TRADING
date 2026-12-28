@@ -36,7 +36,8 @@ class StoreAndPageTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication, QLabel
         from trading_helper.close_history import history_widget
         QApplication.instance() or QApplication([])
-        return [label.text() for label in history_widget(store).findChildren(QLabel)]
+        page = history_widget(store)        # kept: its labels go with it
+        return [label.text() for label in page.findChildren(QLabel)]
 
     def test_entry_with_spread_is_shown_after_the_balance(self):
         store = self.store()
@@ -66,7 +67,8 @@ class AppWiringTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.history = CloseHistory(Path(folder.name) / "history.json")
         self.app = NS(close_history=self.history, log=lambda _text: None,
-                      _remember_internal_targets=lambda *_a: None)
+                      _remember_internal_targets=lambda *_a: None,
+                      _close_before_is_over=lambda _name: False)
 
     def test_two_sided_entry_records_its_spread(self):
         from trading_helper.gui import TradingHelperApp as MainWindow

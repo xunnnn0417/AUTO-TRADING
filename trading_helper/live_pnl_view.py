@@ -221,7 +221,10 @@ class LivePnlBar(QWidget):
 
     def set_held(self, held) -> None:
         """The same answer as 交易資訊's 「持倉未確認」 (position_status)."""
-        text = "持倉未確認，請看平台" if held is None else "目前沒有持倉"
+        # Held, and nothing to draw here (only one side filled, no live data
+        # yet): it said 「目前沒有持倉」 right under 「● 持倉中」 (2026-12-26).
+        text = ("持倉未確認，請看平台" if held is None
+                else "持倉中，這裡沒有即時盈虧" if held is True else "目前沒有持倉")
         if text != self.empty_text:
             self.empty_text = text
             self.update()

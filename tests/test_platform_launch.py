@@ -597,15 +597,16 @@ class OpenPlatformsTests(unittest.TestCase):
             self.w._live_pnl_closed({"profile": "甲", "outcome": None, "ticket": 1})
         update.assert_not_called()
 
-    def test_current_profile_update_is_the_normal_update(self):
-        with patch.object(self.w, "_sheet_internal_balance", return_value=None),              patch.object(self.w, "_fill_internal_balance") as fill:
-            seen = []
-            box = self.w.parameter_inputs["internal_balance"]
-            box.returnPressed.connect(lambda: seen.append(self.w._auto_parameter_update))
-            with patch.object(self.w, "update_all_trade_parameters", create=True):
-                self.w._update_balance_after_open(__import__("decimal").Decimal("1000.50"))
-        fill.assert_called_once()
-        self.assertIn(True, seen)
+    def test_current_profile_update_writes_only_the_balance_as_its_own_update(self):
+        seen = []
+        self.w.parameter_inputs["expected_sl_combined"].setText("-7")     # being typed: not written with it
+        with patch.object(self.w, "_sheet_internal_balance", return_value=None), \
+             patch.object(self.w, "_write_trade_parameter_values",
+                          side_effect=lambda values, _label, **_kw: seen.append(
+                              (dict(values), self.w._auto_parameter_update))):
+            self.w._update_balance_after_open(__import__("decimal").Decimal("1000.50"))
+        self.assertEqual(seen, [({"internal_balance": "1000.50"}, True)])  # True: not a hand update
+        self.assertEqual(self.w.parameter_inputs["expected_sl_combined"].text(), "-7")
 
     def test_missing_program_is_reported(self):
         a = {"exe": EXE, "tail": "", "kind": pl.OFFICIAL, "profile_hex": HEX}

@@ -129,7 +129,7 @@ class RetryTests(Base):
         value, error = self.run_call(call)
         self.assertEqual((value, error, call.tries), ("ok", None, 5))    # the old code gave up at 3
         self.assertEqual(self.clock.waits, [0.35, 0.7, 1.05, 1.4])
-        self.assertEqual(self.told, ["Google 試算表暫時沒有回應，自動再試幾秒。"])    # once, in the record
+        self.assertEqual(self.told, ["Google 試算表暫時沒有回應，正在自動重試，請稍等幾秒。"])    # once
 
     def test_a_503_that_stays_is_given_up_within_the_seconds_and_said_plainly(self):
         call = self.always()
@@ -180,7 +180,7 @@ class RetryTests(Base):
         call = Call(self.clock, dropped, fails=5)
         self.assertEqual(self.run_call(call), ("ok", None))
         self.assertEqual(call.tries, 6)
-        self.assertEqual(self.told, ["連不上 Google 試算表，自動再試幾秒。"])
+        self.assertEqual(self.told, ["連不上 Google 試算表，正在自動重試，請稍等幾秒。"])
         for builtin in (ConnectionResetError("Connection reset by peer"), TimeoutError("timed out")):
             with self.subTest(error=type(builtin).__name__):
                 call = Call(self.clock, builtin, fails=4)
@@ -213,7 +213,8 @@ class RetryTests(Base):
                 value, got = self.run_call(call)
                 self.assertIs(got, error)
                 self.assertEqual((call.tries, self.clock.waits, self.told), (1, [], []))
-                self.assertEqual(plain_sheet_error(got), str(error))
+                self.assertEqual(plain_sheet_error(got),
+                                 sheets.NO_EDIT_TEXT if "does not have permission" in str(error) else str(error))
 
     def test_the_windows_own_thread_never_waits_longer_than_it_did(self):
         """A sheet call made on the window's thread freezes the window while it
@@ -388,12 +389,72 @@ class ShownTextTests(Base):
         after opening the platforms, the next-SL card, the 關單時間 note."""
         root = Path(__file__).resolve().parents[1] / "trading_helper"
         gui = (root / "gui.py").read_text(encoding="utf-8")
-        for line in ('+ plain_sheet_error(exc))', 'error=plain_sheet_error(exc)[:300]', 'error=plain_sheet_error(exc)[:200]',
+        # the box and the phone: plain_task_error = plain_sheet_error + the two window errors
+        self.assertIn('    text = plain_sheet_error(exc)\n    for english, plain in (', gui)
+        for line in ('+ plain_task_error(exc))', 'error=plain_sheet_error(exc)[:300]', 'error=plain_sheet_error(exc)[:200]',
                      '沒有寫回（{plain_sheet_error(exc)}）', '進度尺資料無法讀取：{plain_sheet_error(exc)[:180]}',
-                     'reason=plain_sheet_error(exc)', 'self.reader.on_busy = self.log'):
+                     'reason=plain_task_error(exc)', 'self.reader.on_busy = self.signals.sheet_busy.emit'):
             self.assertIn(line, gui, line)
         self.assertIn("plain_sheet_error(exc)[:500]", (root / "close_lifecycle.py").read_text(encoding="utf-8"))
         self.assertIn("plain_sheet_error(exc)[:160]", (root / "close_time_note.py").read_text(encoding="utf-8"))
+
+
+class FlashNoticeTests(unittest.TestCase):
+    """While Google is tried on, the user is told at once - record, 快訊 and
+    phone - so the wait is not taken for a hang (使用者 2026-12-25)."""
+    TEXT = "Google 試算表暫時沒有回應，正在自動重試，請稍等幾秒。"
+
+    @classmethod
+    def setUpClass(cls):
+        import test_compact_followup_controls as fixtures
+        from trading_helper import gui
+        cls.fixtures, cls.gui = fixtures, gui
+        cls.qtapp = fixtures.QApplication.instance() or fixtures.QApplication([])
+
+    def setUp(self):
+        self.fixtures.CompactFollowUpControlsTests.setUp(self)
+        self.addCleanup(lambda: self.fixtures.CompactFollowUpControlsTests.tearDown(self))
+        self.clock = Clock()
+        patcher = patch.object(sheets, "time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_task(self, *calls):
+        def work():
+            for call in calls:
+                try:
+                    self.w.reader._run_gspread(call)
+                except Exception:
+                    pass
+        with patch.object(self.gui, "flash_toast") as toast:
+            in_task(work)
+            self.qtapp.processEvents()          # the task's thread told the window
+        return toast
+
+    def test_a_task_that_waits_for_google_tells_computer_and_phone_once(self):
+        before = int((getattr(self.w, "balance_same_note", None) or {"id": 0})["id"])
+        first, second = Call(self.clock, lambda: google_says(503), fails=3), Call(self.clock, lambda: google_says(503), fails=3)
+        toast = self.run_task(first, second)
+        toast.assert_called_once_with(self.w, self.TEXT, 5000, logged=True, floating=True)
+        note = self.w.balance_same_note                       # the phone shows the same 快訊
+        self.assertEqual((note["id"], note["text"], note["duration"]), (before + 1, self.TEXT, 5000))
+        self.assertEqual(self.w.log_text.toPlainText().count(self.TEXT), 1)
+
+    def test_a_dropped_connection_has_its_own_words(self):
+        dropped = lambda: requests.exceptions.ConnectionError("('Connection aborted.', 'x')")     # noqa: E731
+        toast = self.run_task(Call(self.clock, dropped, fails=4))
+        toast.assert_called_once_with(self.w, "連不上 Google 試算表，正在自動重試，請稍等幾秒。", 5000,
+                                      logged=True, floating=True)
+
+    def test_nothing_is_flashed_when_nothing_is_tried_longer(self):
+        """Answered within the three tries, the quota answer, a text that only
+        holds the digits, another error: as before, no 快訊."""
+        quota = lambda: google_says(429, "Quota exceeded")      # noqa: E731
+        toast = self.run_task(Call(self.clock, lambda: google_says(503), fails=2), Call(self.clock, quota),
+                              Call(self.clock, ValidationError("GID 1250350312 不存在")),
+                              Call(self.clock, google_says(404, "Requested entity was not found.")))
+        toast.assert_not_called()
+        self.assertNotIn("自動重試", self.w.log_text.toPlainText())
 
 
 if __name__ == "__main__":

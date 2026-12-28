@@ -322,7 +322,7 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
         super().showEvent(event)
         self._center_when_owner_hidden()
         if sys.platform == "win32":
-            QTimer.singleShot(0, self._ensure_taskbar_entry)
+            QTimer.singleShot(0, self, self._ensure_taskbar_entry)
 
     def _center_when_owner_hidden(self) -> None:
         """A dialog whose main window is hidden / minimized (e.g. during a
@@ -401,7 +401,7 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange and not self.isMinimized():
-            QTimer.singleShot(0, self._restore_if_minimized_geometry_was_lost)
+            QTimer.singleShot(0, self, self._restore_if_minimized_geometry_was_lost)
 
     def _restore_if_minimized_geometry_was_lost(self) -> None:
         if (

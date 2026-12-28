@@ -42,7 +42,7 @@ class DuplicateDialogTests(unittest.TestCase):
 
     def decision(self, choose_proceed):
         dialog=MagicMock()
-        adjust=object(); proceed=object()
+        adjust=MagicMock(); proceed=MagicMock()     # keys: the program listens to their `clicked`
         dialog.addButton.side_effect=[adjust,proceed]
         dialog.clickedButton.return_value=proceed if choose_proceed else adjust
         with patch("trading_helper.gui.QMessageBox") as m:

@@ -481,7 +481,7 @@ class ProfileStore:
 
     def reorder(self, names: list[str]) -> None:
         profiles = self.data["profiles"]
-        if set(names) != set(profiles):
+        if set(names) != set(profiles) or len(names) != len(profiles):
             return
         self.data["profiles"] = {name: profiles[name] for name in names}
         self.save()

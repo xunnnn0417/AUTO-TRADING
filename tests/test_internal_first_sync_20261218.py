@@ -354,7 +354,7 @@ class AppWiringTests(unittest.TestCase):
             except AutomationError:
                 pass
             # The receipt is shown 450 ms later: do it now.
-            [call.args[1] for call in later.call_args_list if call.args[0] == 450][0]()
+            [call.args[-1] for call in later.call_args_list if call.args[0] == 450][0]()
             notice = self.w._auto_entry_receipt
             if notice is not None:
                 notice.close()

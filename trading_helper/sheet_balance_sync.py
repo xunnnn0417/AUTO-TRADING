@@ -253,7 +253,10 @@ class SheetBalanceSync(QObject):
                 return
             account=a.store.data.get('platforms',{}).get(platform,{}).get('account_number',{}).get('internal')
             if not account and self.sample is None:
-                self.finish('試算表已讀取；請先完成場內帳號綁定，再讀取餘額。')
+                # (「試算表已讀取」 was also said over 「…必須是數字」: the
+                # values of that read were not accepted)
+                self.finish(('試算表已讀取；' if getattr(a,'instruction',None) is not None else '')
+                            +'請先完成場內帳號綁定，再讀取餘額。')
                 return
             if a._manual_cash_today():
                 # 手動模式: the sheet is re-read, the two cash values are not
@@ -390,5 +393,7 @@ class SheetBalanceSync(QObject):
         if message:
             self.app._balance_read_message=message
             self.app._publish_balance_note('phone' if self.source=='phone' else 'main',message)
+            # (the line at the bottom stayed at 「讀取場內…餘額中……」 after it was over)
+            self.app.log(message.replace('\n',' '))
         if self.held:
             QTimer.singleShot(0, self, self.show_held)

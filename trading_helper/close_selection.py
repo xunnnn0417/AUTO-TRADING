@@ -118,6 +118,19 @@ def _window_missing(exc):
     return 'No visible window matched:' in text or '綁定帳號對應 0 個主視窗' in text
 
 
+def nothing_to_read_word(app,name):
+    """What to call a listed 方案 that holds nothing: 「沒持倉」 when a
+    platform of it was read, else why nothing could be read on this computer
+    (it was 「沒持倉」 also with no platform chosen at all)."""
+    try:
+        ui=app.profiles.load_profile(name).get('ui',{})
+        chosen=[ui.get(role+'_platform') for role in ('internal','external')]
+    except Exception:
+        return '沒持倉'
+    if any(platform in ('cTrader','MT5') for platform in chosen):return '沒持倉'
+    return '平台在其他裝置' if '其他裝置' in chosen else '沒選平台'
+
+
 def collect_close_profiles(configs,factory,*,progress=None,cancelled=lambda:False):
     rows=[];unknown=[];read=[]
     # 方案 -> unread 場內/場外, and those of them whose window is not open.
@@ -176,6 +189,13 @@ def begin_selection(app):
     from .gui import QMessageBox
     current=getattr(app,'_close_selection_dialog',None)
     if current is not None and current.isVisible():current.reject();return
+    emergency=getattr(app,'emergency',None)
+    if emergency is not None and not getattr(app,'_active_tasks',0) and emergency.event.is_set():
+        # A stop that is over (兩邊平倉 stopped a moment ago, nothing running
+        # now) made every read of this list fail: 「持倉未確認」, the key grey,
+        # until something else was pressed (2026-12-26). As for any other new
+        # operation it ends here.
+        emergency.reset();app.signals.status.emit('就緒');app.log('已解除緊急停止，重新讀取持倉。')
     box=QMessageBox(app);box.setWindowTitle('兩邊平倉');box.setIcon(QMessageBox.Critical)
     box.setProperty('phoneDialog',True);box.setProperty('closeSelection',True)
     box.setProperty('noticeText','正在讀取各方案持倉，請稍候…')
@@ -198,6 +218,7 @@ def begin_selection(app):
     box.selection_problem=QLabel();box.selection_problem.setWordWrap(True);box.selection_problem.setStyleSheet('color:#c8ad7b;font-size:11px;');box._auxiliary_layout.addWidget(box.selection_problem)
     warning=QLabel('會關閉所選方案綁定帳戶的全部持倉，\n包含同帳戶其他交易，無法復原。')
     warning.setWordWrap(True);warning.setStyleSheet('color:#ff909b;font-size:12px;');box._auxiliary_layout.addWidget(warning)
+    box.selection_warning=warning
     cancel=box.addButton('取消',QMessageBox.RejectRole);box.setDefaultButton(cancel)
     box.execute_button=box.addButton('立即平倉',QMessageBox.AcceptRole);box.execute_button.setProperty('danger',True);box.execute_button.setEnabled(False)
     box.execute_button.setStyleSheet('QPushButton{background:#8f2f3f;border:1px solid #c25466;color:white;}QPushButton:disabled{background:#29242c;border-color:#443644;color:#786d7c;}')
@@ -334,7 +355,7 @@ def apply_selection(app,payload):
         cell=box._close_empty_cells.pop(name);layout.removeWidget(cell);cell.deleteLater()
     for name in empty:
         if name in box._close_empty_cells:continue
-        cell=QLabel(f'{name}　<span style="color:#6f6a7a">沒持倉</span>');cell.setTextFormat(Qt.RichText)
+        cell=QLabel(f'{name}　<span style="color:#6f6a7a">{nothing_to_read_word(app,name)}</span>');cell.setTextFormat(Qt.RichText)
         cell.setStyleSheet('color:#8d879b;background:#141219;border:1px solid #2a2631;border-radius:6px;padding:7px 12px;')
         box._close_empty_cells[name]=cell;layout.insertWidget(layout.count()-1,cell)
     # Pre-tick only when exactly one 方案 can be closed (never several).
@@ -352,6 +373,8 @@ def apply_selection(app,payload):
         problem='目前沒有已確認的持倉方案。' if not box._close_rows else '僅列出有持倉的方案；同帳戶的其他交易也會一併平倉。'
     set_waiting_label(box.selection_problem,problem)
     box.select_all.setEnabled(any(row['enabled'] for row in box._close_rows))
+    # Nothing that can be closed: no 「無法復原」 warning over an empty list.
+    box.selection_warning.setVisible(not box._close_ready or any(row['enabled'] for row in box._close_rows))
     update_selection(box);box.adjustSize()
     if getattr(box,'_side_panel',None) is not None:
         from .gui import place_beside_side_panel

@@ -265,7 +265,11 @@ class ReceiptWorkflowSignalTests(unittest.TestCase):
             self.run_gui_entry(sync=True)
         self.assertFalse(any(x[0]=="submit" for x in self.port.events))
         result=self.signal.emit.call_args.args[0]
-        self.assertIn("尚未確認進場",result["message"])
+        # Stopped at the checks: said as nothing sent (it was 「尚未確認進場…
+        # 請核對兩邊目前持倉」 for an entry that never reached a send key).
+        self.assertEqual(result["title"],"沒有進場")
+        self.assertIn("這次沒有送出任何訂單",result["message"])
+        self.assertNotIn("已確認進場",result["message"])
         self.assertFalse(result["success"])
         self.assertNotIn("incident_action_request",result)
 
@@ -302,7 +306,7 @@ class ReceiptWindowTests(unittest.TestCase):
         with patch("trading_helper.gui.QTimer.singleShot") as q:
             TradingHelperApp._queue_auto_entry_result(fake,payload)
             self.assertEqual(q.call_args.args[0],450)
-            self.assertTrue(callable(q.call_args.args[1]))
+            self.assertTrue(callable(q.call_args.args[-1]))
 
     def test_internal_close_receipt_offers_reentry_with_exam_rule_reminder(self):
         fake=SimpleNamespace(

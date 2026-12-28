@@ -45,6 +45,9 @@ LIST_TEXT = '#eae4f2'      # names in an open list
 class HoverStageCombo(QComboBox):
     # 方案 lists set this: the open list leaves out the one already chosen.
     hide_current_in_list = False
+    # Where a name too long for the box is cut. 方案 names are cut in the
+    # middle: what tells two of them apart (考試／實戰) is at the end.
+    cut_at = Qt.ElideRight
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -98,7 +101,7 @@ class HoverStageCombo(QComboBox):
         pointer_inside = self.rect().contains(self.mapFromGlobal(QCursor.pos()))
         active = pointer_inside or self.view().isVisible()
         text = self.currentText() if self.currentIndex() >= 0 else self.placeholderText()
-        text = self.fontMetrics().elidedText(text, Qt.ElideRight, self.width()-23)
+        text = self.fontMetrics().elidedText(text, self.cut_at, self.width()-23)
         width = self.fontMetrics().horizontalAdvance(text)
         if active and self.isEnabled():
             # Up to the arrow only: no empty strip to its right.
@@ -209,6 +212,7 @@ class LiveProfileCombo(HoverStageCombo):
 
     # Side panel: a 方案's small-window icon in the open list was pressed.
     smallWindowToggled = Signal(str)
+    cut_at = Qt.ElideMiddle
 
     def __init__(self, parent=None):
         self.offers_small_window = False   # set first: the list's event filter asks
@@ -325,14 +329,13 @@ class LiveProfileCombo(HoverStageCombo):
         super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event):
-        if not self.locked:
-            super().wheelEvent(event)
+        event.ignore()      # as gui.ChevronCombo: a closed list is not changed by the wheel
 
     def paintEvent(self, event):
         if not self.locked:
             return super().paintEvent(event)
         painter = QPainter(self)
-        text = self.fontMetrics().elidedText(self.currentText(), Qt.ElideRight, self.width() - 8)
+        text = self.fontMetrics().elidedText(self.currentText(), self.cut_at, self.width() - 8)
         painter.setPen(QColor('#b8a8d5'))
         painter.drawText(QRectF(4, 0, self.width() - 4, self.height()), Qt.AlignVCenter | Qt.AlignLeft, text)
 

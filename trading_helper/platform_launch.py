@@ -76,6 +76,30 @@ def info_from_process(exe: str, cmd: str, platform: str) -> dict[str, Any]:
             "profile_hex": profile_hex, "brand": brand}
 
 
+def program_name(pid: int) -> str:
+    """File name of a running program in lower case, e.g. 「terminal64.exe」
+    ("" = it cannot be told; nothing is decided from that). Read only."""
+    if not pid:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))     # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(520)
+            buffer = ctypes.create_unicode_buffer(520)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+                return ""
+            return os.path.basename(buffer.value).lower()
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
 def launch_info_for_pid(pid: int, platform: str) -> dict[str, Any] | None:
     """How the process behind a bound window was started (None if unknown)."""
     if not pid:

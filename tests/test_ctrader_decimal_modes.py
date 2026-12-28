@@ -134,7 +134,7 @@ class SettingsAndDialogTests(unittest.TestCase):
         self.parent=QMainWindow()
         self.parent.store=SimpleNamespace(data=deepcopy(DEFAULT_CONFIG))
         self.parent.store.data["sheet"]["spreadsheet_url"]="https://docs.google.com/a"
-        self.parent.profiles=SimpleNamespace(active_name="Alpha")
+        self.parent.profiles=SimpleNamespace(active_name="Alpha", names=lambda: ["Alpha"])
         self.parent.save_config=MagicMock()
         self.parent.log=MagicMock()
     def tearDown(self):
@@ -156,7 +156,7 @@ class SettingsAndDialogTests(unittest.TestCase):
         set_ctrader_mode_for_profile(self.parent.store.data,"Alpha","gooey")
         dialog=SettingsDialog(self.parent)
         self.assertEqual(dialog.ctrader_mode_combo.currentData(),"gooey")
-        dialog.sheet_fields["spreadsheet_url"].setText("https://docs.google.com/b")
+        dialog.sheet_fields["spreadsheet_url"].setText("https://docs.google.com/spreadsheets/d/b/edit")
         dialog.save()
         self.assertEqual(ctrader_mode_for_profile(self.parent.store.data,"Alpha"),"native")
         dialog.close()

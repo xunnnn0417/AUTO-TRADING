@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from trading_helper.auto_entry import AutoEntryJournal, AutoEntryWorkflow, RecoveryRequired
 from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.gui import TradingHelperApp
-from trading_helper.test_mode import effective_test_symbol, test_symbol_scope
+from trading_helper.test_mode import effective_test_symbol, test_symbol_scope as symbol_scope  # (a "test_" name is collected by pytest)
 from trading_helper.windows import AutomationError
 from test_auto_entry_state_machine import instruction
 from test_single_leg_test_mode import SingleLegFakePort, side_position, CloseBrokerPort
@@ -114,7 +114,7 @@ class ReentryPreparationTests(unittest.TestCase):
     def test_production_preparation_reuses_ordinary_fill_and_sets_instrument(self):
         automation=SimpleNamespace(fill=MagicMock())
         port=DemoUiBrokerPort(automation,lambda _message:None)
-        with test_symbol_scope("ETHUSD"):
+        with symbol_scope("ETHUSD"):
             port.prepare_reentry("MT5","external",instruction())
             self.assertEqual(port._expected_symbol,"ETHUSD")
         automation.fill.assert_called_once_with("MT5","external",instruction())

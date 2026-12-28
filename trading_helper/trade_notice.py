@@ -22,7 +22,8 @@ def result_presentation(card):
         return dict(kind='tp',label=side+'止盈 · 已結束',color=GAIN,background='#173626')
     if kind == 'sl':
         return dict(kind='sl',label=side+'止損 · 已結束',color=LOSS,background='#3a1d24')
-    return dict(kind='neutral',label=side+'已平倉 · 原因待確認',color='#d8d2e6',background='#2b2735')
+    label = side+'手動平倉' if card.get('closed_by_hand') else side+'已平倉 · 原因待確認'
+    return dict(kind='neutral',label=label,color='#d8d2e6',background='#2b2735')
 
 
 def balance_text(card):

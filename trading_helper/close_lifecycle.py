@@ -6,6 +6,19 @@ from types import SimpleNamespace
 from PySide6.QtCore import QTimer
 
 
+def entered_again_after(app, name, card) -> bool:
+    """方案 `name` got a new entry after `card` - the end of its trade before -
+    was made: what ends from then on is the new trade, not that one."""
+    stamp = vars(app).get('_entered_at', {}).get(name) if hasattr(app, '__dict__') else None
+    if not isinstance(stamp, (int, float)) or not card:
+        return False
+    try:
+        made = float(card.get('observed_at') or 0)
+    except (TypeError, ValueError):
+        return False
+    return time.time() - (time.monotonic() - stamp) > made
+
+
 class CloseLifecycleMixin:
     def _auto_adjust_on(self):
         """自動調 SL: the checkbox on the GUI thread; its plain copy on others."""
@@ -102,9 +115,10 @@ class CloseLifecycleMixin:
     def _next_sl_done(self,result):
         job=result['job'];card=job['card'];name=card['profile']
         jobs=self.__dict__.get('_next_sl_jobs',{})
-        if jobs.get(name) is not job:return
+        key=next((k for k,value in jobs.items() if value is job),None)
+        if key is None:return
         valid=self._valid_next_sl_job(job)
-        jobs.pop(name,None)
+        jobs.pop(key)       # by the job, not by the name of now: one left there greys every key
         if not valid or result['kind']=='cancelled':
             card['next_sl_status']='cancelled'
         else:
@@ -203,8 +217,12 @@ class CloseLifecycleMixin:
             captured=getattr(self,'_close_both_target_roles',{})
             ticket=next((t for (n,t),r in captured.items() if n==name and r==side),None)
             previous=self._close_followup_card(name)
+            # (within 30 s it is the same close pressed again - unless the 方案
+            # was entered again in between: that close then got the time and
+            # the 本筆盈虧 of the trade before, 2026-12-26)
             if previous and ((ticket and str(previous.get('ticket'))==str(ticket)) or
-                             time.time()-previous.get('observed_at',0)<30):
+                             (time.time()-previous.get('observed_at',0)<30
+                              and not entered_again_after(self,name,previous))):
                 card=previous
             else:
                 history=getattr(self,'close_history',None)
@@ -219,6 +237,12 @@ class CloseLifecycleMixin:
             self._take_pending_close_pnl(name,card)
             if roles.get('internal') in ('closed','empty'):
                 card.setdefault('internal_closed_confirmed_at',time.time())
+                # This press closed 場內 (or found nothing there): what an
+                # earlier look said about it is over. (場外 closed by 止盈,
+                # 場內 closed by this press: every message and the record
+                # still ended with 「場內平倉尚待確認 · 仍有持倉」.)
+                card.pop('closure_note',None)
+                card['internal_close_state']='closed'
             elif self._profile_config(name).get('ui',{}).get('internal_platform') in ('cTrader','MT5'):
                 card.setdefault('closure_note','場內平倉尚待確認')
             self.__dict__.setdefault('_close_followups',{})[name]=card

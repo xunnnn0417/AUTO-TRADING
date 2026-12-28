@@ -94,11 +94,42 @@ class WrongProductError(AutomationError):
     """The platform shows another product: LAB can switch it, then check again."""
 
 
+def auto_entry_points_needed(platform, direction, needs_modify) -> list:
+    """The calibration an automatic entry needs on one side. One list for the
+    check before Send and for the page, which says so before a form is
+    touched (it used to be found only after both forms were filled)."""
+    required=[
+        "lot_input","sl_input","tp_input",
+        ("order_submit_buy" if direction=="BUY"
+         else "order_submit_sell")
+        if "MT5" in platform.upper() else "order_submit_button",
+    ]
+    if needs_modify:
+        required.extend((
+            "position_order_row","position_sl_input",
+            "position_tp_input","position_modify_confirm",
+        ))
+    return required
+
+
+def calibration_point_usable(point) -> bool:
+    """A saved calibration point with every number it needs."""
+    return bool(point) and isinstance(point,dict) and all(
+        isinstance(point.get(k),(int,float)) and
+        point[k]>=0
+        for k in ("x_px","y_px","window_width","window_height")
+    ) and bool(point["window_width"]) and bool(point["window_height"])
+
+
 class DemoUiBrokerPort:
     def __init__(self, automation, log, *, draw_internal=False):
         self.automation=automation
         self.log=log
         self.draw_internal=draw_internal
+        # How many times a send key was about to be pressed, counted BEFORE
+        # the press (submit_once). An entry that stops with this number
+        # unchanged pressed no send key at all; auto_entry reads it.
+        self.click_attempts=0
         # A position ticket is assigned its role only after the matching
         # new position has been confirmed. Never infer role from the
         # same broker window's possibly shared title binding.
@@ -1285,17 +1316,7 @@ class DemoUiBrokerPort:
         ):
             profile=self.automation.config["platforms"][platform]
             points=profile.get("points",{})
-            required=[
-                "lot_input","sl_input","tp_input",
-                ("order_submit_buy" if direction=="BUY"
-                 else "order_submit_sell")
-                if "MT5" in platform.upper() else "order_submit_button",
-            ]
-            if needs_modify:
-                required.extend((
-                    "position_order_row","position_sl_input",
-                    "position_tp_input","position_modify_confirm",
-                ))
+            required=auto_entry_points_needed(platform,direction,needs_modify)
             missing=[]
             malformed=[]
             for key in required:
@@ -1303,11 +1324,7 @@ class DemoUiBrokerPort:
                 if not point:
                     missing.append(key)
                     continue
-                if not isinstance(point,dict) or not all(
-                    isinstance(point.get(k),(int,float)) and
-                    point[k]>=0
-                    for k in ("x_px","y_px","window_width","window_height")
-                ) or not point["window_width"] or not point["window_height"]:
+                if not calibration_point_usable(point):
                     malformed.append(key)
             if missing or malformed:
                 raise AutomationError(
@@ -1617,6 +1634,8 @@ class DemoUiBrokerPort:
             # for zero (ESC / right-click / phone stop still cancel).
             before_click()
             self.automation.emergency.guard()
+        # Counted before anything that leads to the press (see __init__).
+        self.click_attempts=getattr(self,"click_attempts",0)+1
         # 開始進場: from this click to the end the user can no longer stop it.
         # Something over the button: the first order (nothing sent yet) and one
         # with a time limit are given up soon; the second one waits longer,
