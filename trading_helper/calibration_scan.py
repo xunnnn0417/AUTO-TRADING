@@ -64,6 +64,11 @@ class Control:
     visible: bool = True
     ancestors: tuple[str, ...] = ()
 
+ORDER_KEYS_NOT_SEEN = (
+    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；MT5 下單視窗左邊要選「市場執行」，"
+    "兩個鍵要看得到而且不是灰色，再尋找一次"
+)
+
 @dataclass(frozen=True)
 class Candidate:
     key: str
@@ -573,7 +578,7 @@ def match_all(
                 result.candidates[key] = suggested[key]
                 result.reasons.pop(key, None)
             else:
-                result.reasons[key] = "未找到唯一的市價 Buy/Sell 送單按鈕；需先自行開啟 MT5 下單視窗"
+                result.reasons[key] = ORDER_KEYS_NOT_SEEN
     if "position_modify_confirm" in dict(inventory):
         result.candidates.pop("position_modify_confirm", None)
         match = _modify_confirmation_suggestion(controls)
@@ -711,7 +716,7 @@ def inspect_all_targets(
             and re.search(r"order|訂單|订单|下單", str(win.window_text()), re.I)):
         try:
             from PIL import ImageGrab
-            from .mt5_visual_scan import detect_order_dialog_regions
+            from .mt5_visual_scan import describe_order_dialog, detect_order_dialog_regions
             # Window-only grab: Pillow may capture just CLIENT contents.
             # Determine the real origin of those pixels; do NOT incorrectly
             # add the UIA whole-window top (includes title bar).
@@ -744,6 +749,10 @@ def inspect_all_targets(
                     )
                     report.candidates[key] = candidate
                     report.reasons.pop(key, None)
+                if not candidates:
+                    seen = describe_order_dialog(screenshot)
+                    for key in missed:
+                        report.reasons[key] = f"{ORDER_KEYS_NOT_SEEN}（{seen}）"
                 # A LOW-CONFIDENCE visual match is still a valid PREVIEW
                 # candidate, not a scan failure. Keep the caution in each
                 # candidate's evidence (and checkbox label), NOT in warnings:
