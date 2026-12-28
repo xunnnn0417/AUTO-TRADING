@@ -18869,7 +18869,10 @@ class SettingsDialog(ThemedDialog):
         )
         credential.setObjectName("serviceAccountJsonPath")
         credential.setPlaceholderText("把 JSON 金鑰檔拖到這裡，或按「選擇檔案」")
-        credential.setAcceptDrops(False)       # the window takes the file: the box wrote 「file:///…」
+        # The window takes the file, wherever it is let go: a text box in the
+        # way wrote 「file:///…」 into itself, a read-only one refused it.
+        for box in (credential, url, self.credential_email):
+            box.setAcceptDrops(False)
         self.setAcceptDrops(True)
         self.sheet_fields["service_account_file"] = credential
         account_path_row.addWidget(credential, 1)

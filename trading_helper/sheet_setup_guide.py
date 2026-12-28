@@ -160,6 +160,8 @@ class SheetSetupGuide(ThemedDialog):
         self.setStyleSheet(STYLE)
         self.install_chrome(show_minimize=True)
         self.resize(430, 400)
+        for text_box in (self.email, self.url):
+            text_box.setAcceptDrops(False)          # the window takes the file
         self.setAcceptDrops(True)
         self._look = QTimer(self)       # the download of step 4 shows up by itself
         self._look.setInterval(2000)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 from trading_helper import gui, sheet_setup_guide as guide_module
 from trading_helper.sheet_setup_guide import KEY_STEP, SHARE_STEP, STEPS, URL_STEP, SheetSetupGuide, newest_key
 
@@ -144,6 +144,14 @@ class KeyFileTests(GuideCase):
             self.assertFalse(self.drop(window, one, two))
             self.assertFalse(self.drop(window, self.folder))
         self.assertEqual(self.field(), "")
+
+    def test_no_box_in_the_way_takes_the_file_instead(self):
+        # Windows gives a drop to the innermost widget that takes drops.
+        guide = self.guide()
+        for window, part in ((guide, guide), (self.settings, self.settings.settings_tabs.widget(0))):
+            self.assertTrue(window.acceptDrops())
+            self.assertEqual([child.objectName() or type(child).__name__
+                              for child in part.findChildren(QWidget) if child.acceptDrops()], [])
 
     def test_the_key_just_downloaded_is_found(self):
         old, new = self.key("old.json"), self.key("new.json")
