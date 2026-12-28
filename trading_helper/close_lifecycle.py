@@ -224,7 +224,7 @@ class CloseLifecycleMixin:
             seen={}
             for (n,t),r in captured.items():
                 if n==name:seen.setdefault(r,[]).append(str(t))
-            left=history.row_ended_by_press(name,closed,seen) if history is not None else None
+            left=history.row_ended_by_press(name,roles,seen) if history is not None else None
             before=tuple((previous or {}).get('manual_closed_sides') or ()) if left is not None else ()
             if left is not None and (previous is None or previous.get('close_id')!=left['id']):
                 previous=dict(left,close_id=left['id'],profile=name,ticket=left.get('ticket') or 'manual-'+str(time.time_ns()),

@@ -149,12 +149,15 @@ class CloseHistory:
             return None
         return dict(newest)
 
-    def row_ended_by_press(self, profile, closed, tickets):
-        """The row whose side left open is closed by this press. ``closed``:
-        the sides it closed, ``tickets``: the position numbers it saw there,
-        {role: [...]}. The number decides. Without one (cTrader) only when the
-        press closed nothing that row had closed already: else it is another
-        trade (it was written over the one before, 2026-12-28)."""
+    def row_ended_by_press(self, profile, sides, tickets):
+        """The row whose side left open is closed by this press. ``sides``:
+        what it found, {role: closed / empty / review}; ``tickets``: the
+        position numbers it saw, {role: [...]}. The number decides. Without
+        one (cTrader) only when nothing was open where that row had closed
+        already, and no number is another one: else it is another trade (it
+        was written over the one before, 2026-12-28)."""
+        closed = [role for role, status in sides.items() if status == 'closed']
+        found = {role for role, status in sides.items() if status != 'empty'}
         for role in closed:
             for ticket in filter(None, tickets.get(role) or ()):
                 row = self.left_row(profile, role, ticket)
@@ -162,8 +165,10 @@ class CloseHistory:
                     return row
         for role in closed:
             row = self.left_row(profile, role)
-            if (row is not None and set(closed) <= set(row['left_open'])
-                    and not (row['left_open'][role] and tickets.get(role))):
+            if row is None or not found <= set(row['left_open']):
+                continue
+            known = {**(row.get('tickets') or {}), **{r: t for r, t in row['left_open'].items() if t}}
+            if all(ticket == known[r] for r in known if known[r] for ticket in tickets.get(r) or ()):
                 return row
         return None
 

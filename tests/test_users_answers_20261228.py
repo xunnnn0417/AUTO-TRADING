@@ -485,27 +485,32 @@ class OnePushForOneSideTests(AfterCloseCase):
         for card in self.w._close_followups.values():
             card["observed_at"] -= 18000
         name = self.w.profiles.active_name
-        self.w._close_both_target_roles = {(name, "9100001"): "internal"}
-        self.result("場內 MT5：已平倉，並確認無剩餘持倉。\n場外 cTrader：已平倉，並確認無剩餘持倉。", half="")
-        rows = self.w.close_history.rows()
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(self.w.close_history.row(first["id"]), first)      # untouched
+        for made, inner in enumerate(("已執行，結果待確認（仍有持倉）。", "已平倉，並確認無剩餘持倉。"), 2):
+            self.w._close_both_target_roles = {(name, "9100001"): "internal"}
+            self.result(f"場內 MT5：{inner}\n場外 cTrader：已平倉，並確認無剩餘持倉。", half="")
+            self.assertEqual(len(self.w.close_history.rows()), made)
+            self.assertEqual(self.w.close_history.row(first["id"]), first)      # untouched
+            self.w._close_followups.clear()
 
     def test_the_position_number_decides_whose_press_it_is(self):
-        name, closed = self.w.profiles.active_name, ["internal", "external"]
+        name = self.w.profiles.active_name
+        outer, closed = {"internal": "empty", "external": "closed"}, {"internal": "closed", "external": "closed"}
         self.enter()
         self.result(self.LEFT)
         row, history = self.w.close_history.rows()[0], self.w.close_history
         find = lambda sides, **seen: (history.row_ended_by_press(name, sides, seen) or {}).get("id")
-        self.assertEqual(find(["external"], external=[self.outside]), row["id"])
+        self.assertEqual(find(outer, external=[self.outside]), row["id"])
         self.assertEqual(find(closed, internal=["555"], external=["556", self.outside]), row["id"])   # his own went along
-        self.assertIsNone(find(["external"], external=["777"]))
+        self.assertIsNone(find(outer, external=["777"]))
         self.assertIsNone(find(closed, external=["777"]))
         self.assertIsNone(find(closed))
-        self.assertEqual(find(["external"]), row["id"])                     # nobody knows the number
+        self.assertEqual(find(outer), row["id"])                            # nobody knows the number
+        self.assertEqual(find(outer, internal=[self.outside.replace("mt5", "in")]), row["id"])   # its own, seen late
+        self.assertIsNone(find(outer, internal=["9100001"]))                # a new trade's 場內 is open
+        self.assertIsNone(find({"internal": "review", "external": "closed"}))
         history.upsert(dict(close_id="later", profile=name, outcome="closed"))
-        self.assertIsNone(find(["external"]))
-        self.assertEqual(find(["external"], external=[self.outside]), row["id"])
+        self.assertIsNone(find(outer))
+        self.assertEqual(find(outer, external=[self.outside]), row["id"])
 
     def test_the_next_trade_reads_the_balance_itself(self):
         left = "場內 MT5：已執行，結果待確認（仍有持倉）。\n場外 cTrader：已平倉，並確認無剩餘持倉。"
