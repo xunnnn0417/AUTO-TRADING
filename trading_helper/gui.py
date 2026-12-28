@@ -2004,6 +2004,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.reader.on_busy = self.signals.sheet_busy.emit
         self.signals.remote_task_result.connect(self._other_device_sync_finished)
         self.signals.remote_task_result.connect(self._manual_sync_finished)
+        self.signals.remote_task_result.connect(self._close_task_over)
         self._build_operation_hint()
         self._dock_top()
         QApplication.instance().installEventFilter(self)
@@ -5493,10 +5494,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _note_sides_left_open(self, text) -> None:
         """A close press is over: which side did it leave open, and which
-        position is that - its end is told when MT5 reports it."""
+        position is that - its end is told when MT5 reports it. Kept on the
+        交易紀錄 row: LAB restarted, the 方案 renamed or the day changed, it
+        was forgotten and made a second row (2026-12-28)."""
         from .close_both import close_result_status
-        self._close_press_at = None
-        left, sides = self.__dict__.setdefault("_close_left_open", {}), {}
+        sides = {}
         for line in text.splitlines():
             if line.strip():
                 name = line.rsplit("｜", 1)[0] if "｜" in line else self.profiles.active_name
@@ -5505,51 +5507,163 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         history = getattr(self, "close_history", None)
         for name, found in sides.items():
             open_ones = [role for role, status in found.items() if status == "review"]
-            if open_ones and "closed" not in found.values() and name in left:
-                continue            # tried again, still open: what is waited for stays the same
-            left.pop(name, None)
             card = self._close_followup_card(name)
             if not open_ones or "closed" not in found.values() or card is None or history is None:
-                continue
+                continue            # (tried again, still open: what is waited for stays the same)
             tickets = self._entry_tickets(name, card.get("close_id"))
-            left[name] = dict(close_id=card.get("close_id"),
-                              roles={role: str(tickets.get(role) or "") for role in open_ones})
+            card["left_open"] = {role: str(tickets.get(role) or "") for role in open_ones}
+            self._record_close_card(card)
+        self._close_press_over()
+
+    def _close_press_over(self) -> None:
+        """The press has told its result, or was stopped (ESC) before it did:
+        what MT5 reported meanwhile and that press did not close is told now."""
+        self._close_press_at = None
+        waiting, self._left_closed_meanwhile = getattr(self, "_left_closed_meanwhile", []), []
+        for name, info in waiting:
+            if self._left_open_row(name, info)[1] is not None:
+                self._live_pnl_closed(info)
+
+    def _close_task_over(self, result) -> None:
+        if (result or {}).get("name") == "兩邊平倉":
+            self._close_press_over()
+
+    def _left_open_row(self, name, info) -> tuple:
+        history, ticket = getattr(self, "close_history", None), str((info or {}).get("ticket") or "")
+        if history is not None and ticket:
+            for role in ("internal", "external"):
+                row = history.left_row(name, role, ticket)
+                if row is not None:
+                    return role, row
+        return "", None
 
     def _left_side_closed(self, name, info) -> str:
-        """The side an earlier close press left open is closed now ("" = this
-        is another position): told here for 場外, by the caller for 場內."""
-        left = self.__dict__.get("_close_left_open", {}).get(name)
-        ticket = str((info or {}).get("ticket") or "")
-        role = next((role for role, known in (left or {}).get("roles", {}).items() if known and known == ticket), "")
-        if not role:
+        """The side an earlier close press left open is closed now: its money,
+        its notice and (場內) the balance, on the row of that trade.
+        "" = this is another position."""
+        role, row = self._left_open_row(name, info)
+        if row is None:
             return ""
-        self._close_left_open.pop(name, None)
         if time.monotonic() - (getattr(self, "_close_press_at", None) or -1e9) < 180:
-            return ""           # pressed again just now: that press tells its own result
-        if role == "external":
-            card, pnl = self._close_followup_card(name), (info.get("pnl") or {}).get(role)
-            if card is not None and card.get("close_id") == left["close_id"] and pnl:
-                from .trade_pnl import apply_event
-                apply_event(card, {role: pnl})
-                self._record_close_card(card)
-                self._refresh_after_close_card()
-            self._say_left_side_closed(name, role)
+            # Being closed by LAB right now: that press tells its own result
+            # (its money is kept for it), or it is told when the press is over.
+            self.__dict__.setdefault("_left_closed_meanwhile", []).append((name, info))
+            if info.get("pnl"):
+                self.__dict__.setdefault("_pending_close_pnl", {})[name] = (
+                    time.time(), str(info.get("ticket")), {role: info["pnl"].get(role)})
+            return "pressed"
+        card = self._card_of_row(name, row)
+        self._left_side_ends(card, row, (role,), {role: (info.get("pnl") or {}).get(role)})
+        self._record_close_card(card)
+        self._left_side_answered(name, role, card)
+        self._refresh_after_close_card()
+        read = role == "internal" and self._left_balance_missing(name, card)
+        if read:
+            card["left_closed"] = role                  # the balance notice speaks of it
+        self._say_left_side_closed(name, role, card, wait=read)
+        if read:
+            self._read_left_balance(name, card)
         return role
 
-    def _say_left_side_closed(self, name, role) -> None:
+    def _card_of_row(self, name, row) -> dict:
+        """The close card of that 交易紀錄 row. Gone (LAB restarted, the day
+        changed): made again from the row, for its balance; not shown."""
+        card = self._close_followup_card(name)
+        if card is not None and card.get("close_id") == row["id"]:
+            return card
+        card = dict(row, close_id=row["id"], profile=name, manual_operation=True,
+                    observed_at=row.get("closed_at") or time.time(),
+                    ticket=row.get("ticket") or "manual-" + str(time.time_ns()),
+                    balance_recovery_pending=not row.get("balance"))
+        history = self.close_history
+        if not any(r.get("profile") == name and (r.get("recorded_at") or 0) > (row.get("recorded_at") or 0)
+                   for r in history.rows()):
+            try:
+                card["followup_context"] = self._close_followup_context(name)
+                self.__dict__.setdefault("_close_followups", {})[name] = card
+            except Exception:
+                pass            # a 方案 that is gone: only the row
+        return card
+
+    def _left_side_answered(self, name, role, card) -> None:
+        """「只平到一邊…仍有持倉」 asked to look at this side: it goes once
+        nothing it asked about is open, and what follows is told on its own."""
+        batch = self.__dict__.get("_close_result_batch") or {}
+        if card.get("close_id") not in batch.get("ids", ()):
+            return
+        batch["ids"].discard(card["close_id"])
+        batch.get("still_open", set()).discard((name, role))
+        box = batch.get("box")
+        others = set(batch.get("profiles", ())) - {name}        # still reading their balance: told in it
+        if (not batch.get("still_open") and others <= set(batch.get("updates", ()))
+                and box is not None and shiboken6.isValid(box)):
+            box.done(0)
+
+    def _left_balance_missing(self, name, card) -> bool:
+        """Is the balance of that close still to be read and written?"""
+        if (self._close_followup_card(name) is not card or self.close_history.open_entry(name)
+                or name not in self.profiles.names() or is_test_profile(name)):
+            return False            # (entered again since: that trade's close reads it)
+        if card.get("balance") or (card.get("balance_verified") and not card.get("balance_recovery_pending")):
+            return False            # read just before MT5 told of the close
+        internal = (self.internal_platform.currentText() if name == self.profiles.active_name
+                    else self._profile_config(name).get("ui", {}).get("internal_platform"))
+        return internal in ("cTrader", "MT5")
+
+    def _read_left_balance(self, name, card) -> None:
+        self.__dict__.get("_close_balance_watches", {}).pop(name, None)     # this read takes its place
+        if ((getattr(self, "_deferred_close_balance", None) or (None,))[0] is card
+                or (name == self.profiles.active_name and self._close_followup_mine())
+                or time.monotonic() < self.__dict__.get("_close_bg_running", {}).get(name, 0)):
+            return                  # being read right now
+        if name == self.profiles.active_name:
+            self._after_close_outcome = "closed"
+            self._after_close_update("場內也平掉了")
+        else:
+            self._after_close_background(name, "closed")
+
+    @staticmethod
+    def _left_side_ends(card, row, roles, pnl=None) -> None:
+        """The sides an earlier press left open are closed: same row, same card."""
+        from .trade_pnl import apply_event
+        card["left_open"] = {role: ticket for role, ticket in (row.get("left_open") or {}).items() if role not in roles}
+        apply_event(card, pnl)
+        if "internal" in roles:
+            card.setdefault("internal_closed_confirmed_at", time.time())
+            card["internal_close_state"] = "closed"
+            if str(card.get("closure_note", "")).startswith("場內平倉尚待確認"):
+                card.pop("closure_note")
+
+    def _say_left_side_closed(self, name, role, card, wait=False) -> None:
+        """One notice (wait: together with the balance that is read now)."""
         from .live_pnl_view import closed_clock
+        from .trade_pnl import notice_line
         side = "場內" if role == "internal" else "場外"
-        body = f"{name}｜{side}已平倉 · {closed_clock({'observed_at': time.time()})}"
-        self._push_trade_message(f"{side}也平掉了", body, ttl=3600)
-        self._flash_with_phone(f"{side}也平掉了\n{body}", 5000, floating=True)
+        title = f"{side}也平掉了"
+        body = "\n".join(part for part in (f"{name}｜{side}已平倉 · {closed_clock({'observed_at': time.time()})}",
+                                           notice_line(card)) if part)
+        self._send_held_close(name)
+        if wait:
+            item = self.__dict__.setdefault("_held_closes", {})[name] = (card.get("close_id"), title, body)
+            QTimer.singleShot(self.CLOSE_PUSH_WAIT_MS, self, lambda: self._send_held_close(name, item))
+        else:
+            self._push_trade_message(title, body, ttl=3600)
+        if not getattr(self, "_active_tasks", 0):       # never over a platform LAB is working in
+            self._flash_with_phone(f"{title}\n{body}", 5000, floating=True)
 
     def _keep_close_pnl(self, name, info) -> None:
         """本筆盈虧 read from MT5 for a close the helper made: onto that 方案's
         manual close card now, or kept until the close result makes it."""
         card = self._close_followup_card(name)
         ticket = str(info.get("ticket"))
+        history = getattr(self, "close_history", None)
+        row_id = None if history is None or history.open_entry(name) else (card or {}).get("close_id") or "-"
+        exact = [role for role, item in info["pnl"].items() if item and not item[1]]
+        known = str(self._entry_tickets(name, row_id).get(exact[0]) or "") if len(exact) == 1 else ""
+        if known and known != ticket:
+            return                  # another order of the same account: not this trade's money
         if (card is not None and card.get("manual_operation")
-                and (str(card.get("ticket")) == ticket or str(card.get("ticket", "")).startswith("manual-"))
+                and ((known and row_id) or str(card.get("ticket")) == ticket or str(card.get("ticket", "")).startswith("manual-"))
                 and time.time() - card.get("observed_at", 0) < self.CLOSE_PNL_KEEP_SECONDS
                 and not entered_again_after(self, name, card)):      # (the next trade's money is not that card's)
             from .trade_pnl import apply_event
@@ -5564,7 +5678,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         kept = self.__dict__.get("_pending_close_pnl", {}).pop(name, None)
         if not kept or time.time() - kept[0] >= self.CLOSE_PNL_KEEP_SECONDS:
             return
-        if str(card.get("ticket")) not in (kept[1],) and not str(card.get("ticket", "")).startswith("manual-"):
+        if (str(card.get("ticket")) != kept[1] and not str(card.get("ticket", "")).startswith("manual-")
+                and kept[1] not in self._entry_tickets(name, card.get("close_id")).values()):
             return
         from .trade_pnl import apply_event
         apply_event(card, kept[2])
@@ -5598,8 +5713,19 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         and (profiles is None or name in profiles)
                         )
         left = self._left_side_closed(name, _info)
-        if left == "external":
-            return          # 場內 and its balance were done with that press: nothing else to do
+        if left:
+            return          # an earlier close press had left it open: its row, balance and notice are done
+        mine = {str(t) for t in self._entry_tickets(name).values() if t}
+        history = getattr(self, "close_history", None)
+        for role in ("internal", "external") if history is not None else ():
+            row = history.left_row(name, role)
+            mine |= {row["left_open"][role]} - {""} if row else set()
+        if (mine and str((_info or {}).get("ticket")) not in mine
+                and mine & set((_info or {}).get("still_open") or ())):
+            # Another order of the same account (its own 止盈／止損 too): the
+            # one LAB has open, or left open, is still there.
+            self.log(f"「{name}」：平掉的是另一張單，目前這筆還在；紀錄和餘額不動。")
+            return
         if outcome is None and (_info or {}).get("pnl"):
             # MT5's own deals of a close the helper made (一鍵／休市前平倉):
             # kept for the 本筆盈虧 of that close's card.
@@ -5608,8 +5734,6 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         if helper_close and outcome is None:
             self.log("持倉是一鍵平倉關掉的：平倉結果後再讀場內餘額。")
-            if left:
-                self._say_left_side_closed(name, left)
             return
         by_hand = outcome is None and (_info or {}).get("by_hand")
         known = str(self._entry_tickets(name).get(by_hand) or "") if by_hand else ""
@@ -6931,7 +7055,6 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                                  tickets=entry.get("tickets") or entry.get("side_ticket"),
                                  **(for_record(self, entry) if entry.get("half") else {}))
             self._entry_row_for = (entry.get("profile"), ticket)
-            self.__dict__.get("_close_left_open", {}).pop(entry["profile"], None)
             # What ends in this 方案 from now on is this trade (entered_again_after).
             self.__dict__.setdefault("_entered_at", {})[entry["profile"]] = time.monotonic()
             # ... and the close before is over, as when the live display
@@ -9965,8 +10088,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 ready.append(name)
         if empty:
             retry.drop(empty)
-            left = self.__dict__.get("_close_left_open", {})
-            told_open = [name for name in empty if left.pop(name, None)]
+            told_open = []
+            for name in empty:
+                rows = [self.close_history.left_row(name, role) for role in ("internal", "external")]
+                for row in {row["id"]: row for row in rows if row}.values():
+                    card = self._card_of_row(name, row)
+                    self._left_side_ends(card, row, tuple(row["left_open"]))
+                    self._record_close_card(card)
+                    told_open.append(name)
             if told_open:           # the phone was told 「還有一邊沒平掉」
                 self._push_trade_message("休市平倉：都平掉了", "、".join(told_open) + " 已經沒有持倉，不用再試了。", ttl=3600)
             self._flash_with_phone("休市平倉：" + "、".join(empty) + " 已經沒有持倉，不用再試了。",
@@ -11335,6 +11464,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         and not earlier_card.get("balance_recovery_pending")
                         and self._close_card_of_this_trade(name, earlier_card)):
                     settled.add(name)
+                elif earlier_card is None and (name, "internal") not in closed_sides:     # LAB restarted in between
+                    row = self.close_history.left_row(name, "external")
+                    if row and row.get("balance") and "internal" not in row["left_open"]:
+                        settled.add(name)
         self._register_manual_closes(text, rest)
         self._note_sides_left_open(text)
         # The note is kept ON the record this press made or took over, and for

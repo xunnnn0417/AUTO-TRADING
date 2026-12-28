@@ -21,7 +21,7 @@ FIELDS=('profile','ticket','side','outcome','balance','tp','sl','counter_side','
         'half','entry_ticket','entry_account',
         # the entry's position per side, {'internal': …, 'external': …}: which
         # close belongs to this row (another order of the same account does not)
-        'tickets')
+        'tickets','left_open')
 
 
 def current_day_rows(store, app):
@@ -134,6 +134,20 @@ class CloseHistory:
     def row(self, identifier):
         found = self._rows.get(identifier) if identifier else None
         return dict(found) if found else None
+
+    def left_row(self, profile, role, ticket=''):
+        """The row of a close that left this side open. By its position number
+        it is found at any time (LAB restarted, 方案 renamed, day changed);
+        without one ("") only while it is the 方案's latest row."""
+        found = [r for r in self._rows.values() if r.get('profile') == profile and r.get('outcome')
+                 and role in (r.get('left_open') or {}) and (not ticket or r['left_open'][role] == ticket)]
+        if not found:
+            return None
+        newest = max(found, key=lambda r: r.get('recorded_at') or 0)
+        if not ticket and any(r.get('profile') == profile and (r.get('recorded_at') or 0) > (newest.get('recorded_at') or 0)
+                              for r in self._rows.values()):
+            return None
+        return dict(newest)
 
     def rows(self):
         return sorted((dict(row) for row in self._rows.values()),key=lambda row:row.get('recorded_at',0),reverse=True)

@@ -282,7 +282,7 @@ class ClosedDetectionTests(unittest.TestCase):
     def test_exit_deal_on_the_same_account_is_a_close(self):
         self.deals = [SimpleNamespace(entry=0), SimpleNamespace(entry=1)]
         self.mon._read_account(self.mt, self.entry)
-        self.assertEqual(self.closed, [{"ticket": 7, "profile": "測試", "outcome": None}])
+        self.assertEqual(self.closed, [{"ticket": 7, "profile": "測試", "still_open": [], "outcome": None}])
 
     def test_tp_or_sl_close_says_which_external_side_hit(self):
         # MT5 is 場外 here: its own TP close (reason 5) is 場外止盈.

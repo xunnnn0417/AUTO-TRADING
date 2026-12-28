@@ -16,6 +16,9 @@ def count_lines(state, side='external'):
 def result_presentation(card):
     if not card:
         return None
+    if card.get('left_closed'):       # a close press had left this side open
+        return dict(kind='neutral',label=('場內' if card['left_closed'] == 'internal' else '場外')+'也平掉了',
+                    color='#d8d2e6',background='#2b2735')
     side = '場內' if card.get('side') == 'internal' else '場外'
     kind = card.get('outcome')
     if kind == 'tp':
