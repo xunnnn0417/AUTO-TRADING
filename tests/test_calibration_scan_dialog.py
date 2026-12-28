@@ -286,8 +286,8 @@ class P2CalibrationDialogTests(unittest.TestCase):
 
     def test_same_simple_calibration_structure_across_platforms(self):
         for platform, expected_tabs, expected_items in (
-            ("cTrader", 4, 18),
-            ("MT5", 5, 18),
+            ("cTrader", 4, 17),
+            ("MT5", 5, 17),
             ("TradingView", 1, 8),
         ):
             with self.subTest(platform=platform):
@@ -304,23 +304,15 @@ class P2CalibrationDialogTests(unittest.TestCase):
                 )
                 if platform == "TradingView":
                     self.assertEqual(len(dialog._field_capture_buttons),expected_items)
-                else:
-                    self.assertIn("手動擷取欄位",labels)
                 viewer=dialog.findChild(QComboBox,"calibratedPositionViewer")
                 self.assertIsNotNone(viewer)
                 self.assertNotIn("測試 UIA 自動辨識",labels)
                 self.assertNotIn("滑鼠指向檢查＋框線預覽",labels)
                 if platform in {"cTrader", "MT5"}:
-                    self.assertEqual(
-                        dialog.radios["position_close_button"].text(),
-                        "已進場持倉的平倉按鈕",
-                    )
-                    close_help=dialog.findChild(
+                    self.assertNotIn("position_close_button",dialog.radios)
+                    self.assertIsNone(dialog.findChild(
                         gui.QLabel,"positionCloseCalibrationHelp"
-                    )
-                    self.assertIn("持倉列最右側",close_help.text())
-                    self.assertIn("黃框核對",close_help.text())
-                    self.assertIn("不會點擊或平倉",close_help.text())
+                    ))
                 self.assertEqual(
                     "自動尋找欄位" in labels,
                     platform!="TradingView",
@@ -390,16 +382,23 @@ class P2CalibrationDialogTests(unittest.TestCase):
                 dialog.close()
                 parent.close()
 
-    def test_missing_close_field_has_inline_red_dot_and_saved_field_clears_it(self):
+    def test_the_single_close_row_is_hidden_and_its_saved_place_kept(self):
+        """使用者 2026-12-28: neither platform uses it; 「全關」 stays."""
+        for platform in ("cTrader","MT5"):
+            parent=QMainWindow()
+            points={"position_close_button":{"x":0.5}}
+            parent.store=SimpleNamespace(data={"ui":{"show_calibration_badges":True},
+                "platforms":{platform:{"points":points}}})
+            dialog=CalibrationDialog(parent,platform)
+            dialog._refresh_position_close_badge()
+            self.assertNotIn("position_close_button",dialog.radios)
+            self.assertIsNone(dialog.findChild(QPushButton,"capturePositionCloseButton"))
+            self.assertTrue([key for key in dialog.radios if key.startswith("bulk_close_")])
+            self.assertEqual(points,{"position_close_button":{"x":0.5}})
+            dialog._hover_outline.close()
+            dialog.close()
+            parent.close()
         parent=QMainWindow()
-        dialog=CalibrationDialog(parent,"MT5")
-        self.assertFalse(dialog.position_close_missing_dot.isHidden())
-        parent.store=SimpleNamespace(data={"ui":{"show_calibration_badges":True},
-            "platforms":{"MT5":{"points":{"position_close_button":{"x":0.5}}}}})
-        dialog._refresh_position_close_badge()
-        self.assertTrue(dialog.position_close_missing_dot.isHidden())
-        dialog._hover_outline.close()
-        dialog.close()
         parent.close()
 
     def test_clear_selected_calibration_confirms_and_shows_missing_badge(self):
@@ -589,8 +588,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
         self.assertEqual(tuple(dialog._stage_keys[0]),("new_order_button","trade_tab"))
         self.assertEqual(len(dialog._stage_keys[1]),7)
         self.assertEqual(set(dialog._stage_keys[2]),
-                         {"positions_entry_price","position_order_lot","position_order_row",
-                          "position_close_button"})
+                         {"positions_entry_price","position_order_lot","position_order_row"})
         self.assertEqual(set(dialog._stage_keys[3]),
                          {"position_sl_input","position_tp_input","position_modify_confirm"})
         tabs=dialog.findChildren(QTabWidget)[0]
@@ -600,18 +598,6 @@ class P2CalibrationDialogTests(unittest.TestCase):
         self.assertFalse(dialog.radios["new_order_button"].isChecked())
         tabs.setCurrentIndex(2)
         self.assertTrue(dialog.radios["positions_entry_price"].isChecked())
-        close_capture=dialog.findChild(
-            QPushButton,"capturePositionCloseButton"
-        )
-        self.assertIsNotNone(close_capture)
-        close_help=dialog.findChild(gui.QLabel,"positionCloseCalibrationHelp")
-        self.assertIsNotNone(close_help)
-        self.assertIn("持倉列最右側",close_help.text())
-        self.assertIn("黃框核對",close_help.text())
-        with patch.object(dialog,"capture") as capture:
-            close_capture.click()
-        self.assertTrue(dialog.radios["position_close_button"].isChecked())
-        capture.assert_called_once_with()
         tabs.setCurrentIndex(3)
         self.assertTrue(dialog.radios["position_modify_confirm"].isChecked()
                         or dialog.radios["position_sl_input"].isChecked())
@@ -656,8 +642,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
         self.assertIn("進場前",labels[0])
         self.assertIn("持倉列表",labels[1])
         self.assertIn("修改視窗",labels[2])
-        self.assertEqual(len(dialog.radios),18)
-        self.assertIn("position_close_button",dialog._stage_keys[1])
+        self.assertEqual(len(dialog.radios),17)
         wizard=[b for b in dialog.findChildren(QPushButton)
                 if b.text()=="開始辨識進場後欄位（唯讀）"]
         self.assertEqual(len(wizard),0)
@@ -665,18 +650,6 @@ class P2CalibrationDialogTests(unittest.TestCase):
         tabs[0].setCurrentIndex(1)
         self.assertTrue(dialog.radios["positions_entry_price"].isChecked())
         self.assertFalse(dialog.radios["account_number"].isChecked())
-        close_capture=dialog.findChild(QPushButton,"capturePositionCloseButton")
-        self.assertIsNotNone(close_capture)
-        self.assertEqual("手動擷取欄位",close_capture.text())
-        close_help=dialog.findChild(gui.QLabel,"positionCloseCalibrationHelp")
-        self.assertIsNotNone(close_help)
-        self.assertIn("黃框核對",close_help.text())
-        self.assertIn("不會點擊或平倉",close_capture.toolTip())
-        self.assertIn("最右側",close_help.text())
-        with patch.object(dialog,"capture") as capture:
-            close_capture.click()
-        self.assertTrue(dialog.radios["position_close_button"].isChecked())
-        capture.assert_called_once_with()
         tabs[0].setCurrentIndex(0)
         self.assertTrue(dialog.radios["account_number"].isChecked())
         dialog._hover_outline.close()
@@ -692,7 +665,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
                 with patch.object(dialog,"_refresh_stage_progress"), \
                      patch.object(dialog,"_show_manual_capture_preview") as preview:
                     dialog._finish_capture({
-                        "key":"position_close_button",
+                        "key":"bulk_close_button" if platform=="cTrader" else "position_order_row",
                         "preview_rect":rect,
                         "preview_source":"UI 控制項外框",
                     })
@@ -725,7 +698,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
         with patch.object(dialog,"_refresh_stage_progress"), \
              patch.object(dialog,"_show_manual_capture_preview") as preview:
             dialog._finish_capture({
-                "key":"position_close_button",
+                "key":"position_order_row",
                 "preview_rect":None,
                 "preview_source":"只有座標",
                 "preview_point":point,
@@ -743,7 +716,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
         win=gui.WindowInfo(52,"Terminal - BTCUSD,H1",0,0,1500,900)
         parent.store=SimpleNamespace(data={"platforms":{"MT5":{
             "window_title":{"internal":"Terminal","external":"Terminal"},
-            "points":{"position_close_button":{
+            "points":{"position_order_lot":{
                 "x":0.5,"y":0.5,"bounds_source":"point_only",
                 "window_title":"Terminal",
             }},
@@ -756,7 +729,7 @@ class P2CalibrationDialogTests(unittest.TestCase):
         parent.log=lambda _message:None
         dialog=CalibrationDialog(parent,"MT5")
         dialog._calibration_tabs.setCurrentIndex(2)
-        dialog.radios["position_close_button"].setChecked(True)
+        dialog.radios["position_order_lot"].setChecked(True)
         with patch.object(gui,"select_broker_main_window",return_value=win), \
              patch.object(gui,"process_id_for_window",return_value=73), \
              patch.object(dialog,"_preview_saved_calibration") as preview, \

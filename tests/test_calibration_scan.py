@@ -11,7 +11,7 @@ def c(kind, name, automation_id, rect, ancestors=()):
 
 class CalibrationScanTests(unittest.TestCase):
     def test_all_original_targets_present(self):
-        for platform, count in [("cTrader", 18), ("MT5", 18)]:
+        for platform, count in [("cTrader", 17), ("MT5", 17)]:
             report = match_all(platform, CALIBRATION_TARGETS[platform], [], WINDOW)
             self.assertEqual(len(report.targets), count)
             self.assertEqual(len(report.reasons), count)

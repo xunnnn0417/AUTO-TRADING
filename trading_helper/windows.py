@@ -58,6 +58,10 @@ def mt5_title_account(title) -> tuple[str, str] | None:
     return (found.group(1), found.group(2)) if found else None
 
 
+# 「持倉: #1111111111 buy 0.01 XAUUSD …」: MT5's window to change a position.
+MT5_POSITION_WINDOW = re.compile(r"^(?:持倉|持仓|position)\s*[:：]\s*#?(\d{5,})\b", re.IGNORECASE)
+
+
 def mt5_title_code(title) -> str:
     """The product code of an MT5 order window (「訂單: XAUUSD+, Gold …」) or
     a chart (「XAUUSD+,M5」)."""
@@ -1885,27 +1889,86 @@ class WindowController:
             child = user32.GetWindow(child, 2)           # GW_HWNDNEXT
         return charts
 
+    @staticmethod
+    def mt5_new_chart_items(main_handle: int) -> list[tuple[int, str]]:
+        """(menu command, product) of MT5's 文件 → 新圖 (File → New Chart),
+        read only: every product of this account, the ones in 市場報價 first.
+        Found by its place and numbers (40000-44999), not by its words."""
+        user32.GetMenu.restype = user32.GetSubMenu.restype = wintypes.HMENU
+        user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
+        user32.GetMenuItemCount.argtypes = [wintypes.HMENU]
+        user32.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
+
+        def leaves(menu, depth):
+            for place in range(user32.GetMenuItemCount(menu)):
+                below = user32.GetSubMenu(menu, place)
+                if below:
+                    if depth:
+                        yield from leaves(below, depth - 1)
+                    continue
+                command = user32.GetMenuItemID(menu, place)
+                if 40000 <= command < 45000:
+                    text = ctypes.create_unicode_buffer(128)
+                    user32.GetMenuStringW(wintypes.HMENU(menu), place, text, 128, 0x400)
+                    yield command, text.value.split("\t", 1)[0].replace("&&", "&").strip()
+
+        bar = user32.GetMenu(wintypes.HWND(main_handle))
+        for place in range(3):         # a maximised chart puts its own menu first
+            file_menu = user32.GetSubMenu(bar, place) if bar else None
+            new_chart = user32.GetSubMenu(file_menu, 0) if file_menu else None
+            found = list(leaves(new_chart, 5)) if new_chart else []
+            if found:
+                return list(dict.fromkeys(found))
+        return []
+
+    def _mt5_open_chart(self, main: WindowInfo, matches: Callable[[str], bool]) -> str:
+        """MT5 has no chart of this product: open one the way 文件 → 新圖 does
+        (that menu command, no click; a chart sends nothing). "" when MT5 does
+        not list the product or no chart came up."""
+        rank = getattr(matches, "rank", lambda _symbol: 0)
+        hits = sorted((item for item in self.mt5_new_chart_items(main.handle) if matches(item[1])),
+                      key=lambda item: rank(item[1]))
+        if not hits:
+            return ""
+        before = {handle for handle, _symbol in self.mt5_charts(main) or []}
+        self.emergency.guard()
+        user32.PostMessageW(main.handle, 0x0111, hits[0][0], 0)      # WM_COMMAND
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            self.emergency.guard()
+            for handle, symbol in self.mt5_charts(main) or []:
+                if handle not in before and matches(symbol):
+                    return symbol
+            time.sleep(0.05)
+        return ""
+
     def mt5_show_chart(self, main: WindowInfo, matches: Callable[[str], bool],
                        missing: str) -> str:
         """New order opens on the chart in front: bring this product's chart
         to the front with a window message (no click, MT5 need not be in
         front). "" when it already was; the chart's product when switched.
-        No chart for it: stop with `missing` (LAB never opens one)."""
+        No chart for it: one is opened; when that fails, stop with `missing`."""
         mdi = self._mt5_mdi_client(main.handle)
         if not mdi:
             return ""
-        active = self._send_message(mdi, 0x0229)          # WM_MDIGETACTIVE
-        charts = self.mt5_charts(main) or []
-        if not charts:
-            return ""          # no chart LAB can read: left as before
         # The usual code first; another one (GOLD) only without a chart of it.
         rank = getattr(matches, "rank", lambda _symbol: 0)
+        charts = self.mt5_charts(main) or []
+        opened = ""
+        if not any(matches(symbol) for _handle, symbol in charts):
+            opened = self._mt5_open_chart(main, matches)
+            if not opened:
+                if charts:
+                    raise AutomationError(missing)
+                return ""      # no chart LAB can read: left as before
+            charts = self.mt5_charts(main) or []
+        active = self._send_message(mdi, 0x0229)          # WM_MDIGETACTIVE
         hits = sorted(((handle, symbol) for handle, symbol in charts if matches(symbol)),
                       key=lambda hit: rank(hit[1]))
-        if active and any(handle == active and rank(symbol) == rank(hits[0][1]) for handle, symbol in hits):
-            return ""
         if not hits:
-            raise AutomationError(missing)
+            raise AutomationError(missing)     # closed again in this very moment
+        if active and any(handle == active and rank(symbol) == rank(hits[0][1]) for handle, symbol in hits):
+            return opened
         target, symbol = hits[0]
         self.emergency.guard()
         self._send_message(mdi, 0x0222, target)           # WM_MDIACTIVATE
@@ -1919,7 +1982,66 @@ class WindowController:
             time.sleep(0.05)
         return symbol
 
-    def close_dialog(self, handle: int) -> None:
+    def mt5_pick_order_symbol(self, handle: int, matches: Callable[[str], bool]) -> str:
+        """New Order came up on another product (MT5's own setting 「交易品種」
+        is not 「自動」): choose this product in that window's own list, the
+        way a user does. Nothing is sent; the caller reads the title again.
+        "" when no list there names the product."""
+        rank = getattr(matches, "rank", lambda _symbol: 0)
+        lists = []
+
+        def visit(child, _param):
+            name = ctypes.create_unicode_buffer(32)
+            user32.GetClassNameW(child, name, 32)
+            if name.value == "ComboBox" and user32.IsWindowVisible(child):
+                lists.append(int(child))
+            return True
+
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+        user32.EnumChildWindows(handle, callback, 0)
+        hits = []
+        for box in lists:
+            count = self._send_message(box, 0x0146)                               # CB_GETCOUNT
+            for index in range(count if count <= 5000 else 0):
+                length = self._send_message(box, 0x0149, index)                   # CB_GETLBTEXTLEN
+                if not 0 < length < 200:
+                    continue
+                text = ctypes.create_unicode_buffer(length + 2)
+                self._send_message(box, 0x0148, index, ctypes.addressof(text))    # CB_GETLBTEXT
+                code = re.split(r"[,，]", text.value, maxsplit=1)[0].strip()
+                if code and matches(code):
+                    hits.append((rank(code), len(hits), box, index, code))
+        if not hits:
+            return ""
+        _rank, _place, box, index, code = min(hits)
+        self.emergency.guard()
+        self._send_message(box, 0x014E, index)                                    # CB_SETCURSEL
+        parent, control = user32.GetParent(box), user32.GetDlgCtrlID(box) & 0xFFFF
+        for notice in (9, 1):                                 # CBN_SELENDOK, CBN_SELCHANGE
+            self._send_message(parent, 0x0111, control | (notice << 16), box)
+        return code
+
+    def mt5_close_left(self, main: WindowInfo, keep: str = "", orders: bool = False) -> list[str]:
+        """Close windows of this MT5 that were left open and lock everything
+        behind them: 「持倉: #… buy …」 (修改持倉), with orders also 「訂單:」.
+        Like their X: nothing is changed or sent. keep: a position whose
+        window may stay. Returns the closed ones' titles."""
+        from .demo_broker_port import DemoUiBrokerPort
+        closed = []
+        for window in self.list_windows():
+            title = str(window.title or "")
+            found = MT5_POSITION_WINDOW.match(title)
+            if window.handle == main.handle or not (
+                    found and found.group(1) != str(keep or "")
+                    or orders and re.match(r"^(?:Order|訂單|订单)\s*[:：]", title, re.IGNORECASE)):
+                continue
+            if not DemoUiBrokerPort._mt5_owned_order_dialog(main.handle, window.handle):
+                continue
+            self.close_dialog(window.handle, "修改持倉視窗" if found else "新訂單視窗", "這一步沒有做")
+            closed.append(title)
+        return closed
+
+    def close_dialog(self, handle: int, what: str = "別的商品的訂單視窗", undone: str = "沒有下單") -> None:
         """Close an MT5 order window that shows another product, like its X:
         nothing is sent. Waits until it is gone."""
         user32.PostMessageW(handle, 0x0010, 0, 0)          # WM_CLOSE
@@ -1928,7 +2050,7 @@ class WindowController:
             self.emergency.guard()
             if time.monotonic() >= deadline:
                 raise AutomationError(
-                    "MT5 有一個別的商品的訂單視窗關不掉，已停止，沒有下單；請先手動關掉它再試。")
+                    f"MT5 有一個{what}關不掉，已停止，{undone}；請先手動關掉它再試。")
             time.sleep(0.05)
 
     def close_left_dialog(self, handle: int, timeout: float = 1.5) -> bool:

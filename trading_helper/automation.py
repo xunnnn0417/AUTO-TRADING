@@ -266,8 +266,8 @@ class PlatformAutomation:
     def _mt5_product_ready(self, port, platform, role, main, role_text) -> None:
         """MT5 opens a new order on the chart in front. An order window left
         open on another product is closed (like its X: nothing is sent) and
-        this product's chart is brought to the front. No chart for it: stop
-        and ask for one (LAB never opens a chart)."""
+        this product's chart is brought to the front. No chart for it: LAB
+        opens one; when MT5 does not have the product, stop and say so."""
         symbol = port.switch_symbol()
         label = product_name(symbol)
         _, wrong = port.wrong_mt5_order_dialogs(platform, role)
@@ -276,11 +276,20 @@ class PlatformAutomation:
             self.log(f"{role_text} MT5 開著的訂單視窗是別的商品（{dialog.title}），已關掉，沒有下單。")
         switched = self.windows.mt5_show_chart(
             main, port.mt5_symbol_matcher(symbol),
-            f"{role_text} MT5 沒有 {label} 的圖表，沒辦法自動切換商品；"
+            f"{role_text} MT5 沒有 {label} 的圖表，也沒辦法自動開一個；"
             f"請先在 MT5 開一個 {label} 圖表（任何週期都可以）。")
         if switched:
             self.log(f"{role_text} MT5 已切到 {switched} 圖表，新訂單會用這個商品。")
             self.switched_products[(platform, role)] = switched
+
+    def _mt5_close_left_modify(self, main, side: str, keep: str = "") -> None:
+        """A 「修改持倉」 window left open locks MT5 behind it: New Order and
+        the position list do not answer. Closed first, nothing is changed."""
+        close = getattr(self.windows, "mt5_close_left", None)
+        if close is None or not isinstance(self.windows, WindowController):
+            return
+        if close(main, keep=keep):
+            self.log(f"{side} MT5 的修改持倉視窗還開著，已先關掉（沒有改到任何東西）。")
 
     def _ctrader_product_ready(self, platform, role, window, symbol, role_text) -> str:
         """The order panel must show this product before anything is typed:
@@ -431,6 +440,7 @@ class PlatformAutomation:
             from .demo_broker_port import DemoUiBrokerPort
             port = DemoUiBrokerPort(self, self.log)
             port.set_expected_symbol(instruction.symbol)
+            self._mt5_close_left_modify(bound_window, role_text)
             if isinstance(self.windows, WindowController) and port.switch_symbol():
                 with timed_phase("核對MT5圖表商品", platform=platform, role=role):
                     self._mt5_product_ready(port, platform, role, bound_window, role_text)
@@ -462,6 +472,7 @@ class PlatformAutomation:
                     # New order is never clicked twice.
                     deadline = time.monotonic() + MT5_ORDER_WINDOW_WAIT
                     last_error = None
+                    other_since = picked = None
                     while time.monotonic() < deadline:
                         self.emergency.guard()
                         try:
@@ -477,8 +488,27 @@ class PlatformAutomation:
                             mt5_order_window = None
                         if mt5_order_window is not None:
                             break
+                        if last_error is not None and picked is None and isinstance(self.windows, WindowController):
+                            # It is there, but not this product (its title
+                            # may still be on its way): chosen once, looked
+                            # for again only while nothing could be chosen.
+                            other_since = other_since or time.monotonic()
+                            if time.monotonic() - other_since >= 0.5:
+                                other_since = time.monotonic()
+                                picked = port.pick_mt5_order_symbol(platform, role) or None
+                                if picked:
+                                    self.log(f"{role_text} MT5 新訂單打開的是別的商品，已改選 {picked}。")
+                                    self.switched_products[(platform, role)] = picked
                         time.sleep(0.05)
                     if mt5_order_window is None:
+                        other = port.other_mt5_order_product(platform, role) if last_error is not None else ""
+                        if other:
+                            raise AutomationError(
+                                f"{role_text} MT5 按新訂單打開的是 {other}，不是 {product_name(instruction.symbol)}，"
+                                "沒辦法自動換過去，已停止，沒有下單。"
+                                "請在 MT5 按 Ctrl+O 打開設定，「交易」那一頁的「交易品種」選「自動」"
+                                "（英文是 Trade → Symbol → Automatic），再試一次。"
+                            ) from last_error
                         raise AutomationError(
                             f"{role_text} MT5 點擊新訂單後未找到唯一、"
                             "商品與校準尺寸均符合的訂單視窗；"
@@ -1873,6 +1903,8 @@ class PlatformAutomation:
                     "正在開啟持倉修改視窗。"
                 )
             row_window = bound_window
+            if _is_mt5(external_platform):
+                self._mt5_close_left_modify(bound_window, "場外", str(matched_position.ticket))
             timed_call(
                 "開啟場外持倉修改視窗", self.windows.double_click,
                 row_window, position_point,

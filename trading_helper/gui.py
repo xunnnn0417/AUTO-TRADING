@@ -209,6 +209,10 @@ def _service_account_email(path: str | Path) -> str:
     return str(content.get("client_email", "")).strip()
 
 
+# ("position_close_button", "已進場持倉平倉按鈕") is hidden on both platforms
+# (使用者 2026-12-28): 平倉 uses the 「全關」 fields. A place saved before stays
+# in the settings. To show the row again: put the pair back in both lists here
+# and the key in position_calibration.POSITION_GRID_KEYS.
 MT5_TARGETS = [
     ("positions_entry_price", "已進場持倉成交價"),
     ("new_order_button", "新訂單按鈕"),
@@ -225,7 +229,6 @@ MT5_TARGETS = [
     ("position_tp_input", "持倉止盈價格"),
     ("position_order_lot", "場外持倉手數"),
     ("position_order_row", "持倉列表 SL 欄"),
-    ("position_close_button", "已進場持倉平倉按鈕"),
 ]
 CALIBRATION_TARGETS = {
     "GooeyTrade": [
@@ -258,7 +261,6 @@ CALIBRATION_TARGETS = {
         ("position_tp_input", "持倉止盈價格"),
         ("position_order_lot", "已進場持倉手數"),
         ("position_order_row", "持倉列表 TP 欄"),
-        ("position_close_button", "已進場持倉平倉按鈕"),
         ("position_modify_confirm", "套用持倉 SL／TP"),
     ],
     "MT5": MT5_TARGETS,
@@ -7413,6 +7415,20 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             restore_after=True,
         )
 
+    def _close_confirmed_side(self, position, role) -> str:
+        """「平掉場內／場外」: close with the platform's own 全關, the same way
+        as 「兩邊平倉」. The caller has just read that this position is the only
+        one there, and reads afterwards that it is gone. "": 全關 is not
+        calibrated, nothing was pressed."""
+        from .auto_entry import side_word
+        from .close_both import missing_calibration
+        points=self.store.data["platforms"][position.platform].get("points",{})
+        if missing_calibration(position.platform,points):
+            return ""
+        # The mouse is held for the whole operation already (_start).
+        text,confirm=self._close_one_side((role,side_word(role),position.platform,points))
+        return confirm() if confirm is not None else text
+
     def _execute_user_approved_incident_action(
         self, action: str, request: dict,
     ) -> None:
@@ -7434,6 +7450,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         trade_entry=half_closed=None
         if action=="close":
             role=request["confirmed_role"]
+            port.close_whole_side=self._close_confirmed_side
             closed=flow.run_single_leg_close_test(
                 item,internal_platform,external_platform,
                 request["profile_name"],request["sheet_url"],
@@ -7447,7 +7464,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                              platforms=dict(internal=internal_platform,external=external_platform))
             title="已平倉並確認兩邊皆無持倉"
             message=(
-                f"已確認關閉 {role} 的訂單 {closed.ticket}。"
+                f"已確認關閉{'場內' if role == 'internal' else '場外'}的訂單 {closed.ticket}。"
                 "兩邊帳戶目前都沒有該次配對持倉。"
             )
         else:
@@ -8111,7 +8128,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             except Exception:
                 continue          # MT5 not open: nothing to say yet
             if charts and not any(matches(symbol) for _, symbol in charts):
-                missing.append(side)
+                # LAB opens the chart itself at 填入兩邊 when MT5 lists it.
+                listed = getattr(windows, "mt5_new_chart_items", lambda _handle: ())(window.handle)
+                if not any(matches(name) for _command, name in listed):
+                    missing.append(side)
         if not missing:
             return ""
         return (f"{'、'.join(missing)} MT5 還沒有 {label} 的圖表，"
@@ -14716,8 +14736,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <b>IC Markets 官方網站</b>申請模擬帳戶，分別選擇
             <b>cTrader</b> 與 <b>MetaTrader 5 (MT5)</b>，
             在對應桌面平台登入後，再逐階段校準。
-            校準持倉列表與修改視窗時，請先自行開啟已有的
-            <b>Demo 持倉</b>與修改視窗。無持倉時可先校準進場前欄位；
+            校準持倉列表不用有持倉；校準修改視窗時，請先自行開啟已有的
+            <b>Demo 持倉</b>與它的修改視窗。
             不需要為了校準使用 Live 帳戶。校準掃描本身不會下單。</p>
             <p>校準頁標籤的 (6/7) 是已儲存位置數/總數，
             不是交易安全驗收。紅點可在「顯示設定」關閉。</p>
@@ -15957,18 +15977,21 @@ class CalibrationDialog(ThemedDialog):
                 where = ("cTrader 下面停在「Positions」" if platform == "cTrader"
                          else "MT5 下面停在「交易」分頁（沒有就按 Ctrl+T）")
                 card_layout.addWidget(_wrapped(
-                    f"{where}，要剛好一筆持倉；雙擊它的 {row_name} 會打開修改視窗。"
+                    f"{where}。沒有持倉也可以找，最多一筆；"
+                    f"有持倉時雙擊它的 {row_name} 會打開修改視窗。"
                 ))
-                close_help = QLabel(
-                    "找不到時，手動擷取持倉列最右側平倉按鈕，再以黃框核對；不會點擊或平倉。"
-                )
-                close_help.setWordWrap(True)
-                close_help.setObjectName("positionCloseCalibrationHelp")
-                close_help.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-                card_layout.addWidget(close_help)
+                if "position_close_button" in stage_keys:
+                    close_help = QLabel(
+                        "找不到時，手動擷取持倉列最右側平倉按鈕，再以黃框核對；不會點擊或平倉。"
+                    )
+                    close_help.setWordWrap(True)
+                    close_help.setObjectName("positionCloseCalibrationHelp")
+                    close_help.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    card_layout.addWidget(close_help)
             elif set(stage_keys)==set(POSITION_EDIT_KEYS):
                 card_layout.addWidget(_wrapped(
-                    f"先在平台上雙擊那筆持倉的 {'TP' if platform == 'cTrader' else 'SL'}，"
+                    "這一頁要先有一筆持倉："
+                    f"在平台上雙擊它的 {'TP' if platform == 'cTrader' else 'SL'}，"
                     "修改視窗打開後再按尋找。"
                 ))
             if stage_keys == bulk_keys and bulk_keys:
@@ -16231,6 +16254,19 @@ class CalibrationDialog(ThemedDialog):
         if keys and not any(self.radios[key].isChecked() for key in keys):
             self.radios[keys[0]].setChecked(True)
         self.result.setText("")
+
+    def _open_mt5_window(self, main, kind: str) -> bool:
+        """Is MT5's 「新訂單」 (order) / 「修改持倉」 (position) window open? They
+        look alike; only titles of the same program are read."""
+        if self.platform not in _MT5_NAMES:
+            return False
+        from .windows import MT5_POSITION_WINDOW
+        titled = MT5_POSITION_WINDOW if kind == "position" else re.compile(
+            r"^(?:Order|訂單|订单)\s*[:：]", re.IGNORECASE)
+        pid = process_id_for_window(main.handle)
+        return any(win.handle != main.handle and titled.match(str(win.title or ""))
+                   and process_id_for_window(win.handle) == pid
+                   for win in self.app.windows.list_windows())
 
     def _refresh_position_close_badge(self) -> None:
         dot = getattr(self, "position_close_missing_dot", None)
@@ -16806,6 +16842,13 @@ class CalibrationDialog(ThemedDialog):
                     self, "修改視窗開了好幾個",
                     f"請在 {self.platform} 只留一個修改視窗，其他的都關掉，再回來按「自動尋找欄位」。")
                 return
+            if other is None and self._open_mt5_window(target, "order"):
+                QMessageBox.warning(
+                    self, "現在開著的是新訂單視窗",
+                    "這一頁要的是「修改持倉」的視窗，兩個長得很像。\n"
+                    "請把新訂單的視窗關掉，用滑鼠雙擊下面那筆持倉的 SL，"
+                    "跳出修改視窗後再回來按「自動尋找欄位」。")
+                return
             if other is None:
                 QMessageBox.warning(
                     self, "還沒打開修改視窗",
@@ -16830,6 +16873,13 @@ class CalibrationDialog(ThemedDialog):
                 and re.search(r"\border\b|新訂單|訂單|订单|下單",
                               win.title, re.I)
             ]
+            if not order_dialogs and self._open_mt5_window(target, "position"):
+                QMessageBox.warning(
+                    self, "現在開著的是修改持倉視窗",
+                    "這一頁要的是「新訂單」的視窗，兩個長得很像。\n"
+                    "請把修改持倉的視窗關掉，按 F9 打開「新訂單」（類型選「市場執行」），"
+                    "再回來按「自動尋找欄位」。")
+                return
             if len(order_dialogs) != 1:
                 QMessageBox.warning(
                     self, "還沒打開 MT5 的新訂單視窗" if not order_dialogs else "MT5 開了好幾個訂單視窗",

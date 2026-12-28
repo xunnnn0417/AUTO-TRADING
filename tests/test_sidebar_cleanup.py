@@ -84,6 +84,7 @@ class SidebarRestoreTests(unittest.TestCase):
         item = replace(sample(), symbol='ETHUSD')
         fake = SimpleNamespace(automation=MagicMock(), log=MagicMock(),
                                emergency=SimpleNamespace(guard=lambda: None),
+                               _close_confirmed_side=MagicMock(),
                                signals=SimpleNamespace(auto_entry_result=MagicMock()))
         request = dict(item=item, internal_platform='cTrader', external_platform='MT5',
                        profile_name='isolated', sheet_url='sheet', symbol='ETHUSD',

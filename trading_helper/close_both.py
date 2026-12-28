@@ -177,6 +177,14 @@ def ready_ctrader(controller, main, verify_account, clear) -> str:
     return ""
 
 
+def close_left_mt5_windows(controller, main) -> None:
+    """A 「修改持倉」 or 「新訂單」 window left open locks MT5's position list:
+    its close menu would not open. Closed like its X, nothing is changed."""
+    close = getattr(controller, "mt5_close_left", None)
+    if close is not None:
+        close(main, orders=True)
+
+
 def ready_mt5(controller, main, points, read_positions, clear) -> str:
     """The same for MT5 (its 「交易」 tab is opened; the menu is not)."""
     with timed_phase("MT5 平倉前讀持倉", platform="MT5"):
@@ -185,6 +193,7 @@ def ready_mt5(controller, main, points, read_positions, clear) -> str:
         raise AutomationError("無法確認目前持倉。")
     if not positions:
         return "MT5：無持倉，已略過。"
+    close_left_mt5_windows(controller, main)
     window = controller.focus(main)
     click_mt5_trade_tab(controller, window, points)
     window, x, y = controller.calibrated_place(window, points["position_order_row"])
@@ -349,6 +358,7 @@ def close_mt5(controller, main, points, pid_for_window, abort, click_at, press_k
             raise AutomationError("MT5：無法確認目前持倉，未執行平倉。")
         if not before:
             return "MT5：無持倉，已略過。"
+    close_left_mt5_windows(controller, main)
     window = controller.focus(main)
     abort.guard()
     # The bottom 工具箱 may show 歷史 / 日誌: the positions are only on 「交易」.

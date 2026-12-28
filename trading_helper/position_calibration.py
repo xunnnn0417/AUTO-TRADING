@@ -9,9 +9,18 @@ from .calibration_scan import ScanReport, Candidate, inspect_all_targets
 
 POSITION_GRID_KEYS = (
     "positions_entry_price", "position_order_lot", "position_order_row",
-    "position_close_button",
 )
 POSITION_EDIT_KEYS = ("position_sl_input","position_tp_input","position_modify_confirm")
+
+def _first_ctrader_row(grid,header):
+    """Where the first position will stand in an empty cTrader list: right
+    below the column names. Measured on a real one: names 28 px high, rows 32."""
+    from types import SimpleNamespace
+    height=round((header.bottom-header.top)*32/28)
+    if height<10 or header.bottom+height>grid.bottom:
+        raise ValueError("持倉清單太矮，看不到第一筆的位置：把下面那塊往上拉高一點，再尋找一次")
+    return SimpleNamespace(left=grid.left,right=grid.right,top=header.bottom,bottom=header.bottom+height)
+
 
 def scan_position_grid(handle: int, platform: str, targets):
     from pywinauto import Desktop
@@ -32,10 +41,8 @@ def scan_position_grid(handle: int, platform: str, targets):
                 )
             grid=grids[0]
             rows=grid.descendants(control_type="DataItem")
-            if len(rows)!=1:
-                raise ValueError(f"要剛好一筆持倉才認得出來，現在看到 {len(rows)} 筆"
-                                 + ("；先在模擬帳戶進一筆小單" if not rows else ""))
-            row=rows[0].rectangle()
+            if len(rows)>1:
+                raise ValueError(f"最多一筆持倉才認得出來，現在看到 {len(rows)} 筆")
             headers={}
             for h in grid.descendants(control_type="HeaderItem"):
                 name=str(h.window_text() or "").strip().casefold()
@@ -52,6 +59,13 @@ def scan_position_grid(handle: int, platform: str, targets):
                 "position_order_row": ("tp",),
             }
             english=any(name in headers for names in columns.values() for name in names)
+            if rows:
+                row=rows[0].rectangle()
+            elif not headers:
+                raise ValueError("持倉清單的欄名要看得到：把下面那塊往上拉高一點，再尋找一次；"
+                                 "還是一樣就等有一筆持倉時再尋找")
+            else:
+                row=_first_ctrader_row(grid.rectangle(),next(iter(headers.values())))
             for key,label in targets:
                 if key == "position_close_button":
                     out.reasons[key] = (
@@ -72,7 +86,8 @@ def scan_position_grid(handle: int, platform: str, targets):
                     out.reasons[key]="持倉列與欄位沒有有效交集"
                     continue
                 out.candidates[key]=Candidate(key,rect,
-                    "唯一 cTrader 持倉與欄位標題交集；僅候選，未自動雙擊／填入")
+                    "唯一 cTrader 持倉與欄位標題交集；僅候選，未自動雙擊／填入" if rows else
+                    "現在沒有持倉：這是第一筆持倉會出現的位置")
             out.scanned=len(headers)+len(rows)+len(grids)
         else:
             root=Desktop(backend="win32").window(handle=handle)
@@ -93,13 +108,18 @@ def scan_position_grid(handle: int, platform: str, targets):
                 place={6:5,5:4,7:6}
             rows=[]
             unreadable=0
-            for i in range(view.item_count()):
+            # No position: only the line with the balance is there. The first
+            # position takes that very place (all rows are equally high).
+            empty=view.item_count()==1 and not str(view.get_item(0,1).text() or "").strip()
+            for i in range(0 if empty else view.item_count()):
                 cells=[str(view.get_item(i,j).text() or "").strip() for j in range(9)]
                 if not any(cells):
                     unreadable+=1
                     continue
+                if rows and not cells[1]:
+                    continue            # the line with the balance, readable here
                 if not cells[1].isdigit() or len(cells[1])<5:
-                    raise ValueError("MT5 最下面要停在「交易」分頁，而且只有一筆持倉、沒有掛單，再尋找一次")
+                    raise ValueError("MT5 最下面要停在「交易」分頁，最多一筆持倉、不能有掛單，再尋找一次")
                 rows.append(i)
             ownerdraw_preview=False
             if not rows and unreadable==2 and view.item_count()==2:
@@ -109,10 +129,12 @@ def scan_position_grid(handle: int, platform: str, targets):
                 # NEVER treat this as an actual counted/confirmed position.
                 rows=[0]
                 ownerdraw_preview=True
+            if empty:
+                rows=[0]
             if len(rows)!=1:
                 raise ValueError(
-                    "MT5 的「交易」清單不是剛好一筆持倉；"
-                    "請在只有一筆持倉時再尋找一次"
+                    "MT5 的「交易」清單最多一筆持倉才認得出來，也不能有掛單；"
+                    "請在沒有持倉或只有一筆時再尋找一次"
                 )
             origin=view.rectangle()
             # Visual MT5 columns: symbol 0, order 1, time 2, type 3,
@@ -142,13 +164,14 @@ def scan_position_grid(handle: int, platform: str, targets):
                      "推測第一個可見列；可能不是持倉，必須人工黃框核對；"
                      "不可用於自動成交／空倉判斷。"
                      if ownerdraw_preview else
+                     "現在沒有持倉：這是第一筆持倉會出現的位置" if empty else
                      "唯一 MT5 Trade 持倉的原生欄位交集；"
                      "SL 雙擊候選，仍須黃框人工確認")
                 )
             out.scanned=view.item_count()
     except Exception as exc:
         out.warnings=(f"持倉列表無法安全辨識：{exc}",)
-        said=str(exc) if isinstance(exc,ValueError) else "要剛好一筆持倉才認得出來；請在只有一筆持倉時再尋找一次"
+        said=str(exc) if isinstance(exc,ValueError) else "持倉清單讀不出來；請在只有一筆持倉時再尋找一次"
         for key,_ in targets:
             out.reasons[key]=(
                 "平倉圖示要自己指；請用手動校準" if key=="position_close_button"
