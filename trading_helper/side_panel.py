@@ -176,6 +176,7 @@ class SideQuickPanel(QWidget):
         self.profile_selector = HoverStageCombo()
         self.profile_selector.instant_name_tooltip = True
         self.profile_selector.hide_current_in_list = True
+        self.profile_selector.cut_at = Qt.ElideMiddle
         self.profile_selector.setObjectName('sideProfileSelector')
         self.profile_selector.setAccessibleName('側邊方案')
         # Hovering a cut-off 方案 name shows it in full (HoverStageCombo).
@@ -703,7 +704,7 @@ class SideQuickPanel(QWidget):
         if any(entry.text().strip() for entry in self.app.parameter_inputs.values()):
             self.app.parameter_update_button.click()
         else:
-            self.app.read_sheet()
+            self.app.reload_sheet_pressed("side")
         self.calendar.refresh()
 
     def open_main(self):
@@ -1416,7 +1417,15 @@ class SideQuickPanel(QWidget):
             return
         super().mousePressEvent(event)
 
+    # On the application too: see TradingHelperApp._FILTERED_EVENTS.
+    _FILTERED_EVENTS = frozenset((
+        QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick, QEvent.MouseMove,
+        QEvent.KeyPress, QEvent.Resize, QEvent.Close, QEvent.ApplicationDeactivate,
+    ))
+
     def eventFilter(self, watched, event):
+        if event.type() not in self._FILTERED_EVENTS:
+            return False
         if (watched is getattr(self, 'balance_intro_badge', None)
                 and event.type() == QEvent.MouseButtonRelease
                 and event.button() == Qt.LeftButton):

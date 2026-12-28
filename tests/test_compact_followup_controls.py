@@ -407,7 +407,7 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         self.w.bind_role_window("external")
         box=self.w._window_binding_dialog
         with patch.object(self.w.windows,"foreground_top_level_window",
-                          return_value=SimpleNamespace(title="ICMarkets Terminal - 7777")), \
+                          return_value=SimpleNamespace(title="7777 - ICMarkets-Demo: Demo Account")), \
              patch.object(gui.time,"sleep",return_value=None), \
              patch.object(self.w,"_start",side_effect=lambda name,task,**kw:task()), \
              patch.object(self.w,"_wait_for_clicked_window",
@@ -433,7 +433,7 @@ class CompactFollowUpControlsTests(unittest.TestCase):
         with patch.object(
             self.w.windows,"foreground_top_level_window",
             return_value=SimpleNamespace(
-                handle=901,title="Example MT5 Terminal - TEST_ACCOUNT"
+                handle=901,title="424242 - Example-Demo: Demo Account"
             )
         ) as foreground, \
              patch.object(self.w.windows,"window_at_cursor",

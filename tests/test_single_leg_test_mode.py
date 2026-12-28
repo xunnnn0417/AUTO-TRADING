@@ -13,7 +13,7 @@ from trading_helper.auto_entry import (
 )
 from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.gui import TradingHelperApp
-from trading_helper.test_mode import effective_test_symbol, test_symbol_scope
+from trading_helper.test_mode import effective_test_symbol, test_symbol_scope as symbol_scope  # (a "test_" name is collected by pytest)
 from trading_helper.windows import AutomationError
 from tests.test_auto_entry_state_machine import FakeBrokerPort, instruction
 
@@ -221,7 +221,7 @@ class SingleLegTestModeTests(unittest.TestCase):
         self.assertTrue(any(event[0]=="modify" for event in self.port.events))
 
     def test_weekend_test_uses_temporary_symbol_and_completes_both_legs(self):
-        with test_symbol_scope("ETHUSD"):
+        with symbol_scope("ETHUSD"):
             result=self.flow.run_test_scenario(
                 self.item,"cTrader","MT5","test","sheet",
                 scenario="weekend:ETHUSD",test_run_id="case-weekend-eth",
@@ -435,7 +435,7 @@ class SingleLegTestModeTests(unittest.TestCase):
         import os
         os.environ.pop("TRADING_HELPER_TEST_SYMBOL_OVERRIDE", None)
         os.environ.pop("TRADING_HELPER_TEST_SKIP_SYMBOL_CHECK", None)
-        with test_symbol_scope("BTCUSD"):
+        with symbol_scope("BTCUSD"):
             self.assertEqual(
                 os.environ["TRADING_HELPER_TEST_SYMBOL_OVERRIDE"], "BTCUSD"
             )

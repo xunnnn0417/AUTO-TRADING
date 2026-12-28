@@ -81,6 +81,14 @@ class FillGuardTests(unittest.TestCase):
         w.store.data["platforms"]["cTrader"]["points"]["buy_button"]={"x_px":40}
         w.store.data["platforms"]["cTrader"]["points"]["sell_button"]={"x_px":40}
         w.store.data["platforms"]["MT5"]["points"]["new_order_button"]={"x_px":40}
+        # With 自動進場 on, what entering needs is asked for before a form is
+        # filled (2026-12-25): a calibrated user has these as well.
+        for platform,keys in (("cTrader",("order_submit_button",)),
+                              ("MT5",("order_submit_buy","order_submit_sell"))):
+            for key in keys+("position_order_row","position_sl_input",
+                             "position_tp_input","position_modify_confirm"):
+                w.store.data["platforms"][platform]["points"][key]={
+                    "x_px":40,"y_px":40,"window_width":700,"window_height":500}
     def test_missing_required_points_stop_before_window_interaction(self):
         w=self.w
         with patch.object(gui.QMessageBox,"warning") as warning,\

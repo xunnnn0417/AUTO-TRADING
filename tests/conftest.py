@@ -213,6 +213,16 @@ try:
 except Exception:
     pass
 
+# -- the made-up 方案 of the tests is one that has been set up: its windows
+#    count as bound. (A first start is not: 填入 and 同步 then ask to bind
+#    first - tests/test_setup_mistakes_20261226.py takes this away to see it.)
+try:
+    import trading_helper.config as _config
+    for _platform in ("cTrader", "MT5"):
+        _config.DEFAULT_CONFIG["platforms"][_platform]["window_bound"] = {"internal": True, "external": True}
+except Exception:
+    pass
+
 # -- the full sync reads the real 場內 balance in parallel with the sheet:
 #    tests turn it on themselves with a fake reader
 try:

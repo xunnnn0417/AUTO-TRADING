@@ -637,6 +637,7 @@ class RemoteController(QObject):
                    else "等待交易資料" if app.instruction is None else "正常",
             phase=self.phase, dialog=dialog_state, news=news,
             fill_progress=self._fill_progress(),
+            platform_opening=app.platform_launch_text() if hasattr(app, "platform_launch_text") else "",
             # Same as the side panel's 目前持倉: may be another 方案 with a position.
             live_pnl=(getattr(app, "live_pnl_payload", None) or {}).get("state"),
             live_profile=(getattr(app, "live_pnl_payload", None) or {}).get("profile") or app.profiles.active_name,
@@ -1053,10 +1054,19 @@ class RemoteController(QObject):
                 self.last_busy = self.last_work = now
             elif state["dialog"]:
                 self.last_busy = now
+                if self.active.get("stop_requested") and now-self.last_work > 0.7:
+                    # Stopped, and nothing runs any more: this phone operation
+                    # is over. The box that tells it (「沒有進場」) stays for
+                    # whoever closes it. While the operation was kept open
+                    # with it, the phone could not close that box, could
+                    # start nothing, and an entry made on the computer
+                    # afterwards was reported to the phone as 「已停止後續
+                    # 操作」 (2026-12-26).
+                    self._finish()
                 # The result box stays open until somebody closes it. The push
                 # waited for that: 「同步未完成」 reached the phone 56 minutes
                 # late, when it was opened again (2026-12-24).
-                if now-self.last_work > 0.7 and self._result_known():
+                elif now-self.last_work > 0.7 and self._result_known():
                     self._push_result(self.active)
             elif now-self.last_busy > 0.7:
                 self._finish()
@@ -1069,7 +1079,10 @@ class RemoteController(QObject):
         quiet = False       # the person at this phone decided it: a line, no box
         if item.get("stop_requested"):
             status, message = "needs_review", "已停止後續操作；請核對目前已完成的結果，不會撤銷已成交持倉。"
-            if nothing and not report:
+            if nothing:
+                # No send / close key was pressed. Said so also when LAB's
+                # own receipt (「沒有進場」) is on the screen: it read 「請核對
+                # 目前已完成的結果，不會撤銷已成交持倉」 with nothing sent.
                 message, quiet = f"已停止，{nothing}。", True
         elif item["errors"]:
             status, message = "failed", item["errors"][-1]
@@ -1420,7 +1433,7 @@ class RemoteController(QObject):
                 if any(entry.text().strip() for entry in app.parameter_inputs.values()):
                     app.parameter_update_button.click()
                 else:
-                    app.read_sheet()
+                    app.reload_sheet_pressed("phone")
             elif action == "warning":
                 (app._show_balance_warning if args["key"] in ("internal_balance", "daily_pnl")
                  else app._show_expected_sl_warning)()
@@ -1540,17 +1553,39 @@ class RemoteController(QObject):
             self.consumed_dialog = self.dialog
             operation = self.active
             owned_dialog = self.dialog
+
+            def answer_again():
+                # The press was not made, or it changed nothing (an input
+                # refused): the same box can be answered again. It stayed
+                # 「正在處理確認…」 on the phone, with no key, until somebody
+                # closed it on the computer (2026-12-26).
+                try:
+                    still_open = self._current_dialog() is owned_dialog
+                except RuntimeError:
+                    still_open = False
+                if self.consumed_dialog is owned_dialog and still_open:
+                    import secrets
+                    self.consumed_dialog = None
+                    # (a new id: the old one went with the press)
+                    self.dialog_id = secrets.token_hex(12)
+                    self.dialog_widgets.clear()
+                    self.server.publish(self.snapshot())
+
             def click_if_running():
                 if self.active is not operation or operation.get("stop_requested"):
+                    answer_again()
                     return
                 if (self._current_dialog() is not owned_dialog or not button.isVisible()
                         or not button.isEnabled() or (operation["action"] == "dialog" and self._busy() and not dismiss_only)):
                     operation["errors"].append("確認畫面或電腦狀態已改變，本次未執行。")
+                    answer_again()
                     return
                 button.click()
                 if operation["action"] == "dialog":
                     operation["dialog_pending"] = False
                     operation["dialog_started_tasks"] = self._working()
+                if not self._working():
+                    answer_again()
             QTimer.singleShot(0, owned_dialog, click_if_running)
         self.server.reply(device, dict(type="ack", id=identifier, status="accepted"))
 

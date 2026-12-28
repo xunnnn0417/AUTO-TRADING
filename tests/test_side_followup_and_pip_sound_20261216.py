@@ -71,7 +71,7 @@ class SideOriginTests(unittest.TestCase):
                             "external_platform": "MT5", "item": ui.instruction,
                             "sync_sl_tp": True, "draw_tv": False, "draw_internal": False}}
         dialog = MagicMock()
-        adjust, go = object(), object()
+        adjust, go = MagicMock(), MagicMock()     # keys: the program listens to their `clicked`
         dialog.addButton.side_effect = [adjust, go]
         dialog.clickedButton.return_value = go if proceed else adjust
         with patch("trading_helper.gui.QMessageBox") as box:
@@ -114,6 +114,7 @@ class SideOriginTests(unittest.TestCase):
         ui._phone_started_fill.return_value = False
         ui.auto_entry_on_fill_both.isChecked.return_value = True
         ui.parameter_inputs = {key: MagicMock() for key in ("expected_sl_combined", "internal_entry_price")}
+        ui.emergency.event.is_set.return_value = False       # nobody pressed 停止
         TradingHelperApp._begin_balance_reentry(ui, {"request": {}}, ("k",))
         ui.read_internal_balance.assert_called_once_with("side")
         pending = ui._balance_reentry_pending

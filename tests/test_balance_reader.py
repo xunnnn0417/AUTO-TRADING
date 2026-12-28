@@ -162,16 +162,18 @@ class AfterCloseTests(ApplyBalanceTests):
             self.w._live_pnl_closed({"ticket": 1})
         read.assert_called_once_with("auto")
         self.assertEqual(field.text(), "~")
-        updates = []
-        field.returnPressed.connect(lambda: updates.append(1))
         self.w._balance_read_origin = "auto"  # what read_internal_balance("auto") records
         from test_progress_ruler import instruction
         self.w.instruction = instruction()  # a sheet already read, as after a trade
         with patch.object(gui.ThemedMessageBox, "exec", side_effect=AssertionError("asked")), \
-             patch.object(self.w, "_start"):
+             patch.object(self.w, "_write_trade_parameter_values") as write:
             self.w._apply_internal_balance_read({"platform": "cTrader", "value": "51234.5"})
-        self.assertEqual(field.text(), "~51234.50")  # 「~」: daily P/L follows
-        self.assertEqual(updates, [1])                # 「更新」 pressed
+        # The new balance, and 每日盈虧 follows by what the balance moved (as
+        # 「~餘額」 does by hand: 54551 -> 51234.50). LAB writes the two itself;
+        # they are no longer put in the box and sent with 「更新」.
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[0], {"internal_balance": "51234.50", "daily_pnl": "-3316.50"})
+        self.assertEqual(field.text(), "")
         with patch.object(self.w, "_push_trade_message") as push:
             self.w._send_after_close_summary()
         title, body = push.call_args.args

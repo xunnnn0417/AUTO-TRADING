@@ -36,10 +36,13 @@ class LateCloseFollowupTests(unittest.TestCase):
         self.closed()
         self.same()
         self.w._pnl_from_start_pending = True
-        with patch.object(gui, 'flash_toast'), patch.object(self.w, 'update_all_trade_parameters') as update:
+        self.w.parameter_inputs['expected_sl_combined'].setText('-7')     # being typed: not LAB's to write
+        with patch.object(gui, 'flash_toast'), patch.object(self.w, '_write_trade_parameter_values') as write:
             self.w._apply_internal_balance_read(dict(platform='cTrader', value='50200'))
-        update.assert_called_once()
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[0], dict(internal_balance='50200.00', daily_pnl='200.00'))
         self.assertEqual(self.w.parameter_inputs['daily_pnl'].text(), '200.00')
+        self.assertEqual(self.w.parameter_inputs['expected_sl_combined'].text(), '-7')
         self.assertIn('正在自動寫回', self.w._balance_read_message)
         self.assertNotIn('按打勾', self.w._balance_read_message)
 
@@ -47,9 +50,11 @@ class LateCloseFollowupTests(unittest.TestCase):
         self.closed()
         self.same()
         self.w._pnl_from_start_pending = True
-        with patch.object(gui, 'flash_toast'), patch.object(self.w, 'update_all_trade_parameters') as update:
+        with patch.object(gui, 'flash_toast'), patch.object(self.w, 'update_all_trade_parameters') as update, \
+                patch.object(self.w, '_write_trade_parameter_values') as write:
             self.w._apply_internal_balance_read(dict(platform='cTrader', value='50000'))
         update.assert_not_called()
+        write.assert_not_called()
 
     def test_first_internal_confirmation_is_logged_once_and_never_replaced(self):
         card = self.closed()
@@ -103,7 +108,7 @@ class LateCloseFollowupTests(unittest.TestCase):
         card = self.closed()
         self.same()
         self.w._pnl_from_start_pending = True
-        with patch.object(gui, 'flash_toast'), patch.object(self.w, 'update_all_trade_parameters'):
+        with patch.object(gui, 'flash_toast'), patch.object(self.w, '_write_trade_parameter_values'):
             self.w._apply_internal_balance_read(dict(platform='cTrader', value='50200'))
         self.w.instruction = replace(self.w.instruction, internal_balance=Decimal('50200'), daily_pnl=Decimal('0'))
         context = self.w._trade_settings_context()
@@ -143,7 +148,7 @@ class LateCloseFollowupTests(unittest.TestCase):
         with (patch.object(self.w, '_close_followup_card', return_value=None),
               patch.object(self.w, '_closed_result_card', return_value=card),
               patch.object(gui, 'flash_toast'),
-              patch.object(self.w, 'update_all_trade_parameters') as update):
+              patch.object(self.w, '_write_trade_parameter_values') as update):
             self.w._apply_internal_balance_read(dict(platform='cTrader', value='50200'))
         update.assert_called_once()
         self.assertEqual(card['expected_recovery_balance'], '50200.00')

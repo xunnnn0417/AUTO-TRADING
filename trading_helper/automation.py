@@ -1222,11 +1222,13 @@ class PlatformAutomation:
         if not recent or not expected:
             return window
         if recent != expected:
-            role_text = "場內" if role == "internal" else "場外"
-            raise AutomationError(
-                f"{role_text} cTrader 帳號不符：目前偵測到 {recent}，"
-                f"綁定帳號是 {expected}。請更改{role_text}帳號。"
-            )
+            # Seen on another account lately. The person may have just been
+            # told so and switched it back: read it now before refusing again
+            # (it kept naming the old account for a minute, 2026-12-26).
+            # Still another one, or nothing to read it with: refused as before.
+            shown = self._read_ctrader_account(profile, role, window, expected)
+            if shown != expected:
+                raise AutomationError(_wrong_ctrader_account(role, shown or recent, expected))
         self.emergency.guard()
         try:
             with timed_phase("cTrader 先切到前景", platform=platform, role=role):
@@ -1247,10 +1249,23 @@ class PlatformAutomation:
             profile.get("account_number", {}).get(role, "")
         ).strip()
         expected_digits = "".join(re.findall(r"\d+", expected))
-        point = profile.get("points", {}).get("account_number")
-        if not expected_digits or not point:
+        if not expected_digits:
             return
+        detected = self._read_ctrader_account(profile, role, window, expected_digits)
+        if detected is None:
+            return
+        if detected != expected_digits:
+            raise AutomationError(_wrong_ctrader_account(role, detected, expected_digits))
         role_text = "場內" if role == "internal" else "場外"
+        self.log(f"已確認{role_text} cTrader 帳號：{detected}")
+
+    def _read_ctrader_account(self, profile, role, window, expected_digits):
+        """The account this cTrader window shows now. None: nothing to read it
+        with (the platform gives no answer and 帳號數字位置 is not calibrated).
+
+        The platform's own answer needs no calibrated point: a 方案 bound to
+        an account but without that point was not checked at all, and a fill
+        went on in another account's window (2026-12-26)."""
         detected = None
         if isinstance(self.windows, WindowController):
             from pywinauto import Desktop
@@ -1267,6 +1282,9 @@ class PlatformAutomation:
             if len(numbers)==1 and numbers[0].isdigit() and len(numbers[0])>=5:
                 detected=numbers[0]
         if detected is None:
+            point = (profile.get("points") or {}).get("account_number")
+            if not point:
+                return None
             detected = self.windows.read_account_number(
                 window, point, expected_digits=expected_digits
             )
@@ -1274,12 +1292,7 @@ class PlatformAutomation:
         # Remembered even when it is not the bound one: the next fill then
         # knows this window shows another account and picks the right one.
         remember_ctrader(getattr(window, "handle", None), account=detected)
-        if detected != expected_digits:
-            raise AutomationError(
-                f"{role_text} cTrader 帳號不符：目前偵測到 {detected}，"
-                f"綁定帳號是 {expected_digits}。請更改{role_text}帳號。"
-            )
-        self.log(f"已確認{role_text} cTrader 帳號：{detected}")
+        return detected
 
     def _window_for_point(
         self,
@@ -2803,6 +2816,13 @@ def _decimal_close(
     tolerance: Decimal,
 ) -> bool:
     return abs(actual - expected) <= tolerance
+
+
+def _wrong_ctrader_account(role, shown, bound) -> str:
+    """What to do is said too: the old 「請更改場內帳號」 did not say where."""
+    side = "場內" if role == "internal" else "場外"
+    return (f"{side} cTrader 帳號不符：目前偵測到 {shown}，綁定帳號是 {bound}。"
+            f"請在 cTrader 換回 {bound}；要改用 {shown}，就到「編輯」重新綁定{side}視窗。")
 
 
 def _is_ctrader(platform: str) -> bool:

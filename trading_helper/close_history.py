@@ -95,6 +95,38 @@ class CloseHistory:
                          balance_before=balance_before,entry_spread=spread,
                          **(dict(half=half,entry_ticket=ticket,entry_account=account) if half else {})))
 
+    def _save(self, updated):
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        temp=self.path.with_suffix('.json.tmp')
+        temp.write_text(json.dumps(dict(version=1,rows=list(updated.values())),ensure_ascii=False,indent=2),encoding='utf-8')
+        os.replace(temp,self.path)
+        self._rows=updated
+
+    def rename_profile(self, old, new):
+        """The 方案 was renamed: its rows go with it. (They stayed under the
+        old name: the open trade's row never got its close, and the close
+        made a second row without the entry.) Returns how many rows moved."""
+        if self.error or not old or not new or old==new:
+            return 0
+        moved=[key for key,row in self._rows.items() if row.get('profile')==old]
+        if not moved:
+            return 0
+        updated={key:(dict(row,profile=new) if key in moved else row) for key,row in self._rows.items()}
+        self._save(updated)
+        return len(moved)
+
+    def end_unrecorded(self, profile, note):
+        """The 方案 is gone (deleted): its 持倉中 rows can never get their
+        close. They are marked like an entry whose close was never seen, so a
+        new 方案 of the same name does not start as 持倉中."""
+        if self.error:
+            return 0
+        found=[row['id'] for row in self._rows.values()
+               if row.get('profile')==profile and row.get('state')=='open' and not row.get('outcome')]
+        for identifier in found:
+            self.upsert(dict(close_id=identifier,state='unknown',closure_note=note))
+        return len(found)
+
     def row(self, identifier):
         found = self._rows.get(identifier) if identifier else None
         return dict(found) if found else None
@@ -117,6 +149,9 @@ class CloseHistory:
                 row[key]=values[key]
         if old.get('internal_closed_confirmed_at'):
             row['internal_closed_confirmed_at']=old['internal_closed_confirmed_at']
+        if (card.get('internal_closed_confirmed_at') and 'closure_note' not in card
+                and str(row.get('closure_note','')).startswith('場內平倉尚待確認')):
+            row.pop('closure_note')        # confirmed since: the card dropped the note, the row kept it
         if row.get('outcome') and row.get('state')=='open':
             row['state']='closed'          # the close result joined the entry row
         if row.get('outcome') and not row.get('closed_at'):
@@ -202,6 +237,35 @@ def history_widget(store,parent=None,app=None):
         label.setStyleSheet(style); label.setAlignment(align)
         return label
 
+    class RowName(QLabel):
+        """The 方案 name of a row. When the row has no room it is the name
+        that gives way (cut in the middle, as the 方案 boxes do; the whole
+        name on hover) - one long name used to cut the right end off every
+        row: 「持倉中」 → 「持」, the amounts and the times."""
+        def __init__(self, name, size=12):
+            super().__init__()
+            self.name = str(name)
+            self.setTextFormat(Qt.PlainText)
+            self.setStyleSheet(f'color:#ffffff;font-size:{size}px;font-weight:bold;')
+            self.setToolTip(self.name)
+            self.setText(self.name)
+
+        def _full(self):
+            self.ensurePolished()
+            return self.fontMetrics().horizontalAdvance(self.name) + 2
+
+        def sizeHint(self):
+            hint = super().sizeHint(); hint.setWidth(self._full()); return hint
+
+        def minimumSizeHint(self):
+            hint = super().minimumSizeHint(); hint.setWidth(min(self._full(), 72)); return hint
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            text = self.fontMetrics().elidedText(self.name, Qt.ElideMiddle, self.width())
+            if text != self.text():
+                self.setText(text)
+
     def trade_pnl_html(row):
         """「本筆 場內 -$1,240.00 場外 約 +$1,260.00」 for the folded line."""
         out = '本筆'
@@ -219,6 +283,9 @@ def history_widget(store,parent=None,app=None):
         return f"{word} <span style='color:{color}'>{text}</span>"
 
     class ProfileFilter(QComboBox):
+        def wheelEvent(self,event):
+            event.ignore()      # the list below scrolls, the filter stays (as gui.ChevronCombo)
+
         def paintEvent(self,event):
             super().paintEvent(event)
             painter=QPainter(self)
@@ -236,11 +303,11 @@ def history_widget(store,parent=None,app=None):
 
     class HistoryView(QWidget):
         def __init__(self):
-            super().__init__(parent);self.limit=25;self.toggled={};self._clocks=[]
+            super().__init__(parent);self.limit=25;self.toggled={};self._clocks=[];self._cards={}
             layout=QVBoxLayout(self);layout.setContentsMargins(0,12,0,0)
             head=QHBoxLayout();self.filter=ProfileFilter();self.filter.setFixedWidth(190)
             self.filter.setStyleSheet('QComboBox{padding-right:26px;}QComboBox::down-arrow{image:none;}')
-            self.filter.currentTextChanged.connect(self.refresh);head.addWidget(self.filter)
+            self.filter.currentTextChanged.connect(self._from_top);head.addWidget(self.filter,0,Qt.AlignVCenter)
             # 排序：點一下就在 進場時間／平倉時間 之間切換（持倉中永遠在最上面）
             from .ui_theme import themed_icon
             self.sort_by='entry'
@@ -248,10 +315,11 @@ def history_widget(store,parent=None,app=None):
             self.sort_button.setIcon(themed_icon('arrow-up-down','#c9c3d6',14))
             self.sort_button.setCursor(Qt.PointingHandCursor);self.sort_button.setFixedHeight(self.filter.sizeHint().height())
             self.sort_button.setAccessibleName('交易紀錄排序')
-            self.sort_button.clicked.connect(self.toggle_sort);head.addWidget(self.sort_button)
+            self.sort_button.clicked.connect(self.toggle_sort);head.addWidget(self.sort_button,0,Qt.AlignVCenter)
             self._show_sort()
             self.caption=QLabel();head.addWidget(self.caption);head.addStretch();layout.addLayout(head)
             self.scroll=QScrollArea();self.scroll.setWidgetResizable(True);self.scroll.setFrameShape(QFrame.NoFrame)
+            self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # a row never scrolls sideways
             layout.addWidget(self.scroll)
             # 「N 分 N 秒前」 keeps counting while the page is shown
             self.clock=QTimer(self);self.clock.setInterval(1000);self.clock.timeout.connect(self._tick)
@@ -259,7 +327,7 @@ def history_widget(store,parent=None,app=None):
 
         def showEvent(self,event):
             # Each time the page is opened: only the first row open again.
-            super().showEvent(event);self.toggled.clear();self.refresh();self.clock.start()
+            super().showEvent(event);self.toggled.clear();self._from_top();self.clock.start()
 
         def hideEvent(self,event):
             super().hideEvent(event);self.clock.stop()
@@ -271,7 +339,11 @@ def history_widget(store,parent=None,app=None):
 
         def toggle_sort(self):
             self.sort_by='close' if self.sort_by=='entry' else 'entry'
-            self._show_sort();self.refresh()
+            self._show_sort();self._from_top()
+
+        def _from_top(self,*_):
+            """A different list (page opened, other 方案, other order): from its start."""
+            self.refresh();self.scroll.verticalScrollBar().setValue(0)
 
         def _tick(self):
             for label, make in self._clocks:
@@ -279,7 +351,17 @@ def history_widget(store,parent=None,app=None):
                 except RuntimeError:pass
 
         def _flip(self, key, expanded):
-            self.toggled[key] = not expanded; self.refresh()
+            """Only this row changes, where it is: building all 25 again took
+            0.3 s and put the list back at its top (2026-12-25)."""
+            self.toggled[key] = not expanded
+            old, row = self._cards.get(key, (None, None))
+            body = self.scroll.widget().layout() if self.scroll.widget() is not None else None
+            index = body.indexOf(old) if body is not None and old is not None else -1
+            if index < 0:
+                self.refresh(); return
+            self._clocks = [(label, make) for label, make in self._clocks if not old.isAncestorOf(label)]
+            new = self._card(row, key, not expanded); self._cards[key] = (new, row)
+            body.insertWidget(index, new); body.removeWidget(old); old.hide(); old.deleteLater()
 
         def _entry_grid(self, row):
             grid=QGridLayout();grid.setHorizontalSpacing(12);grid.setVerticalSpacing(3)
@@ -312,13 +394,13 @@ def history_widget(store,parent=None,app=None):
             if not expanded:
                 line=QHBoxLayout(frame);line.setContentsMargins(16,8,16,8);line.setSpacing(10)
                 line.addWidget(rich("<span style='color:#8d879b'>▸</span>",''))
-                line.addWidget(rich(f"<b style='color:#ffffff;font-size:12px'>{row.get('profile','')}</b>",''))
+                line.addWidget(RowName(row.get('profile','')))
                 outcome=row.get('outcome');where='場內' if row.get('side')=='internal' else '場外'
                 if outcome in ('tp','sl'):
                     fg,bg=(GAIN,'#173626') if outcome=='tp' else (LOSS,'#3a1d24')
                     tag=QLabel(where+('止盈' if outcome=='tp' else '止損'))
                 else:
-                    fg,bg,tag=('#d8d2e6','#2b2735',QLabel('已平倉'))
+                    fg,bg,tag=('#d8d2e6','#2b2735',QLabel(row.get('close_reason') or '已平倉'))
                 tag.setStyleSheet(f'color:{fg};background:{bg};border-radius:4px;padding:1px 7px;font-size:11px;')
                 line.addWidget(tag)
                 pnl=str(row.get('daily_pnl','—'))
@@ -335,7 +417,7 @@ def history_widget(store,parent=None,app=None):
             cell=QVBoxLayout(frame);cell.setContentsMargins(16,10,16,10);cell.setSpacing(6)
             if is_open(row):
                 top=QHBoxLayout()
-                top.addWidget(rich(f"<b style='color:#ffffff;font-size:13px'>{row.get('profile','')}</b>",''))
+                top.addWidget(RowName(row.get('profile',''),13))
                 top.addStretch();top.addWidget(rich('持倉中',SMALL));cell.addLayout(top)
             else:
                 bar=LivePnlBar(compact=True)
@@ -358,7 +440,7 @@ def history_widget(store,parent=None,app=None):
                                  +f'共 {len(rows)} 筆 · 持倉中在最上面 · 點一下展開／收合')
             content=QWidget();content.setObjectName('closeHistoryRows');content.setStyleSheet('QWidget#closeHistoryRows{background:#09090c;}')
             body=QVBoxLayout(content);body.setContentsMargins(0,0,8,0);body.setSpacing(12)
-            self._clocks=[]
+            self._clocks=[];self._cards={}
             # Open from the top: every 持倉中 row, down to and including the
             # first closed one; everything after it is one line.
             opened=set()
@@ -370,12 +452,18 @@ def history_widget(store,parent=None,app=None):
                 key=row['id']
                 expanded=key in opened
                 if key in self.toggled:expanded=self.toggled[key]
-                body.addWidget(self._card(row,key,expanded))
+                card=self._card(row,key,expanded);self._cards[key]=(card,row);body.addWidget(card)
             if not rows:body.addWidget(QLabel('尚無交易紀錄。',alignment=Qt.AlignCenter))
             if len(rows)>self.limit:
                 more=QPushButton('載入更多');more.clicked.connect(self.more);body.addWidget(more)
+            # The list stays where it was: a record that changes while it is
+            # read, 載入更多 and the like must not throw it back to its top.
+            bar=self.scroll.verticalScrollBar();at=bar.value()
             body.addStretch();old=self.scroll.takeWidget();self.scroll.setWidget(content)
             if old:old.deleteLater()
+            if at:
+                content.adjustSize();bar.setRange(0,max(0,content.sizeHint().height()-self.scroll.viewport().height()))
+                bar.setValue(at)
 
         def more(self):
             self.limit+=25;self.refresh()

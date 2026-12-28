@@ -27,6 +27,8 @@ NOTHING_TO_CLOSE = re.compile(r'nothing to close|沒有可平倉|没有可平仓
 
 def missing_calibration(platform: str, points: dict) -> str:
     """Why this platform cannot be closed automatically yet ('' when ready)."""
+    if not str(platform or "").strip():
+        return "還沒選擇平台。"      # (it read 「場內： 尚未支援自動平倉。」)
     if platform not in SUPPORTED:
         return f"{platform} 尚未支援自動平倉。"
     if platform == "cTrader" and not points.get("bulk_close_button"):

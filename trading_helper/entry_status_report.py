@@ -118,6 +118,27 @@ def _leg_text(fills: dict, role: str, price=None) -> str:
     return " ".join(part for part in (label, word, value) if part)
 
 
+NOTHING_SENT_TITLE = "沒有進場"       # the phone's own words for it (remote_ui)
+
+
+ALREADY_HELD_TITLE = "已有持倉，沒有送單"
+
+
+def already_held_report(internal_platform: str, external_platform: str, held=()) -> dict[str, object]:
+    """A position is open in a bound account: nothing was sent. held: the
+    sides it was read on (internal / external), if known."""
+    sides = "、".join(f"{'場內' if role == 'internal' else '場外'}（{platform}）" for role, platform in
+                     (("internal", internal_platform), ("external", external_platform)) if role in held)
+    # Not both known to be open: one may be alone without its hedge.
+    check = "" if len(set(held)) == 2 else "請核對兩邊目前持倉；"
+    lines = ([f"{sides}目前還有持倉。"] if sides else []) + [
+        "這次沒有送出任何訂單。", check + "要再進一筆，請先把原本的平掉。"]
+    return dict(title=ALREADY_HELD_TITLE, message="\n".join(lines), success=False,
+                single_confirmed_role=None, internal_platform=internal_platform,
+                external_platform=external_platform,
+                push=dict(title=ALREADY_HELD_TITLE, body=check + "要再進一筆，請先把原本的平掉"))
+
+
 def both_entered_push(entry: dict | None, price=None) -> dict[str, str]:
     """Said the moment both fills are confirmed; the SL／TP sync takes some
     seconds more. Only when that does not go well is there another push."""
@@ -155,6 +176,9 @@ def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
 
     legs = " · ".join(part for part in (leg("internal"), leg("external")) if part)
     title = str(report.get("title") or "")
+    if report.get("nothing_sent") and not internal and not external:
+        return dict(title=NOTHING_SENT_TITLE, body="已按下停止，沒有送出訂單" if "已按下停止" in str(report.get("message") or "")
+                    else "這次沒有送出任何訂單 · 原因請看 LAB")
     if title.startswith("持倉讀取未完成"):
         return dict(title="持倉讀取未完成",
                     body="\n".join(part for part in (legs, "請回 LAB 核對兩邊") if part))
@@ -183,6 +207,7 @@ def build_entry_status_report(
     tv_requested: bool, reason: str = "",
     internal_platform: str = "場內",
     external_platform: str = "場外",
+    nothing_sent: bool = False,
 ) -> dict[str, object]:
     entry = entry if isinstance(entry, dict) else {}
     confirmed = entry.get("confirmed_legs", {})
@@ -201,6 +226,21 @@ def build_entry_status_report(
     external = success or both or bool(external_ticket)
     sync_verified = bool(entry.get("sl_tp_synchronized"))
     protected = bool(entry.get("internal_protected"))
+
+    if nothing_sent and not success and not internal and not external:
+        # The caller knows no send key was clicked in this attempt: say that,
+        # not 「進場結果待確認…請核對兩邊目前持倉」.
+        parts = ["這次沒有送出任何訂單。"]      # of this attempt only: an older position may be there
+        if "緊急停止" in reason:
+            parts.append("原因：已按下停止。")
+        elif reason:
+            parts.append("原因：" + summarize_interruption_reason(reason))
+        return {
+            "title": NOTHING_SENT_TITLE, "message": "\n".join(parts), "success": False,
+            "single_confirmed_role": None, "nothing_sent": True,
+            "internal_platform": internal_platform,
+            "external_platform": external_platform,
+        }
 
     if success and internal and external:
         title = (

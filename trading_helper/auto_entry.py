@@ -148,6 +148,12 @@ def _retry_locked_file(action):
     return action()
 
 
+def side_word(role) -> str:
+    """場內／場外 for what a person reads (internal / external are the
+    program's own names: they stood in boxes and on the record page)."""
+    return {"internal":"場內","external":"場外"}.get(role,str(role))
+
+
 class AutoEntryJournal:
     """Durable acknowledgement barrier against accidental repeated entries."""
     def __init__(self, path: Path):
@@ -507,14 +513,14 @@ class AutoEntryWorkflow:
         self.journal.reserve_verified_rescue(
             key,role,proof.original_broker_order_id
         )
-        self.log(f"{role} 有最終拒單證明，僅嘗試補開一次。")
+        self.log(f"{side_word(role)}有最終拒單證明，僅嘗試補開一次。")
         pos=self._submit_and_confirm(
             platform,role,direction,lot,account,baseline,
             symbol,key,submit_deadline=recovery_deadline
         )
         self.journal.record_verified_leg(key,role,pos)
         self.journal.record(key,"rescue_confirmed",role)
-        self.log(f"{role} 補單已唯一成交確認：{pos.ticket}")
+        self.log(f"{side_word(role)}補單已唯一成交確認：{pos.ticket}")
         return pos
 
     @staticmethod
@@ -618,11 +624,11 @@ class AutoEntryWorkflow:
                     platform,role,baseline,direction,volume,account,symbol,key
                 )
             self.log(
-                f"{role} {platform} 已送單、另一邊沒有送出："
+                f"{side_word(role)} {platform} 已送單、另一邊沒有送出："
                 +(f"讀到成交 {pos.ticket}。" if pos is not None else "還讀不到成交。")
             )
         except Exception as exc:
-            self.log(f"{role} {platform} 已送單、另一邊沒有送出，成交讀取失敗：{exc}")
+            self.log(f"{side_word(role)} {platform} 已送單、另一邊沒有送出，成交讀取失敗：{exc}")
 
     @timed_operation("成交結果補讀")
     def _visual_second_chance(
@@ -646,7 +652,7 @@ class AutoEntryWorkflow:
             except AutomationError as exc:
                 # The adapter failed to read an authoritative current
                 # snapshot. Allow another read; never treat this as empty.
-                self.log(f"{role} {platform} 持倉補讀未成功：{exc}")
+                self.log(f"{side_word(role)} {platform} 持倉補讀未成功：{exc}")
             else:
                 newly_seen = [p for p in observed if p.ticket not in previous]
                 if len(newly_seen) == 1 and len(observed) == len(baseline) + 1:
@@ -661,7 +667,7 @@ class AutoEntryWorkflow:
                         remember(platform,role,position)
                     self.journal.record_verified_leg(key, role, position)
                     self.log(
-                        f"{role} {platform} 補讀辨識到原本已成交持倉："
+                        f"{side_word(role)} {platform} 補讀辨識到原本已成交持倉："
                         f"{position.ticket}；沒有重新送單；"
                         f"補讀耗時 {(time.perf_counter()-started)*1000:.0f}ms。"
                     )
@@ -670,7 +676,7 @@ class AutoEntryWorkflow:
                     {p.ticket for p in observed} != previous
                 ):
                     raise RecoveryRequired(
-                        f"{role} {platform} 補讀發現不唯一／不符合基準的"
+                        f"{side_word(role)} {platform} 補讀發現不唯一／不符合基準的"
                         "持倉變化，不能推定未成交或自動補單；"
                         f"補讀耗時 {(time.perf_counter()-started)*1000:.0f}ms。"
                     )
@@ -745,7 +751,7 @@ class AutoEntryWorkflow:
             phase_times["成交資料核對"]=(time.perf_counter()-validate_started)*1000
             self.journal.record(key,f"filled_{role}",f"ticket={pos.ticket}")
             self.journal.note_leg_fill(key,role,pos)
-            self.log(f"{role} {platform} 成交已確認：{pos.ticket}")
+            self.log(f"{side_word(role)} {platform} 成交已確認：{pos.ticket}")
             return pos
         finally:
             elapsed=(time.perf_counter()-started)*1000
@@ -855,14 +861,14 @@ class AutoEntryWorkflow:
             positions=timed_call("核對目前持倉",self.port.snapshot_positions,
                                  platform,role,platform=platform,role=role)
             if not isinstance(positions,(tuple,list)):
-                raise RecoveryRequired(f"{role} 持倉讀取失敗，不能判定空倉。")
+                raise RecoveryRequired(f"{side_word(role)}持倉讀取失敗，不能判定空倉。")
             if len(positions)>1:
-                raise RecoveryRequired(f"{role} 需要恰有一筆可核對持倉，停止恢復操作。")
+                raise RecoveryRequired(f"{side_word(role)}需要恰有一筆可核對持倉，停止恢復操作。")
             if positions:
                 position=positions[0]
                 if (expected_tickets and expected_tickets.get(role)
                         and position.ticket != expected_tickets[role]):
-                    raise RecoveryRequired(f"{role} 持倉編號已改變，停止恢復操作。")
+                    raise RecoveryRequired(f"{side_word(role)}持倉編號已改變，停止恢復操作。")
                 direction,values=(
                     (instruction.internal_direction,instruction.internal)
                     if role=="internal" else
@@ -876,14 +882,20 @@ class AutoEntryWorkflow:
                 raise RecoveryRequired("補進場別無效，未送單。")
             other="external" if missing_role=="internal" else "internal"
             if snapshots[missing_role]:
-                raise RecoveryRequired(f"{missing_role} 目前仍有持倉，不會重複進場。")
+                raise RecoveryRequired(f"{side_word(missing_role)}目前仍有持倉，不會重複進場。")
             if len(snapshots[other])!=1:
-                raise RecoveryRequired(f"{other} 需要恰有一筆可核對持倉，才允許單邊重進。")
+                raise RecoveryRequired(f"{side_word(other)}需要恰有一筆可核對持倉，才允許單邊重進。")
         self.log("恢復前持倉審查："+"；".join(
             f"{'場內' if role=='internal' else '場外'}{'有持倉' if positions else '無持倉'}"
             for role,positions in snapshots.items()
         )+"，帳戶與持倉資料已核對。")
         return accounts,snapshots
+
+    def _send_key_presses(self):
+        """How many times the port was about to press a send key (None: the
+        port does not say, and then nothing is concluded from it)."""
+        value=getattr(self.port,"click_attempts",None)
+        return value if isinstance(value,int) and not isinstance(value,bool) else None
 
     @timed_operation("單側重新進場")
     def run_single_leg_test(
@@ -931,7 +943,7 @@ class AutoEntryWorkflow:
                 or (other_position.direction=="SELL" and not
                     other_position.tp<other_position.entry_price<other_position.sl)):
             raise RecoveryRequired(
-                f"{other} 現有持倉缺少可確認的 SL／TP，停止單邊重進。"
+                f"{side_word(other)}現有持倉缺少可確認的 SL／TP，停止單邊重進。"
             )
         remember=getattr(self.port,"remember_verified_position_role",None)
         if callable(remember):
@@ -1060,7 +1072,7 @@ class AutoEntryWorkflow:
                 if (len(current[side])!=1 or
                         current[side][0].ticket!=expected_tickets[side]):
                     raise RecoveryRequired(
-                        f"單邊重進後 {side} 持倉與預期不符，停止後續操作。"
+                        f"單邊重進後{side_word(side)}持倉與預期不符，停止後續操作。"
                     )
             if draw_tv:
                 tv_started=time.perf_counter()
@@ -1080,7 +1092,7 @@ class AutoEntryWorkflow:
         except Exception as exc:
             self.journal.record(self.last_key,"attention_required",str(exc))
             raise RecoveryRequired(
-                f"單邊重進測試在 {role} 階段中斷；不會再次送單。原因：{exc}"
+                f"單邊重進測試在{side_word(role)}階段中斷；不會再次送單。原因：{exc}"
             ) from exc
 
     @timed_operation("單側平倉")
@@ -1143,7 +1155,7 @@ class AutoEntryWorkflow:
         )
         if len(positions)!=1:
             raise RecoveryRequired(
-                f"{role} 持倉不是唯一一筆；不會猜測要平哪一筆。"
+                f"{side_word(role)}持倉不是唯一一筆；不會猜測要平哪一筆。"
             )
         position=positions[0]
         if expected_ticket is not None and position.ticket!=expected_ticket:
@@ -1285,6 +1297,7 @@ class AutoEntryWorkflow:
                             entry_kind="single")
         self.journal_current_attempt=True
         reached={"click":before_click is None}
+        presses_at_start=self._send_key_presses()
 
         def gate():
             before_click()
@@ -1296,15 +1309,22 @@ class AutoEntryWorkflow:
                 before_click=gate if before_click is not None else None,
             )
         except BaseException:
+            presses=self._send_key_presses()
             if not reached["click"]:
                 # Stopped while waiting for zero: the click never happened.
                 self.journal.record(key,"cancelled_before_click","倒數中取消，未送單")
+            elif presses is not None and presses==presses_at_start:
+                # Stopped or refused in the port's own last check: it counts
+                # a press before making it, and counted none. Without this
+                # the next try was refused as 「上次單邊進場的結果尚未完整
+                # 確認」 though no key had been pressed (2026-12-25).
+                self.journal.record(key,"cancelled_before_click","送單前停止，未送單")
             raise
         self.journal.record_verified_leg(key,role,pos)
         if role=="internal":
             self.port.verify_internal_protection(pos,side.sl_points,side.tp_points)
         self.journal.record(key,"complete",pos.ticket)
-        self.log(f"單邊進場完成：{role} {platform} {pos.ticket}，成交價 {pos.entry_price}")
+        self.log(f"單邊進場完成：{side_word(role)} {platform} {pos.ticket}，成交價 {pos.entry_price}")
         return pos
 
     @timed_operation("雙邊自動進場")
@@ -1323,6 +1343,12 @@ class AutoEntryWorkflow:
             ) -> tuple[Position,Position]:
         self.last_key = None
         self.journal_current_attempt = False
+        self.sent_nothing = False
+        # What the receipt may NOT talk away (2026-12-25): a position that
+        # is in an account, and an earlier attempt whose end is unknown.
+        self.account_had_positions = False
+        self.earlier_attempt_unsettled = False
+        self._presses_at_start = self._send_key_presses()
         self._test_delay_expired_role = None
         precheck_started=time.perf_counter()
         self.guard()
@@ -1341,11 +1367,12 @@ class AutoEntryWorkflow:
         if authorized_reentry_id and not authorized_reentry_id.strip():
             raise AutomationError("重新進場識別碼無效；尚未送單。")
         if fast_pair and (internal_platform, external_platform) not in {
-            ("cTrader", "MT5"), ("MT5", "cTrader"),
+            # cTrader on both sides (使用者 2026-12-28): the two windows are
+            # told apart by their account, read fresh before every press.
+            ("cTrader", "MT5"), ("MT5", "cTrader"), ("cTrader", "cTrader"),
         }:
             raise AutomationError(
-                "快速雙邊目前只支援 cTrader + MT5 的已核對帳戶"
-                "（兩者場內／場外可互換）；本次未送單。"
+                "兩邊都是 MT5 時還不能自動進場；本次未送單。"
             )
         # The fill workflow leaves MT5/external on top. Verify its identity
         # first, then switch to internal; never guess stale HWND coordinates.
@@ -1368,6 +1395,7 @@ class AutoEntryWorkflow:
             details=str(existing.get("details",""))
             expected=(key,status,stamp,details)
             retryable=self.retryable_duplicate(existing)
+            self.earlier_attempt_unsettled = not retryable
             manual_possible=self.manual_review_possible(existing)
             if (duplicate_confirmation!=expected or
                 (not retryable and not
@@ -1392,12 +1420,14 @@ class AutoEntryWorkflow:
             external_platform,"external",
             platform=external_platform,role="external",
         )
+        self.account_had_positions = bool(before_e)
         show_ctrader(internal_platform,"internal")
         before_i=timed_call(
             "讀取交易前持倉",self.port.snapshot_positions,
             internal_platform,"internal",
             platform=internal_platform,role="internal",
         )
+        self.account_had_positions = bool(before_i or before_e)
         position_read_ms=(time.perf_counter()-positions_started)*1000
         self.log(
             "交易前讀取耗時："
@@ -1412,8 +1442,8 @@ class AutoEntryWorkflow:
             if (not existing or not manual_reconciliation_confirmed
                 or duplicate_confirmation is None):
                 raise AutomationError(
-                    "已選帳戶存在持倉。請先核對兩個帳戶的交易歷史，"
-                    "使用舊交易紀錄的明確確認流程；不會新增訂單。"
+                    "已選帳戶存在持倉，這次沒有送出新的訂單。"
+                    "請先到平台核對原本的持倉；要再進一筆，先把原本的平掉。"
                 )
             if len(before_i)!=1 or len(before_e)!=1:
                 raise RecoveryRequired(
@@ -1528,6 +1558,9 @@ class AutoEntryWorkflow:
                 ),
             )
         self.journal.record(key,"prepared","兩側預檢完成")
+        # Both accounts were read empty and an earlier record, if any, was
+        # reviewed and put away: from here it is this attempt alone.
+        self.earlier_attempt_unsettled = False
         self.journal_current_attempt = True
         precheck_finished=time.perf_counter()
         self.log(
@@ -1729,7 +1762,7 @@ class AutoEntryWorkflow:
                         uncertainty.pop(missing_role)
                 if uncertainty:
                     states=[
-                        f"{role}: "+("已確認成交" if role in verified
+                        f"{side_word(role)}："+("已確認成交" if role in verified
                                      else "尚未確認成交，不能推定拒單")
                         for role in ("internal","external")
                     ]
@@ -1956,13 +1989,41 @@ class AutoEntryWorkflow:
             self.log("雙邊自動進場、成交核對及已啟用的後續步驟完成。")
             return first,second
         except Exception as exc:
+            status=self.journal.status(key)
+            # 「sending_…」 is written before the port's own last check, so a
+            # stop or an error in that check was said as 「可能有單邊持倉」
+            # though no key had been pressed. Only when the port itself
+            # says it pressed nothing in this run - and no account held a
+            # position at its start - is it the same case as 「prepared」.
+            presses=self._send_key_presses()
+            pressed_nothing=(
+                str(status).startswith("sending_")
+                and presses is not None
+                and presses==self._presses_at_start
+                and not self.account_had_positions
+                and not self.earlier_attempt_unsettled
+            )
+            if status=="prepared" or pressed_nothing:
+                # Still 「prepared」: each send is recorded as sending_…
+                # BEFORE its click (the fast pair above, _submit_and_confirm),
+                # so this attempt clicked no send key. It is recorded and
+                # said as that, not as 「可能有單邊持倉」 (2026-12-25).
+                self.journal.record(key,"pre_submit_aborted",str(exc))
+                self.sent_nothing=True
+                raise
             # Persist uncertainty, do not auto-close, retry a submit, or
             # blindly hedge the other side. No hidden recovery actions.
+            # Both sides confirmed and a later step failed (場外 SL／TP):
+            # 「可能有單邊持倉」 was said under a box that said both were in.
+            both_in=bool((self.journal.entry(key) or {}).get("confirmed_both"))
             self.journal.record(key,"attention_required",str(exc))
             raise RecoveryRequired(
-                "自動進場中斷，可能有單邊持倉。"
-                "已停下且不會重複送單或自行平倉；"
-                f"請人工確認兩邊帳戶後再處理。原因：{exc}"
+                ("兩邊都已成交，但後面的步驟沒有做完。" if both_in
+                 else "自動進場中斷，可能有單邊持倉。")
+                +"已停下且不會重複送單或自行平倉；"
+                +("請核對兩邊的止盈止損後再處理。" if both_in
+                  else "請人工確認兩邊帳戶後再處理。")
+                +f"原因：{exc}"
             ) from exc
 
     @timed_operation("完整測試情境")

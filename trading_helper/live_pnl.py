@@ -314,6 +314,8 @@ class LivePnlMonitor:
                     role = saved_role or (entry.get("mt5_role") if profile == entry["profile"] else None)
                     if role == "internal":
                         event["internal_closed_confirmed_at"] = time.time()
+                    if event["outcome"] is None and role and self._closed_by_hand(mt, ticket):
+                        event["by_hand"] = role
                     pnl = self._close_pnl(mt, ticket, role, event["outcome"], self._targets.get(ticket),
                                           estimate_other=not (entry.get("other_none")
                                                               and profile == entry["profile"]))
@@ -443,6 +445,19 @@ class LivePnlMonitor:
                 note_pnl_check(record)
         except Exception:
             pass
+
+    @staticmethod
+    def _closed_by_hand(mt, ticket) -> bool:
+        """Read-only: MT5's own deals say somebody closed it (computer,
+        phone, web, or a program). Not a stop-out, not when unreadable."""
+        try:
+            deals = mt.history_deals_get(position=int(ticket)) or ()
+            reasons = {int(getattr(d, "reason", -1)) for d in deals
+                       if int(getattr(d, "entry", -1)) in (1, 3)}
+        except Exception:
+            return False
+        # MT5 DEAL_REASON_CLIENT = 0, MOBILE = 1, WEB = 2, EXPERT = 3.
+        return bool(reasons) and reasons <= {0, 1, 2, 3}
 
     @staticmethod
     def _close_outcome(mt, ticket, mt5_role):

@@ -256,10 +256,13 @@ class TwoSidesTests(unittest.TestCase):
     def test_a_stop_during_the_check_presses_nothing(self):
         world = self.world()
         world.windows.calibrated_place.side_effect = lambda window, point: (setattr(world.emergency, "stopped", True), (window, 1, 1))[1]
-        with self.assertRaises(EmergencyStopped):
+        with self.assertRaises(EmergencyStopped) as stopped:
             world.run(IN, OUT)
         self.assertEqual(world.pressed, [])
-        self.assertEqual(world.results, ["場內：已緊急停止，沒有繼續。\n場外：已緊急停止，沒有繼續。"])
+        # (2026-12-26) told as 「已停止，沒有平倉。」 like a stopped countdown:
+        # no result 「請核對平台」 for a close of which no key was pressed.
+        self.assertEqual(world.results, [])
+        self.assertIs(stopped.exception._nothing_closed, True)
 
     def test_one_side_only_is_closed_as_before(self):
         world = self.world(internal=1)

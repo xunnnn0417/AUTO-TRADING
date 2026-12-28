@@ -90,6 +90,20 @@ def _monitor_says_none(app, profile) -> float:
     return 0.0
 
 
+def seen_now(app, profile, within=5.0) -> bool:
+    """目前持倉's MT5 read saw a position of it within the last seconds."""
+    monitor = getattr(app, "_live_pnl_monitor", None)
+    if (getattr(monitor, "_has_position", None) or {}).get(profile) is not True:
+        return False
+    for entry in (getattr(app, "_live_ctx", None) or {}).get("profiles") or ():
+        if entry.get("profile") == profile:
+            account = entry["account"]
+            key = (str(entry["terminal"]), account.account_id, str(account.server).casefold())
+            read = getattr(monitor, "_read_at", {}).get(key)
+            return read is not None and 0 <= time.monotonic() - read <= within
+    return False
+
+
 def holding(app, profile, rows) -> bool | None:
     """True 持倉中, False 沒有持倉, None 未確認 (no platform open / not read)."""
     from .close_inventory import likely_open

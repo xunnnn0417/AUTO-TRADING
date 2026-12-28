@@ -113,6 +113,7 @@ class ManualHistoryDialogTests(unittest.TestCase):
         self.ui.instruction=self.item
         self.ui.internal_platform.currentText.return_value="cTrader"
         self.ui.external_platform.currentText.return_value="MT5"
+        self.ui.emergency.event.is_set.return_value=False     # nobody pressed 停止
         self.data={
             "key":"key","retryable":False,"manual_review_possible":True,
             "entry":{

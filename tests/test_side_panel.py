@@ -993,6 +993,7 @@ class SideOriginNoticeTests(unittest.TestCase):
 
     def test_close_both_result_from_side_is_at_the_screen_bottom_middle(self):
         # Side panel too narrow: its 快訊 show at the bottom middle of the screen.
+        gui._SCREEN_TOASTS.clear()        # (one another test's window left there would push this one up)
         panel = self.open_panel()
         seen = self.shown_boxes()
         self.w._close_both_from_side = True
