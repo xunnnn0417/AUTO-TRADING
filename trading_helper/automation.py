@@ -16,7 +16,7 @@ from .products import (
     contract_record, platform_contract, foreign_money_reading, index_currency_block,
     index_product,
     learned_contract, lot_for_contract, same_contract, sheet_contract,
-    usd_per_point, pickable_index_code,
+    usd_per_point, pickable_index_code, load_position_codes,
 )
 from .test_mode import active_test_symbol_override, effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
@@ -172,6 +172,15 @@ class PlatformAutomation:
         # (platform, role) -> (cTrader window, product its order panel showed
         # at the last check): gold is not checked twice while unchanged.
         self.product_seen: dict[tuple[str, str], tuple] = {}
+
+    @property
+    def config(self) -> dict[str, Any]:
+        return self._config
+
+    @config.setter
+    def config(self, config: dict[str, Any]) -> None:
+        self._config = config           # another 方案, too: its cTrader codes
+        load_position_codes(config)
 
     def _learned_key(self, kind, platform, role, symbol):
         return (kind, ctrader_learned_key(

@@ -4,7 +4,8 @@ Synthetic native grid only; no broker mouse/keyboard access.
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from trading_helper import products
 from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.auto_entry import DemoAccount, AutoEntryWorkflow
 from trading_helper.windows import AutomationError
@@ -104,8 +105,10 @@ class CTraderLotReadbackTests(unittest.TestCase):
         self.places((0,280,1400,330))
         self.assertEqual(self.port._ctrader_row_places,{("external","9"):(1,2,3,4)})
 
-    def test_an_index_under_a_short_code_is_known(self):
-        self.assertEqual(self.places((0,60,1400,110),symbol="NDX")[0],"NAS100")
+    def test_an_index_under_a_learned_code_is_known(self):
+        self.assertEqual(self.places((0,60,1400,110),symbol="NDX")[0],"NDX")
+        with patch.dict(products._HELD_CODES,{"NDX":"NAS100"}):
+            self.assertEqual(self.places((0,60,1400,110),symbol="NDX")[0],"NAS100")
         self.assertEqual(self.places((0,60,1400,110),symbol="US100.cash")[0],"US100.cash")
 
     def read(self,*headers):

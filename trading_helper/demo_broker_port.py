@@ -12,10 +12,14 @@ import hashlib
 import os
 import re
 import time
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position, same_symbol
-from .products import INDEX_PRODUCTS, ctrader_position_symbol, gold_code, gold_name, index_name_matches, index_product, ordinary_code
+from .products import (
+    INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code,
+    position_symbol, remember_position_code,
+)
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
@@ -136,6 +140,9 @@ class DemoUiBrokerPort:
         # same broker window's possibly shared title binding.
         # Ticket values can overlap across two separate brokers.
         self._ticket_role: dict[tuple[str, str], str] = {}
+        # (platform, role): the product whose full name the order panel showed
+        # at the last check - the one right before Send.
+        self._named: dict[tuple[str, str], str] = {}
         self._pending_modify_windows: dict[tuple[str, str], object] = {}
         # role: the MT5 order window the last order was sent from.
         self._sent_order_windows: dict[str, object] = {}
@@ -323,6 +330,7 @@ class DemoUiBrokerPort:
         """Which product this cTrader window's order panel showed at its last
         check ("" = another one): the fill skips the extra check before
         typing while nothing changed; the check at Send stays."""
+        self._named[(platform,role)]=symbol
         seen=getattr(self.automation,"product_seen",None)
         if isinstance(seen,dict):
             seen[(platform,role)]=(getattr(win,"handle",None),symbol)
@@ -381,15 +389,16 @@ class DemoUiBrokerPort:
 
     def ctrader_symbol_codes(self, platform, role, symbol):
         """What to type in cTrader's product search, in order: the code this
-        方案 picked before, then the usual codes (IC: JP225, Lark: JPN225)."""
+        方案 picked before, the one its position was shown under (chosen by
+        hand: NDX), then the usual codes (IC: JP225, Lark: JPN225)."""
         index=index_product(symbol)
         usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
                else (*index.aliases,*index.more[:4]) if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
-        learned=reader("code",platform,role,symbol) if reader is not None else ""
+        learned=[reader(kind,platform,role,symbol) for kind in ("code","held")] if reader is not None else []
         codes=[]
-        for code in (learned,*usual):
+        for code in (*learned,*usual):
             code=str(code or "").strip().upper()
             if code and code not in codes:
                 codes.append(code)
@@ -1076,7 +1085,7 @@ class DemoUiBrokerPort:
             if rr.top>=h.bottom-2 and rr.bottom<=edge+2 and place[2]-place[0]>=20:
                 places[(role,ticket)]=place
             found.append(Position(
-                ticket,account.account_id,platform,ctrader_position_symbol(values["symbol"]),
+                ticket,account.account_id,platform,position_symbol(values["symbol"]),
                 self._side(values["direction"]),
                 self._ctrader_quantity_lots(values["quantity"]),
                 self._decimal(values["entry price"]),
@@ -1857,6 +1866,21 @@ class DemoUiBrokerPort:
             )
         return self.snapshot_positions(platform, role)
 
+    def as_ordered(self,platform,role,position,direction,volume):
+        """The one position that is new after LAB's own order. cTrader shows it
+        under a code only; when LAB does not know that code, the full name
+        checked right before Send says what it is, and the code is learned."""
+        wanted=self._named.get((platform,role),"")
+        if ("MT5" in platform.upper() or not wanted or same_symbol(position.symbol,wanted)
+                or position.direction!=direction or position.volume!=volume
+                or not remember_position_code(position.symbol,wanted)):
+            return position
+        writer=getattr(self.automation,"learn_ctrader",None)
+        if writer is not None:
+            writer("held",platform,role,wanted,position.symbol)
+        self.log(f"cTrader 把這個商品的持倉寫成「{position.symbol}」，已記住。")
+        return replace(position,symbol=position_symbol(position.symbol))
+
     def confirm_new_position(self,platform,role,baseline,direction,volume,account_id):
         previous={p.ticket for p in baseline}
         deadline=time.monotonic()+15
@@ -1886,6 +1910,7 @@ class DemoUiBrokerPort:
                     self.remember_verified_position_role(
                         platform,role,newer[0]
                     )
+                    newer=[self.as_ordered(platform,role,newer[0],direction,volume)]
                     if role=="internal" and "MT5" not in platform.upper():
                         # cTrader 場內 only: its fill read is the same full
                         # read as the check's (MT5's allows pending orders).

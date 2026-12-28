@@ -660,6 +660,9 @@ class AutoEntryWorkflow:
                 newly_seen = [p for p in observed if p.ticket not in previous]
                 if len(newly_seen) == 1 and len(observed) == len(baseline) + 1:
                     position = newly_seen[0]
+                    named = getattr(self.port, "as_ordered", None)
+                    if callable(named):
+                        position = named(platform, role, position, direction, volume)
                     self._validate_position(
                         position, platform, direction, volume, account, symbol
                     )

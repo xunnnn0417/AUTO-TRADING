@@ -44,7 +44,7 @@ class MatcherTests(unittest.TestCase):
 
 class CodesAndLineTests(unittest.TestCase):
     def port(self, learned=""):
-        automation = SimpleNamespace(learned_ctrader=lambda *args: learned)
+        automation = SimpleNamespace(learned_ctrader=lambda kind, *_: learned if kind == "code" else "")
         port = DemoUiBrokerPort.__new__(DemoUiBrokerPort)
         port.automation = automation
         return port

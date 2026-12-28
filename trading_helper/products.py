@@ -21,6 +21,7 @@ Index specs are looked up in advance, never typed by the user:
 """
 from __future__ import annotations
 
+import json
 import re
 
 from dataclasses import dataclass
@@ -66,9 +67,6 @@ class IndexProduct:
     # Other brokers' codes for the same index, tried after the usual ones.
     # Never a word that is also a share or another index (NDX, DAX, DOW).
     more: tuple[str, ...] = ()
-    # cTrader only: codes without the number. Shares and funds are called
-    # DAX and DOW elsewhere, so MT5 titles are never matched with these.
-    held: tuple[str, ...] = ()
     # Its full name besides `keywords`: the words, then the number.
     words: str = ""
     number: str = ""
@@ -85,7 +83,6 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
         ("NAS100", "那斯達克", "那斯達克100", "納斯達克", "納斯達克100"),
         ("nasdaq", "us tech 100", "ustec", "nas100", "us100"),
         more=("NDX100", "USTECH100", "NSDQ100", "USNDAQ100", "USTECH", "USA100", "NASDAQ100"),
-        held=("NDX", "NASDAQ", "NSDQ"),
         words="nasdaq|nas|ndx|nsdq|ndaq|ustech|us tech|tech|ustec|usa?", number="100",
     ),
     "US30": IndexProduct(
@@ -94,7 +91,6 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
         ("US30", "道瓊", "道瓊30", "道瓊工業"),
         ("dow jones", "wall street 30", "us30", "dj30", "ws30"),
         more=("DJI30", "USA30", "DOW30"),
-        held=("DJI", "DOW", "DJIA"),
         words="dow jones|dow|dji?|wall st(?:reet)?|ws|usa?", number="30",
     ),
     # Full GooeyTrade names of the indices below are not known yet: they are
@@ -105,7 +101,6 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
         ("SPX500", "US500", "標普", "標普500"),
         ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500"),
         more=("USA500",),
-        held=("SPX",),
         words="s ?& ?p|spx|sp|usa?", number="500",
     ),
     # Lark (GooeyTrade) GER40 €1, JPN225 ¥100 per point per lot; Bybit MT5
@@ -116,7 +111,6 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
         ("GER40", "DE40", "德指", "德國40", "DAX"),
         ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30"),
         "EUR", more=("DEU40", "GERMANY40"),
-        held=("DAX",),
         words="german dax|dax|germany|german|ger|deu?", number="40|30",
     ),
     "JPN225": IndexProduct(
@@ -125,7 +119,6 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
         ("JPN225", "JP225", "日經", "日經225"),
         ("nikkei", "japan 225", "jpn225", "jp225"),
         "JPY", Decimal("1"), (Decimal("1"),), more=("NK225", "JAPAN225"),
-        held=("NIKKEI", "N225", "NKY"),
         words="japan nikkei|nikkei|nk|ni|japan|jpn?", number="225",
     ),
 }
@@ -254,19 +247,41 @@ def ordinary_code(text, symbol) -> bool:
         str(text or "").strip().upper()))
 
 
-def ctrader_position_symbol(text) -> str:
-    """The code of a position cTrader shows, as LAB knows it. Before an order
-    cTrader shows only the full name (「Nasdaq 100 Index」, checked) and only
-    this code after it: an index it took as NDX must not be called another
-    product, or gold, once it is in (NAS100USD, US100Cash too). Every other
-    code stays as it is."""
+# cTrader shows only a product's full name before an order (that is checked)
+# and only its code after it, and brokers write codes in more ways than any
+# list holds (US 30, NAS100ft, GDAXI). So the code is learned from the position
+# LAB's own order opened under a checked name; every later read knows it.
+_HELD_CODES: dict[str, str] = {}
+
+
+def position_symbol(text) -> str:
+    """The code of a position cTrader shows, as LAB knows it."""
     code = str(text or "").strip()
-    if index_product(code) is None:
-        for product in INDEX_PRODUCTS.values():
-            if re.fullmatch(rf"[.#]?(?:{'|'.join(product.codes + product.held)})(?:[/._-]?{product.currency})?"
-                            rf"{_INDEX_ENDING}[.+#!_-]?", code.upper()):
-                return product.code
-    return code
+    return _HELD_CODES.get(code.upper(), code)
+
+
+def remember_position_code(text, symbol) -> bool:
+    """Learn it. Never for a code that says what it is by itself (gold,
+    an index, a currency pair, bitcoin): then it is that."""
+    code, name = str(text or "").strip().upper(), _plain(text)
+    code_of = lambda item: item.code if item is not None else ""
+    product = code_of(index_product(symbol)) or ("XAUUSD" if gold_code(symbol) else "")
+    says = code_of(index_product(name)) or ("XAUUSD" if gold_position(name) else "")    # US 30: US30
+    if not name or not product or says not in ("", product) or _OTHER_PRODUCT.fullmatch(name):
+        return False
+    _HELD_CODES[code] = product
+    return True
+
+
+def load_position_codes(config) -> None:
+    """Those learned earlier, kept with the 方案."""
+    learned = config.get("ui", {}).get("ctrader_learned", {}) if isinstance(config, dict) else {}
+    for key, entry in learned.items() if isinstance(learned, dict) else ():
+        try:
+            if entry.get("held"):
+                remember_position_code(entry["held"], json.loads(key)[4])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            continue
 
 
 _GOLD_HELD = re.compile(
@@ -318,17 +333,20 @@ def index_name_matches(product: IndexProduct, text) -> bool:
 
 
 def pickable_index_code(text, index: IndexProduct) -> int:
-    """A code read in cTrader's own list that LAB may choose for this index:
-    one it also knows once the position is in. Not a future (US100_Z26, US30-M)
-    or a mini. 0: no; 2 before 1: US100.cash before US100.x."""
-    code = str(text or "").strip().upper()
-    if index_product(code) is None:
-        return 2 * (ctrader_position_symbol(code) == index.code)     # NDX, NAS100USD
-    ending = next((code.lstrip("#.")[len(alias):] for alias in sorted(index.codes, key=len, reverse=True)
-                   if code.lstrip("#.").startswith(alias)), "")
-    if index_product(code) is not index or re.search(r"MINI|MICRO|FUT", ending):
+    """May LAB choose this code, read in cTrader's own list, for this index?
+    3 the usual contract (US100.cash), 2 its code with another ending
+    (US100.x), 1 not known (NDX: the full name decides), 0 no: another
+    product, a mini or a future (US100_Z26, US30-M)."""
+    code = _plain(text)
+    if not code or re.search(r"MINI|MICRO|FUT|[_-](?:[A-Z]\d{1,2}|[A-Z]{3}\d{2,4})$", code):
         return 0
-    return 2 if ordinary_code(code, index.code) else int(bool(re.fullmatch(r"[.+#!_-]?[A-Z]{2,}|\.[A-Z]", ending)))
+    if ordinary_code(code, index.code):
+        return 3
+    ending = next((code.lstrip("#.")[len(alias):] for alias in sorted(index.codes, key=len, reverse=True)
+                   if code.lstrip("#.").startswith(alias)), None)
+    if ending is not None:
+        return 0 if re.search(r"\d|^[_-][A-Z]$", ending) else 2
+    return 0 if index_product(code) or gold_position(code) or _OTHER_PRODUCT.fullmatch(code) else 1
 
 
 def is_foreign_index(symbol) -> bool:
