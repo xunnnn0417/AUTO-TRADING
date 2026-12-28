@@ -15,6 +15,7 @@ from .uia_inventory import (
     fresh_controls, INPUT_TYPES, ACCOUNT_ID, ACCOUNT_DETAILS_ID,
 )
 from .phase_timing_report import timed_phase
+from .products import gold_code, gold_name
 
 
 def note_window_touch(text: str) -> None:
@@ -41,6 +42,7 @@ UIA_FIELD_SETTLE_SECONDS = 3.0
 # A broker's own cTrader puts its name in front: 「IC Markets cTrader 5.12」
 # (GooeyTrade's has its own rule below).
 _CTRADER_BROKER = r"(?:(?!GooeyTrade\b|About\b|關於|关于|Welcome\b)[^\s:|-][^:|-]{0,30}\s)?"
+_PLAIN_CTRADER_TITLE = r"^(?:cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?|.+?\s+-\s+cTrader\s+\d+(?:\.\d+)+)$"
 CTRADER_MAIN_TITLE = (rf"^(?:{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
                       rf"|.+?\s+-\s+{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+)$")
 GOOEY_MAIN_TITLE = (r"^(?:GooeyTrade(?:\s|$)"
@@ -61,6 +63,23 @@ def mt5_title_code(title) -> str:
     a chart (「XAUUSD+,M5」)."""
     text = re.sub(r"^\s*(?:Order|訂單|订单)\s*[:：]\s*", "", str(title or ""), flags=re.IGNORECASE)
     return re.split(r"[,，]", text, maxsplit=1)[0].strip()
+
+
+def mt5_title_is_gold(title) -> bool:
+    """Gold by its code (「XAUUSDm,M5」, 「GOLD#」). GOLD is also a mining
+    company's share: an order window's 「GOLD, Barrick Gold Corporation」 is
+    not, 「GOLD, Gold vs US Dollar」 is."""
+    text = str(title or "")
+    code = mt5_title_code(text)
+    if not gold_code(code):
+        return False
+    if code.upper().startswith("XAUUSD"):
+        return True
+    order = re.match(r"^\s*(?:Order|訂單|订单)\s*[:：]", text, re.IGNORECASE)
+    says = re.split(r"[,，]", text, maxsplit=1)[1:]
+    if not order and (not says or re.fullmatch(r"\s*(?:M\d+|H\d+|D1|W1|MN1?|Daily|Weekly|Monthly)\s*", says[0], re.IGNORECASE)):
+        return True                     # a chart: only its code is written
+    return bool(says) and gold_name(says[0])
 
 
 def windows_scale(handle, default: float = 1.0) -> float:
@@ -896,6 +915,21 @@ class WindowController:
             window, title_pattern, main_title, width, height, platform
         )
 
+    def _is_broker_main(self, window: WindowInfo, main_title: str) -> bool:
+        """A title with a broker's name in front of cTrader (「IC Markets
+        cTrader 5.12」) counts only on a window of cTrader itself: a web page
+        「New cTrader 5.12 - YouTube」 made the real one ambiguous."""
+        title = str(window.title or "")
+        if not re.match(main_title, title, re.IGNORECASE):
+            return False
+        if main_title != CTRADER_MAIN_TITLE:
+            return True
+        program = self.window_program(window.handle)
+        if re.match(_PLAIN_CTRADER_TITLE, title, re.IGNORECASE):
+            return program not in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe")
+        return ("ctrader" in program
+                and not re.search(r"\b(?:what|new|about|update|release|install|setup)", title, re.IGNORECASE))
+
     @staticmethod
     def _broker_main_title(platform: str, title_pattern: str) -> str:
         # Legacy GooeyTrade settings are migrated into the current cTrader
@@ -939,7 +973,7 @@ class WindowController:
         main_title = self._broker_main_title(platform, title_pattern)
         matches = [
             window for window in candidates
-            if re.match(main_title, str(window.title or ""), re.IGNORECASE)
+            if self._is_broker_main(window, main_title)
         ]
         account = str(expected_account or "").strip()
         key = (platform, title_pattern, account)
@@ -1064,7 +1098,7 @@ class WindowController:
                 candidates = []
             fresh = [
                 candidate for candidate in candidates
-                if re.match(main_title, str(candidate.title or ""), re.IGNORECASE)
+                if self._is_broker_main(candidate, main_title)
             ]
             selected = next((candidate for candidate in fresh
                              if candidate.handle == window.handle), None)
@@ -1845,9 +1879,13 @@ class WindowController:
         charts = self.mt5_charts(main) or []
         if not charts:
             return ""          # no chart LAB can read: left as before
-        if active and any(handle == active and matches(symbol) for handle, symbol in charts):
+        # The usual code first; another one (GOLD) only without a chart of it.
+        sure = getattr(matches, "sure", matches)
+        wanted = sure if any(sure(symbol) for _, symbol in charts) else matches
+        if active and any(handle == active and wanted(symbol) for handle, symbol in charts):
             return ""
         hits = [(handle, symbol) for handle, symbol in charts if matches(symbol)]
+        hits.sort(key=lambda hit: not sure(hit[1]))
         if not hits:
             raise AutomationError(missing)
         target, symbol = hits[0]
@@ -2230,6 +2268,11 @@ class WindowController:
         buffer = ctypes.create_unicode_buffer(max(1, length + 1))
         user32.GetWindowTextW(root, buffer, length + 1)
         title = buffer.value.strip()
+        exe = self.window_program(root)
+        return self._COVER_LABELS.get(exe) or title or exe or "其他視窗"
+
+    def window_program(self, root: int) -> str:
+        """The file name of the program a window belongs to; "" unknown."""
         exe = ""
         try:
             import os
@@ -2245,7 +2288,7 @@ class WindowController:
                     kernel32.CloseHandle(handle)
         except Exception:
             pass
-        return self._COVER_LABELS.get(exe) or title or exe or "其他視窗"
+        return exe
 
     def _park_mouse(self, focused: WindowInfo) -> None:
         """Mouse to the middle of the platform's title bar: nothing there

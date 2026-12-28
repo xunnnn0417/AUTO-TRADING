@@ -20,7 +20,7 @@ from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
     AutomationError, EmergencyStopped, MODIFY_RETYPES, WindowInfo, WindowController,
-    mt5_title_account, mt5_title_code, windows_scale,
+    mt5_title_account, mt5_title_is_gold, windows_scale,
 )
 from .uia_inventory import (
     fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, PLACE_ORDER_IDS, PLACE_ORDER_TARGETS,
@@ -342,9 +342,12 @@ class DemoUiBrokerPort:
         tail=r"(?![A-Z0-9])" if index is not None else r"(?![A-Z])"
         patterns=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in accepted]
         gold=gold_code(verification_symbol)
-        return lambda text: (
-            any(p.search(str(text or "").upper()) for p in patterns)
-            or (gold and gold_code(mt5_title_code(text))))
+        sure=lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+        matches=lambda text: sure(text) or (gold and mt5_title_is_gold(text))
+        # With charts of both, XAUUSD+ is taken before a chart called GOLD
+        # (at some brokers that is a mining share).
+        matches.sure=sure
+        return matches
 
     def switch_symbol(self):
         """The product this fill must show, for switching; "" when the
@@ -446,6 +449,8 @@ class DemoUiBrokerPort:
     def _raise_if_panel_moved(panel) -> None:
         """The name box IS there, just not where the order panel's top puts
         it (the panel was scrolled): say so instead of 'wrong product'."""
+        if any(name and at_top for name,at_top in panel):
+            return                      # a name is at the top: another product
         if not any(name and not at_top for name,at_top in panel):
             return
         raise AutomationError(
@@ -952,10 +957,16 @@ class DemoUiBrokerPort:
         rows=timed_call("cTrader持倉列讀取",self._ctrader_rows,grid,
                         platform=platform,role=role)
         if not rows:
-            if not getattr(self,"view_only",False):
-                # Before an order: a column that cannot be read would only
-                # show once the first order is in (one side open).
-                self._ctrader_columns(grid,empty=True)
+            if self._before_order:
+                # A column that cannot be read would only show once the
+                # first order is in (one side open). Never after an order:
+                # there an empty list only means "not yet".
+                try:
+                    self._ctrader_columns(grid,empty=True)
+                except AutomationError:
+                    raise
+                except Exception:       # being redrawn: nothing to judge
+                    pass
             return ()
         row_count=int(grid.iface_grid.CurrentRowCount)
         if row_count != len(rows):
@@ -1266,6 +1277,17 @@ class DemoUiBrokerPort:
                 "未修改止盈止損。"
             )
         return row_indices[0],matched[0]
+
+    _before_order=False
+
+    def snapshot_before_order(self, platform, role) -> tuple[Position,...]:
+        """The read before the first order: also stops when the list, empty
+        now, would not be readable once a position is in it."""
+        self._before_order=True
+        try:
+            return self.snapshot_positions(platform,role)
+        finally:
+            self._before_order=False
 
     def snapshot_positions(
         self, platform, role, *, _window=None, allow_pending_orders=False
@@ -1737,9 +1759,10 @@ class DemoUiBrokerPort:
         position list behind it could not be used to change SL/TP, and the
         next entry would find it instead of a new one. Only the very window
         this order was sent from is closed, like its X: nothing is sent."""
-        sent=self._sent_order_windows.pop(role,None)
+        sent=self._sent_order_windows.get(role)
         if sent is None:
             return
+        closed=True
         try:
             import win32gui
             if not win32gui.IsWindow(sent.handle):
@@ -1749,8 +1772,12 @@ class DemoUiBrokerPort:
                 return
             closed=self.automation.windows.close_left_dialog(sent.handle)
         except Exception as exc:             # the fill stays confirmed
+            closed=False
             self.log(f"{platform} 下單後留下的視窗沒辦法關掉（{exc}），請手動關掉。")
             return
+        finally:
+            if closed:                       # else asked again before SL/TP
+                self._sent_order_windows.pop(role,None)
         self.log(f"{platform} 下單後留下的結果視窗已關閉。" if closed
                  else f"{platform} 下單後留下的視窗關不掉，請手動關掉。")
 

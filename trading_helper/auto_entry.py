@@ -22,7 +22,7 @@ import time
 import uuid
 
 from .windows import AutomationError
-from .products import gold_code, index_entry_block, index_product
+from .products import gold_position, index_entry_block, index_product
 from . import fill_progress
 from .recovery_policy import validate_terminal_rejection
 from .phase_timing_report import (
@@ -56,7 +56,7 @@ def _same_account_identity(current: DemoAccount, expected: DemoAccount) -> bool:
 def canonical_symbol(raw: str) -> str:
     s=str(raw).strip().upper()
     # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
-    if gold_code(s):
+    if gold_position(s):
         return "XAUUSD"
     index=index_product(s)
     if index is not None:
@@ -543,6 +543,10 @@ class AutoEntryWorkflow:
         return hashlib.sha256(
             json.dumps(parts,sort_keys=True,ensure_ascii=False).encode("utf-8")
         ).hexdigest()
+
+    def _read_before_order(self, platform: str, role: str):
+        read=getattr(self.port,"snapshot_before_order",None)
+        return (read if callable(read) else self.port.snapshot_positions)(platform,role)
 
     @staticmethod
     def _validate_position(pos: Position, platform: str, direction: str,
@@ -1244,7 +1248,7 @@ class AutoEntryWorkflow:
         ).hexdigest()
         self.last_key=key
         before=timed_call(
-            "讀取交易前持倉",self.port.snapshot_positions,platform,role,
+            "讀取交易前持倉",self._read_before_order,platform,role,
             platform=platform,role=role,
         )
         if before is None:
@@ -1414,14 +1418,14 @@ class AutoEntryWorkflow:
                 self.guard()
         show_ctrader(external_platform,"external")
         before_e=timed_call(
-            "讀取交易前持倉",self.port.snapshot_positions,
+            "讀取交易前持倉",self._read_before_order,
             external_platform,"external",
             platform=external_platform,role="external",
         )
         self.account_had_positions = bool(before_e)
         show_ctrader(internal_platform,"internal")
         before_i=timed_call(
-            "讀取交易前持倉",self.port.snapshot_positions,
+            "讀取交易前持倉",self._read_before_order,
             internal_platform,"internal",
             platform=internal_platform,role="internal",
         )

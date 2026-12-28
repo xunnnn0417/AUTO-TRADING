@@ -14,7 +14,7 @@ from trading_helper.margin_check import day_high_name_ok
 from trading_helper.products import gold_code, gold_name
 from trading_helper.uia_inventory import QUANTITY_UNIT_ID, SYMBOL_DESCRIPTION_ID
 from trading_helper.windows import (
-    CTRADER_MAIN_TITLE, AutomationError, WindowInfo, mt5_title_account, screen_photo,
+    CTRADER_MAIN_TITLE, AutomationError, WindowController, WindowInfo, mt5_title_account, screen_photo,
 )
 
 GOLD = "Gold vs US Dollar"
@@ -101,16 +101,18 @@ class UnitTests(unittest.TestCase):
 class PositionColumnsBeforeAnOrderTests(unittest.TestCase):
     HEADS = ("Symbol", "Quantity", "Direction", "Entry price", "SL", "TP", "Created (UTC+8)")
 
-    def read(self, heads, view_only=False):
+    def read(self, heads, before_order=True):
         port = DemoUiBrokerPort(MagicMock(), lambda text: None)
-        port.view_only = view_only
+        account = DemoAccount("cTrader", "11111111", "", None, True)
         grid = NS(descendants=lambda control_type: (
             [Text(head, 0, 0) for head in heads] if control_type == "HeaderItem" else []))
         with patch.object(port, "_ctrader_grid", return_value=grid), \
                 patch.object(port, "_ctrader_rows", return_value=[]), \
                 patch.object(port_module.time, "sleep"), \
                 patch.object(port_module.time, "monotonic", side_effect=(n / 2 for n in range(1000))):
-            return port._ctrader_positions("cTrader", "internal", DemoAccount("cTrader", "11111111", "", None, True))
+            port.inspect_account = lambda *_args, **_options: account
+            look = port.snapshot_before_order if before_order else port._snapshot_positions_for_fill_confirmation
+            return look("cTrader", "internal")
 
     def test_empty_list_with_every_column_is_no_position(self):
         self.assertEqual(self.read(self.HEADS), ())
@@ -125,7 +127,21 @@ class PositionColumnsBeforeAnOrderTests(unittest.TestCase):
     def test_no_names_at_all_or_only_looking_is_as_before(self):
         self.assertEqual(self.read(()), ())
         self.assertEqual(self.read(("", "")), ())
-        self.assertEqual(self.read(self.HEADS[:2], view_only=True), ())
+
+    def test_after_an_order_an_empty_list_is_only_not_yet(self):
+        # cTrader redraws the list when the fill comes in; stopping here left
+        # both sides open, called unconfirmed and without SL/TP.
+        self.assertEqual(self.read(self.HEADS[:2], before_order=False), ())
+        gone = MagicMock(side_effect=OSError("element not available"))
+        port = DemoUiBrokerPort(MagicMock(), lambda text: None)
+        port.inspect_account = lambda *_args, **_options: None
+        with patch.object(port, "_ctrader_grid", return_value=NS(descendants=gone)), \
+                patch.object(port, "_ctrader_rows", return_value=[]):
+            self.assertEqual(port._snapshot_positions_for_fill_confirmation("cTrader", "internal"), ())
+            gone.assert_not_called()
+            self.assertEqual(port.snapshot_before_order("cTrader", "internal"), ())
+            gone.assert_called()
+        self.assertFalse(port._before_order)
 
 
 class NamesOfOtherBrokersTests(unittest.TestCase):
@@ -141,11 +157,43 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
 
     def test_other_gold_products_are_not(self):
         accepts = DemoUiBrokerPort.mt5_symbol_matcher("XAUUSD")
-        for code in ("XAUEUR", "XAUUSDc", "GOLDEUR", "GOLDSILVER", "GOLD_Z6", "GOLD.fut", "GOLDmicro",
+        for code in ("XAUEUR", "XAUUSDc", "XAUUSDT", "GOLDEUR", "GOLDSILVER", "GOLD_Z6", "GOLD.fut", "GOLDmicro",
                      "XAGUSD", "EURUSD", "NAS100"):
             with self.subTest(code=code):
                 self.assertFalse(accepts(f"Order: {code}, Gold vs Euro") or gold_code(code))
-                self.assertNotEqual(canonical_symbol(code), "XAUUSD")
+                if code not in ("GOLD_Z6", "GOLD.fut"):      # (these: only once cTrader holds them)
+                    self.assertNotEqual(canonical_symbol(code), "XAUUSD")
+
+    def test_a_share_called_gold_is_not_gold(self):
+        accepts = DemoUiBrokerPort.mt5_symbol_matcher("GOLD")
+        for title in ("訂單: GOLD, Barrick Gold Corporation", "Order: GOLD.r, Gold Fields Ltd", "Order: GOLD",
+                      "訂單: GOLD, Gold Futures"):
+            self.assertFalse(accepts(title), title)
+        for title in ("訂單: GOLD, Gold vs US Dollar", "Order: GOLD#, Gold Spot", "Order: XAUUSDm, Example words",
+                      "GOLD,M5", "GOLD.r,Daily"):
+            self.assertTrue(accepts(title), title)
+
+    def test_the_usual_code_is_taken_before_a_chart_called_gold(self):
+        for charts, front, shown in (
+            ([(1, "GOLD"), (2, "XAUUSD+")], 1, 2), ([(3, "EURUSD"), (1, "GOLD"), (2, "XAUUSD+")], 3, 2),
+            ([(2, "XAUUSD+"), (1, "GOLD")], 2, 2), ([(3, "EURUSD"), (1, "GOLD")], 3, 1), ([(1, "GOLD")], 1, 1),
+        ):
+            controller, active = WindowController(MagicMock()), [front]
+
+            def send(_handle, message, wparam=0, _lparam=0):
+                if message == 0x0222:
+                    active[0] = wparam
+                return active[0]
+            controller._mt5_mdi_client, controller._send_message = (lambda _handle: 1), send
+            controller.mt5_charts = lambda _main: charts
+            controller.mt5_show_chart(NS(handle=9), DemoUiBrokerPort.mt5_symbol_matcher("GOLD"), "沒有圖表")
+            self.assertEqual(active[0], shown, charts)
+
+    def test_every_code_behind_an_accepted_ctrader_name_is_gold_afterwards(self):
+        for code in ("XAUUSD", "GOLDUSD", "GOLD/USD", "XAU", "XAU/USD", "SPOTGOLD", "GOLD.24", "GOLD_F", "XAUUSD.r"):
+            self.assertTrue(same_symbol(code, "GOLD"), code)
+        for code in ("XAUEUR", "GOLD/EUR", "GOLDSILVER", "XAUXAG", "XAUUSDT", "GOLDMAN", "SILVER", "NAS100", ""):
+            self.assertFalse(same_symbol(code, "GOLD"), code)
 
     def test_ctrader_names_of_gold(self):
         for name in (GOLD, "Gold", "Gold Spot", "Spot Gold", "XAU/USD", "Gold/US Dollar", "Gold vs. US Dollar"):
@@ -174,6 +222,24 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
         for title in ("Modify order or position - cTrader", "GooeyTrade cTrader 5.12.11", "cTrader",
                       "About cTrader 5.12.11", "Example - GooeyTrade cTrader 5.12.11"):
             self.assertFalse(main(title), title)
+
+    def test_a_page_about_ctrader_is_no_ctrader(self):
+        real = WindowInfo(10, "cTrader 5.12.11", 0, 0, 1920, 1030)
+        for title, program, count in (
+            ("What's New in cTrader 5.12.11", "ctrader.exe", 1), ("New cTrader 5.12 - YouTube - Google Chrome", "chrome.exe", 1),
+            ("cTrader 5.12 - YouTube - Google Chrome", "chrome.exe", 1),
+            ("IC Markets cTrader 5.12.11 | Download - Google Chrome", "chrome.exe", 1), ("IC Markets cTrader 5.12.11", "", 1),
+            ("IC Markets cTrader 5.12.11", "ctrader.exe", 2),
+        ):
+            controller = WindowController(MagicMock())
+            controller.list_windows = lambda: [WindowInfo(20, title, 0, 0, 900, 700), real]
+            controller.window_program = lambda handle: program if handle == 20 else "ctrader.exe"
+            with self.subTest(title=title, program=program), patch("trading_helper.fast_cores.platform_window"):
+                if count == 1:
+                    self.assertEqual(controller.find_broker_main("cTrader", platform="cTrader").handle, 10)
+                else:
+                    with self.assertRaisesRegex(AutomationError, "2 個"):
+                        controller.find_broker_main("cTrader", platform="cTrader")
 
     def test_prices_with_a_decimal_comma(self):
         for text, value in (("4,101.45", "4101.45"), ("4.101,45", "4101.45"), ("4 101.45", "4101.45"),

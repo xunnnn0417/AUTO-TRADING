@@ -142,7 +142,8 @@ def index_product(symbol) -> IndexProduct | None:
 
 # What brokers add to gold's code: XAUUSD+, XAUUSD.r, XAUUSDm, GOLD#. Not c
 # (cent accounts), not months or "fut" (futures).
-_GOLD_LETTERS = r"(?:M|I|R|S|X|Z|B|T|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH)"
+# Not T either: XAUUSDT is gold against Tether.
+_GOLD_LETTERS = r"(?:M|I|R|S|X|Z|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH)"
 _GOLD_CODE = re.compile(
     r"XAUUSD(?![A-Z]).*"
     rf"|(?:XAU/?USD|GOLD)(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")
@@ -155,6 +156,23 @@ def gold_code(text) -> bool:
     XAUEUR, GOLDSILVER, GOLD_Z6 are not. The money per point is still
     checked on the platform before anything is typed."""
     return bool(_GOLD_CODE.fullmatch(str(text or "").strip().upper()))
+
+
+_GOLD_HELD = re.compile(
+    r"(?:SPOT[^A-Z0-9]?)?(?:XAU|GOLD)(?:[^A-Z0-9]?(?:USD|SPOT))*"
+    rf"(?:{_GOLD_LETTERS}|[^A-Z].*)?")
+_NOT_DOLLAR_GOLD = re.compile(
+    r"EUR|GBP|AUD|NZD|CAD|CHF|JPY|CNH|CNY|HKD|SGD|TRY|ZAR|INR|THB|USDT|SILVER|XAG|XPT|XPD")
+
+
+def gold_position(text) -> bool:
+    """The code of a position a platform shows, also written the ways no
+    order is accepted by (GOLDUSD, XAU, SPOTGOLD, GOLD.24). cTrader shows
+    only the full name before an order and only this code after it: a gold
+    order it took must not be called another product once it is in."""
+    code = str(text or "").strip().upper()
+    return gold_code(code) or bool(
+        _GOLD_HELD.fullmatch(code) and not _NOT_DOLLAR_GOLD.search(code))
 
 
 def gold_name(text) -> bool:
