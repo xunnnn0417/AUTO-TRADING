@@ -55,6 +55,22 @@ def verify_ctrader_account(controller, main, config, role):
 NOT_THAT_ONE = "{} 的持倉跟剛才讀到的不一樣了，沒有平倉。請到平台看一下，再決定要不要平。"
 
 
+# 「平掉場內／場外」 presses within this long after the read that showed the one
+# position (normally under a second); later another one may have come in.
+FRESH_SECONDS = 3.0
+
+
+class ReadTooOld(AutomationError):
+    """Nothing was pressed and the menu is closed again: read anew first."""
+
+
+def _only_that_one(caption) -> None:
+    """cTrader's button says how many it closes (「Close 2」)."""
+    count = re.search(r"\d+", caption or "")
+    if count is not None and int(count.group()) != 1:
+        raise AutomationError(NOT_THAT_ONE.format("cTrader"))
+
+
 def commit(abort) -> None:
     """開始平倉: from this press on every selected side is closed, the user
     can no longer stop half way. A stop pressed before it still stops."""
@@ -265,9 +281,8 @@ def close_ctrader(controller, main, points, list_windows, pid_for_window, abort,
             return unreadable
     else:
         raise AutomationError("「全部平倉」按鈕一直被別的視窗擋住，沒有平倉。請把它關掉或移開再試。")
-    count = re.search(r"\d+", caption or "") if only_one else None
-    if count is not None and int(count.group()) != 1:
-        raise AutomationError(NOT_THAT_ONE.format("cTrader"))
+    if only_one:
+        _only_that_one(caption)
     if before_click is None:
         commit(abort)       # cTrader may close right on this press (no confirm window)
     click_at(*_centre(rect))
@@ -317,6 +332,8 @@ def close_ctrader(controller, main, points, list_windows, pid_for_window, abort,
                 break
             if verify_account is not None:
                 verify_account(window)
+            if only_one:
+                _only_that_one(ctrader_close_all_state(window)[1])
         else:
             raise AutomationError("確認視窗一直被別的視窗擋住，沒有平倉。")
     except EmergencyStopped:
@@ -367,6 +384,7 @@ def close_mt5(controller, main, points, pid_for_window, abort, click_at, press_k
             raise AutomationError("MT5：無法確認目前持倉，未執行平倉。")
         if not before:
             return "MT5：無持倉，已略過。"
+    read_at = time.monotonic()
     close_left_mt5_windows(controller, main)
     window = controller.focus(main)
     abort.guard()
@@ -389,10 +407,9 @@ def close_mt5(controller, main, points, pid_for_window, abort, click_at, press_k
         if before_click is not None:
             before_click()  # menu is open on 「所有持倉平倉」: click it at zero
             abort.guard()
-        began = time.monotonic()
         menu_clear(*_centre(rect))
-        if only_one and time.monotonic() - began > 3:
-            raise AutomationError("MT5 的平倉選單剛才被別的視窗擋住了一陣子，沒有平倉。請把那個視窗移開再按一次。")
+        if only_one and time.monotonic() - read_at > FRESH_SECONDS:
+            raise ReadTooOld("MT5 的平倉選單被別的視窗擋住太久，沒有平倉。請把那個視窗移開再按一次。")
     except _NoPositions:
         for _ in range(3):
             press_key("esc")

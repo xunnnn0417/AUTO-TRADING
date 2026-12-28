@@ -436,13 +436,18 @@ class CloseOneSideTests(unittest.TestCase):
             self.assertIn("沒有按平倉", said)
             self.assertEqual(clicks, [])
 
-    def test_a_menu_covered_for_long_is_not_pressed(self):
-        """Another position may have come in meanwhile."""
-        clock, clicks, keys = [100.0], [], []
+    def test_an_old_read_is_not_pressed_on(self):
+        """Something covered MT5 on the way there, wherever that was: another
+        position may have come in meanwhile."""
+        clock, clicks, keys, slow = [100.0], [], [], [""]
 
-        def clear(*_a):
-            clock[0] += 5
-            return True
+        def step(name):
+            def run(*_a):
+                clock[0] += 3.2 if name == slow[0] else 0.3     # normally all of it takes 0.7 s
+                return True
+            return run
+
+        clear = step("item")
 
         def close(only_one):
             return close_both.close_mt5(
@@ -450,15 +455,55 @@ class CloseOneSideTests(unittest.TestCase):
                 NS(guard=lambda: None), lambda x, y: clicks.append((x, y)), keys.append,
                 clear=clear, tab_ready=True, only_one=only_one)
 
-        with patch.multiple(close_both, open_mt5_context=lambda *_a: None, hover_mt5_bulk_actions=lambda *_a: None,
+        with patch.multiple(close_both, open_mt5_context=step("list"), hover_mt5_bulk_actions=step("header"),
                             find_mt5_menu_item=lambda *_a, **_k: (10, 10, 20, 20), last_mt5_match_enabled=lambda: True), \
                 patch.object(close_both.time, "monotonic", lambda: clock[0]), \
                 patch("trading_helper.bulk_close_calibration.mt5_menu_at", lambda *_a: None):
-            with self.assertRaisesRegex(AutomationError, "沒有平倉"):
-                close(True)
-            self.assertEqual((clicks, keys), ([], ["esc"] * 3))
-            close(False)                                    # 兩邊平倉: as ever
+            for slow[0] in ("list", "header", "item"):
+                with self.subTest(slow=slow[0]):
+                    clicks.clear(), keys.clear()
+                    with self.assertRaisesRegex(close_both.ReadTooOld, "沒有平倉"):
+                        close(True)
+                    self.assertEqual((clicks, keys), ([], ["esc"] * 3))
+                    close(False)                                    # 兩邊平倉: as ever
+                    self.assertEqual(clicks, [(15, 15)])
+            slow[0] = ""
+            clicks.clear()
+            close(True)
             self.assertEqual(clicks, [(15, 15)])
+
+    def test_after_an_old_read_it_is_read_and_tried_once_more(self):
+        position = Position("P1", "1", "MT5", "XAUUSD", "BUY", D("0.1"), D("4000"))
+        points = {"position_order_row": {"x": 1}, "bulk_close_button": {"x": 1}}
+        for answers, wanted in (([close_both.ReadTooOld("沒有平倉"), ("MT5：已平倉。", None)], "MT5：已平倉。"),
+                                ([close_both.ReadTooOld("沒有平倉")] * 2, None),
+                                ([AutomationError("別的原因")], None)):
+            one = MagicMock(side_effect=list(answers))
+            app = NS(store=NS(data={"platforms": {"MT5": {"points": points}}}), _close_one_side=one)
+            with self.subTest(wanted=wanted), patch.object(close_both, "missing_calibration", return_value=""):
+                if wanted:
+                    self.assertEqual(gui.TradingHelperApp._close_confirmed_side(app, position, "internal"), wanted)
+                else:
+                    with self.assertRaises(AutomationError):
+                        gui.TradingHelperApp._close_confirmed_side(app, position, "internal")
+                self.assertEqual(one.call_count, len(answers))
+
+    def test_ctrader_looks_again_when_its_question_was_covered(self):
+        for caption, pressed in (("Close 1", 2), ("Close 2", 1)):
+            clicks, captions, waits = [], ["Close 1", caption], [False, True, False]
+            with self.subTest(caption=caption), patch.multiple(
+                    close_both, ctrader_close_all_state=lambda _w: ((10, 10, 20, 20), captions.pop(0) if captions else "Nothing to close"),
+                    find_ctrader_confirmation=lambda *_a: {"yes": (30, 30, 40, 40)}, hold_on_top=lambda *_a: None), \
+                    patch.object(close_both.time, "sleep"):
+                close = lambda: close_both.close_ctrader(
+                    NS(focus=lambda window: window), MAIN, {}, lambda: [], lambda _h: 7, NS(guard=lambda: None),
+                    lambda x, y: clicks.append((x, y)), focus_first=True, clear=lambda *_a: waits.pop(0), only_one=True)
+                if pressed == 2:
+                    self.assertIn("已平倉", close())
+                else:
+                    with self.assertRaisesRegex(AutomationError, "沒有平倉.*還沒按 Yes"):
+                        close()
+                self.assertEqual(len(clicks), pressed)
 
     def test_the_window_hands_over_exactly_that_side(self):
         sides = []

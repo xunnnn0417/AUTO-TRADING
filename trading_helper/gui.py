@@ -7421,13 +7421,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         one there, and reads afterwards that it is gone. "": 全關 is not
         calibrated, nothing was pressed."""
         from .auto_entry import side_word
-        from .close_both import missing_calibration
+        from .close_both import ReadTooOld, missing_calibration
         points=self.store.data["platforms"][position.platform].get("points",{})
         if missing_calibration(position.platform,points):
             return ""
+        entry=(role,side_word(role),position.platform,points)
         # The mouse is held for the whole operation already (_start).
-        text,confirm=self._close_one_side(
-            (role,side_word(role),position.platform,points),only=str(position.ticket))
+        try:
+            text,confirm=self._close_one_side(entry,only=str(position.ticket))
+        except ReadTooOld:          # nothing pressed: read again and once more
+            text,confirm=self._close_one_side(entry,only=str(position.ticket))
         return confirm() if confirm is not None else text
 
     def _execute_user_approved_incident_action(
