@@ -15,6 +15,7 @@ from .uia_inventory import (
     fresh_controls, INPUT_TYPES, ACCOUNT_ID, ACCOUNT_DETAILS_ID,
 )
 from .phase_timing_report import timed_phase
+from .products import gold_code, gold_name
 
 
 def note_window_touch(text: str) -> None:
@@ -38,11 +39,76 @@ UIA_FIELD_SETTLE_SECONDS = 3.0
 # cTrader main window: 「cTrader 5.10.22 …」, or 「Lark 考試 - cTrader 5.10.22」
 # when opened with a profile shortcut. The version number keeps dialogs
 # such as 「Modify order or position - cTrader」 out.
-CTRADER_MAIN_TITLE = (r"^(?:cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
-                      r"|.+?\s+-\s+cTrader\s+\d+(?:\.\d+)+)$")
+# A broker's own cTrader puts its name in front: 「IC Markets cTrader 5.12」
+# (GooeyTrade's has its own rule below).
+_CTRADER_BROKER = r"(?:(?!GooeyTrade\b|About\b|關於|关于|Welcome\b)[^\s:|-][^:|-]{0,30}\s)?"
+_PLAIN_CTRADER_TITLE = r"^(?:cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?|.+?\s+-\s+cTrader\s+\d+(?:\.\d+)+)$"
+CTRADER_MAIN_TITLE = (rf"^(?:{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
+                      rf"|.+?\s+-\s+{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+)$")
 GOOEY_MAIN_TITLE = (r"^(?:GooeyTrade(?:\s|$)"
                     r"|.+?\s+-\s+GooeyTrade(?:\s+cTrader)?\s+\d+(?:\.\d+)+$)")
 gdi32 = ctypes.windll.gdi32
+# 「12345678 - Broker-Live 3: Demo Account - Hedge - [XAUUSD,M5]」: the login
+# and the server (which may hold spaces) of an MT5 main window.
+_MT5_TITLE_ACCOUNT = re.compile(r"\b(\d{5,})\s*-\s*([^:\[]*?[^:\[\s])\s*(?=:|\[|\s-\s|$)")
+
+
+def mt5_title_account(title) -> tuple[str, str] | None:
+    found = _MT5_TITLE_ACCOUNT.search(str(title or ""))
+    return (found.group(1), found.group(2)) if found else None
+
+
+def mt5_title_code(title) -> str:
+    """The product code of an MT5 order window (「訂單: XAUUSD+, Gold …」) or
+    a chart (「XAUUSD+,M5」)."""
+    text = re.sub(r"^\s*(?:Order|訂單|订单)\s*[:：]\s*", "", str(title or ""), flags=re.IGNORECASE)
+    return re.split(r"[,，]", text, maxsplit=1)[0].strip()
+
+
+def mt5_title_is_gold(title) -> bool:
+    """Gold by its code (「XAUUSDm,M5」, 「GOLD#」). GOLD is also a mining
+    company's share: an order window's 「GOLD, Barrick Gold Corporation」 is
+    not, 「GOLD, Gold vs US Dollar」 is."""
+    text = str(title or "")
+    code = mt5_title_code(text)
+    if not gold_code(code):
+        return False
+    if code.upper().startswith("XAUUSD"):
+        return True
+    order = re.match(r"^\s*(?:Order|訂單|订单)\s*[:：]", text, re.IGNORECASE)
+    says = re.split(r"[,，]", text, maxsplit=1)[1:]
+    if not order and (not says or re.fullmatch(r"\s*(?:M\d+|H\d+|D1|W1|MN1?|Daily|Weekly|Monthly)\s*", says[0], re.IGNORECASE)):
+        return True                     # a chart: only its code is written
+    return bool(says) and (gold_name(says[0]) or says[0].strip().casefold() == "gold")
+
+
+def windows_scale(handle, default: float = 1.0) -> float:
+    """Windows' display scaling where this window is (125 % = 1.25)."""
+    try:
+        dpi = int(user32.GetDpiForWindow(int(handle)))
+    except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        dpi = 0
+    return dpi / 96 if dpi > 0 else default
+
+
+def screen_photo(left: int, top: int, width: int, height: int):
+    """(left, top, picture) of that part of the screen, on any monitor.
+    pyautogui only photographs the main one: a platform on another monitor
+    was read from the wrong picture (another program's numbers even)."""
+    import pyautogui
+    main_width, main_height, x, y, all_width, all_height = (
+        user32.GetSystemMetrics(i) for i in (0, 1, 76, 77, 78, 79))
+    inside = left >= 0 and top >= 0 and left + width <= main_width and top + height <= main_height
+    if inside or (all_width, all_height) == (main_width, main_height):
+        left, top = max(0, left), max(0, top)
+        return left, top, pyautogui.screenshot(region=(left, top, width, height))
+    from PIL import ImageGrab
+    left = max(x, min(left, x + all_width - width))
+    top = max(y, min(top, y + all_height - height))
+    return left, top, ImageGrab.grab(
+        bbox=(left, top, left + width, top + height), all_screens=True).convert("RGB")
+
+
 SW_RESTORE = 9
 SW_MAXIMIZE = 3
 GA_ROOT = 2
@@ -849,6 +915,22 @@ class WindowController:
             window, title_pattern, main_title, width, height, platform
         )
 
+    def _is_broker_main(self, window: WindowInfo, main_title: str) -> bool:
+        """A title with a broker's name in front of cTrader (「IC Markets
+        cTrader 5.12」) counts only on a window of cTrader itself: a web page
+        「New cTrader 5.12 - YouTube」 made the real one ambiguous."""
+        title = str(window.title or "")
+        if not re.match(main_title, title, re.IGNORECASE):
+            return False
+        if main_title != CTRADER_MAIN_TITLE:
+            return True
+        program = self.window_program(window.handle)
+        if re.match(_PLAIN_CTRADER_TITLE, title, re.IGNORECASE):
+            return program not in ("chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+                                   "vivaldi.exe", "arc.exe", "iexplore.exe")
+        return ("ctrader" in program
+                and not re.search(r"\b(?:what|new|about|update|release|install|setup)", title, re.IGNORECASE))
+
     @staticmethod
     def _broker_main_title(platform: str, title_pattern: str) -> str:
         # Legacy GooeyTrade settings are migrated into the current cTrader
@@ -892,7 +974,7 @@ class WindowController:
         main_title = self._broker_main_title(platform, title_pattern)
         matches = [
             window for window in candidates
-            if re.match(main_title, str(window.title or ""), re.IGNORECASE)
+            if self._is_broker_main(window, main_title)
         ]
         account = str(expected_account or "").strip()
         key = (platform, title_pattern, account)
@@ -1017,7 +1099,7 @@ class WindowController:
                 candidates = []
             fresh = [
                 candidate for candidate in candidates
-                if re.match(main_title, str(candidate.title or ""), re.IGNORECASE)
+                if self._is_broker_main(candidate, main_title)
             ]
             selected = next((candidate for candidate in fresh
                              if candidate.handle == window.handle), None)
@@ -1798,9 +1880,12 @@ class WindowController:
         charts = self.mt5_charts(main) or []
         if not charts:
             return ""          # no chart LAB can read: left as before
-        if active and any(handle == active and matches(symbol) for handle, symbol in charts):
+        # The usual code first; another one (GOLD) only without a chart of it.
+        rank = getattr(matches, "rank", lambda _symbol: 0)
+        hits = sorted(((handle, symbol) for handle, symbol in charts if matches(symbol)),
+                      key=lambda hit: rank(hit[1]))
+        if active and any(handle == active and rank(symbol) == rank(hits[0][1]) for handle, symbol in hits):
             return ""
-        hits = [(handle, symbol) for handle, symbol in charts if matches(symbol)]
         if not hits:
             raise AutomationError(missing)
         target, symbol = hits[0]
@@ -1827,6 +1912,18 @@ class WindowController:
                 raise AutomationError(
                     "MT5 有一個別的商品的訂單視窗關不掉，已停止，沒有下單；請先手動關掉它再試。")
             time.sleep(0.05)
+
+    def close_left_dialog(self, handle: int, timeout: float = 1.5) -> bool:
+        """Close a finished order's window that MT5 left open, like its X.
+        Never raises: the order it belongs to is already filled. MT5 ignores
+        the X while it still works on the order, so it is asked again."""
+        deadline = time.monotonic() + timeout
+        while user32.IsWindow(handle) and user32.IsWindowVisible(handle):
+            if time.monotonic() >= deadline:
+                return False
+            user32.PostMessageW(handle, 0x0010, 0, 0)      # WM_CLOSE
+            time.sleep(0.1)
+        return True
 
     CTRADER_SYMBOL_BUTTON = "SymbolSelectorControlButton_AId"
     CTRADER_SYMBOL_SEARCH = "SymbolSelectorTextBox_AId"
@@ -2171,6 +2268,11 @@ class WindowController:
         buffer = ctypes.create_unicode_buffer(max(1, length + 1))
         user32.GetWindowTextW(root, buffer, length + 1)
         title = buffer.value.strip()
+        exe = self.window_program(root)
+        return self._COVER_LABELS.get(exe) or title or exe or "其他視窗"
+
+    def window_program(self, root: int) -> str:
+        """The file name of the program a window belongs to; "" unknown."""
         exe = ""
         try:
             import os
@@ -2186,7 +2288,7 @@ class WindowController:
                     kernel32.CloseHandle(handle)
         except Exception:
             pass
-        return self._COVER_LABELS.get(exe) or title or exe or "其他視窗"
+        return exe
 
     def _park_mouse(self, focused: WindowInfo) -> None:
         """Mouse to the middle of the platform's title bar: nothing there
@@ -2403,9 +2505,8 @@ class WindowController:
         x, y = self.screen_point(focused, point)
         self._wait_point_clear(focused, x, y)
         self.emergency.guard()
-        image = pyautogui.screenshot(
-            region=(max(0, x - 7), max(0, y - 7), 15, 15)
-        ).convert("L")
+        _, _, image = screen_photo(x - 7, y - 7, 15, 15)
+        image = image.convert("L")
         bright_pixels = sum(pixel >= 150 for pixel in image.getdata())
         if bright_pixels >= 5:
             return False
@@ -2858,7 +2959,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -2866,9 +2966,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, target_x - width // 2)
-        top = max(0, target_y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        left, top, image = screen_photo(target_x - width // 2, target_y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -2961,7 +3059,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -2969,9 +3066,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, x - width // 2)
-        top = max(0, y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -3020,7 +3115,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -3028,9 +3122,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, x - width // 2)
-        top = max(0, y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

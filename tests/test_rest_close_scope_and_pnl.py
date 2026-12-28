@@ -6,6 +6,7 @@ from unittest.mock import patch
 import time
 import unittest
 
+from trading_helper import gui
 from trading_helper.close_selection import collect_close_profiles
 from trading_helper.windows import AutomationError
 import test_close_both as close_both_tests
@@ -55,6 +56,19 @@ class RestCloseNotOpenTests(unittest.TestCase):
                                              not_open={name: ['場內', '場外']}))
         countdown.assert_not_called()
         self.assertIn('平台沒開', toast.call_args.args[1])
+
+    def test_settings_that_grow_wider_stay_on_the_screen(self):
+        dialog = gui.RestCloseSettingsDialog(self.w)
+        self.addCleanup(dialog.close)
+        dialog.show()
+        gui.QApplication.processEvents()
+        area = dialog.screen().availableGeometry()
+        dialog.move(area.right() + 1 - dialog.width(), dialog.y())
+        dialog._choose_minutes(None)                        # 自訂
+        for _ in range(4):
+            gui.QApplication.processEvents()
+        self.assertLessEqual(dialog.x() + dialog.width(), area.right() + 1)
+        self.assertGreaterEqual(dialog.x(), area.left())
 
     def test_a_side_unread_for_another_reason_still_counts_down(self):
         name = self.w.profiles.active_name

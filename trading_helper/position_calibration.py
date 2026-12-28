@@ -103,8 +103,8 @@ def scan_position_grid(handle: int, platform: str, targets):
                 ownerdraw_preview=True
             if len(rows)!=1:
                 raise ValueError(
-                    "MT5 清單無法確定唯一持倉，"
-                    "候選不可靠；請用人工校準"
+                    "MT5 的「交易」清單不是剛好一筆持倉；"
+                    "請在只有一筆持倉時再尋找一次"
                 )
             origin=view.rectangle()
             # Visual MT5 columns: symbol 0, order 1, time 2, type 3,
@@ -138,7 +138,9 @@ def scan_position_grid(handle: int, platform: str, targets):
     except Exception as exc:
         out.warnings=(f"持倉列表無法安全辨識：{exc}",)
         for key,_ in targets:
-            out.reasons[key]="未確認唯一持倉；可使用手動擷取"
+            out.reasons[key]=(
+                "平倉圖示要自己指；請用手動校準" if key=="position_close_button"
+                else "要剛好一筆持倉才認得出來；請在只有一筆持倉時再尋找一次")
         out.candidates.clear()
     return out
 
@@ -300,6 +302,15 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                 except Exception:
                     pass
             if len(headings)==1:labels[key]=headings[0]
+        # Measured at Windows' 125 %; the distances grow and shrink with it.
+        from .windows import windows_scale
+        scale=windows_scale(handle,default=1.25)/1.25
+        less,more=min(scale,1),max(scale,1)
+        for key in ("position_sl_input","position_tp_input"):
+            if key in dict(requested):
+                report.reasons[key]=(
+                    "修改視窗裡的止損／止盈價格欄位置不能確定；"
+                    "請確認上面有 Stop loss 和 Take profit 1 兩個勾選框，再尋找一次")
         if len(labels)==2:
             for key,heading in labels.items():
                 center_x=(heading.left+heading.right)//2
@@ -315,9 +326,9 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                         rect=ctrl.rectangle()
                         x=(rect.left+rect.right)//2
                         if (abs(x-center_x)<abs(x-other_center)
-                            and abs(x-center_x)<=165
-                            and heading.bottom<=rect.top<=heading.bottom+75
-                            and rect.right-rect.left>=35):
+                            and abs(x-center_x)<=165*more
+                            and heading.bottom<=rect.top<=heading.bottom+75*more
+                            and rect.right-rect.left>=35*less):
                             candidates.append(rect)
                     except Exception:
                         pass
@@ -325,7 +336,7 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                 # Below header: 1st Edit -> Pips; 2nd Edit -> Price;
                 # ambiguous pairs are left for manual coordinate capture.
                 if (2<=len(candidates)<=3
-                    and 19<=candidates[1].top-candidates[0].top<=40):
+                    and 19*less<=candidates[1].top-candidates[0].top<=40*more):
                     rect=candidates[1]
                     report.candidates[key]=Candidate(
                         key,(rect.left,rect.top,rect.right,rect.bottom),

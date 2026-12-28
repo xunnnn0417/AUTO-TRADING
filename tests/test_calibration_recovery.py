@@ -656,6 +656,10 @@ class PerFieldButtonsTests(unittest.TestCase):
                 self.assertTrue(all(b.isHidden() for b in buttons.values()))
                 points.clear()
                 dialog._refresh_stage_progress()
+                by_hand = set(gui.MANUAL_FIELD_HINTS) & set(buttons) if platform == "MT5" else set()
+                self.assertEqual({key for key, b in buttons.items() if b.isHidden()}, by_hand)
+                dialog._searched_keys.update(by_hand)       # 尋找過、沒找到
+                dialog._refresh_stage_progress()
                 self.assertFalse(any(b.isHidden() for b in buttons.values()))
 
     def test_per_field_auto_find_routes_by_platform(self):

@@ -1,5 +1,6 @@
 """Read-only P2 calibration inventory safety and matching tests."""
 import unittest
+from unittest.mock import patch
 
 from trading_helper.calibration_scan import Control, match_all, inspect_all_targets
 from trading_helper.gui import CALIBRATION_TARGETS
@@ -83,6 +84,65 @@ class CalibrationScanTests(unittest.TestCase):
         self.assertIn("new_order_button",report.candidates)
         self.assertEqual(report.candidates["new_order_button"].rect,(517,56,605,93))
         self.assertIn("MenuItem",report.candidates["new_order_button"].evidence)
+
+    def tabs(self, names, left, top, width=45):
+        # As Windows gives them: each tab starts a pixel inside the one before.
+        return [c("TabItem", name, "", (left+i*width, top, left+(i+1)*width+1, top+21))
+                for i, name in enumerate(names)]
+
+    def trade_tab(self, *rows):
+        controls = [tab for row in rows for tab in row]
+        report = match_all("MT5", (("trade_tab", "MT5 交易分頁"),), controls, (0, 0, 1600, 1000))
+        found = report.candidates.get("trade_tab")
+        return found.rect if found else None, report.reasons.get("trade_tab", "")
+
+    def test_mt5_trade_tab_is_the_one_of_the_toolbox(self):
+        # 市場報價 has a 「交易」 of its own; the words are those of MT5 itself.
+        for watch, toolbox in (
+            (("交易品種", "詳細", "交易", "報價"), ("交易", "敞口", "歷史", "新聞", "郵箱\u200011", "專家", "日誌")),
+            (("交易品种", "详细", "交易", "报价"), ("交易", "敞口", "历史", "新闻", "邮箱", "EA交易", "日志")),
+            (("Symbols", "Details", "Trading", "Ticks"), ("Trade", "Exposure", "History", "News", "Experts", "Journal")),
+            (("交易品種", "詳細", "交易", "報價"), ("交易", "歷史", "新聞")),
+        ):
+            below = self.tabs(toolbox, 26, 940)
+            beside = self.tabs(toolbox, 420, 940)
+            with self.subTest(toolbox=toolbox):
+                self.assertEqual(self.trade_tab(below), (below[0].rect, ""))
+                self.assertEqual(self.trade_tab(self.tabs(watch, 10, 600), below), (below[0].rect, ""))
+                # the Toolbox beside 市場報價, both rows of tabs at the same height
+                self.assertEqual(self.trade_tab(beside, self.tabs(watch, 10, 940)), (beside[0].rect, ""))
+
+    def test_mt5_without_the_toolbox_takes_no_tab_and_says_how_to_open_it(self):
+        # also 市場報價 so narrow that only some of its tabs are to be seen
+        for names in ((), ("交易品種", "詳細", "交易", "報價"), ("交易品種", "詳細"), ("交易品种", "详细"),
+                      ("交易", "報價"), ("交易品種",), ("EA交易", "日志")):
+            rows = (self.tabs(names, 10, 600),)
+            rect, reason = self.trade_tab(*rows)
+            self.assertIsNone(rect, names)
+            self.assertIn("Ctrl+T", reason)
+
+    def test_a_long_list_does_not_hide_the_tabs_behind_it(self):
+        from types import SimpleNamespace as N
+
+        def node(kind, name, rect, *children):
+            left, top, right, bottom = rect
+            return N(control_type=kind, name=name, automation_id="", enabled=True, visible=True, process_id=1,
+                     rectangle=N(left=left, top=top, right=right, bottom=bottom), children=lambda: list(children))
+        rows = [node("ListItem", f"row {i}", (0, 100, 300, 118)) for i in range(1500)]
+        names = ("交易", "敞口", "歷史")
+        root = node(
+            "Window", "MetaTrader 5", (0, 0, 1600, 900),
+            node("ToolBar", "", (0, 50, 1500, 80), node("MenuItem", "新訂單", (300, 52, 380, 78))),
+            node("Tab", "", (0, 769, 1500, 790),
+                 *[node("TabItem", name, (26 + i * 45, 769, 72 + i * 45, 790)) for i, name in enumerate(names)]),
+            node("List", "", (0, 100, 300, 380), *rows))
+        window = N(element_info=root, window_text=lambda: "MetaTrader 5")
+        with patch("pywinauto.Desktop", lambda **_: N(window=lambda **_: window, windows=lambda **_: [])):
+            report = inspect_all_targets(
+                2147480000, "MT5", (("new_order_button", "新訂單"), ("trade_tab", "MT5 交易分頁")))
+        self.assertEqual(report.candidates["trade_tab"].rect, (26, 769, 72, 790))
+        self.assertIn("new_order_button", report.candidates)
+        self.assertEqual(report.warnings, ())
 
     def test_mt5_labeled_unidentified_order_fields_remain_low_confidence(self):
         controls=[

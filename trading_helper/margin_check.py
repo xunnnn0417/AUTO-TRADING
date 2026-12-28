@@ -186,13 +186,13 @@ def parse_quote_text(text) -> Decimal | None:
 def day_high_name_ok(symbol, name) -> bool:
     """The order panel shows THIS product (gold / an index), by its name."""
     from .demo_broker_port import CTRADER_DESCRIPTIONS
-    from .products import index_name_matches, index_product
+    from .products import gold_name, index_name_matches, index_product
     name = str(name or "").strip()
     if not name:
         return False
     wanted = str(symbol or "").strip().upper()
     if wanted in ("GOLD", "XAUUSD"):
-        return name == CTRADER_DESCRIPTIONS["GOLD"]
+        return name == CTRADER_DESCRIPTIONS["GOLD"] or gold_name(name)
     product = index_product(wanted)
     if product is None:
         return False

@@ -21,6 +21,8 @@ Index specs are looked up in advance, never typed by the user:
 """
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
@@ -136,6 +138,47 @@ def index_product(symbol) -> IndexProduct | None:
             if name == alias or any(name.startswith(alias + s) for s in _SUFFIXES):
                 return product
     return None
+
+
+# What brokers add to gold's code: XAUUSD+, XAUUSD.r, XAUUSDm, GOLD#. Not c
+# (cent accounts), not months or "fut" (futures).
+# Not T either: XAUUSDT is gold against Tether.
+_GOLD_LETTERS = r"(?:M|I|R|S|X|Z|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH)"
+_GOLD_CODE = re.compile(
+    r"XAUUSD[.+-].*"        # as always; other endings only the known ones
+    rf"|(?:XAU/?USD|GOLD)(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")
+_GOLD_NAME = re.compile(
+    r"(?:spot )?(?:gold|xau)(?: spot)?(?: ?(?:vs\.?|/|-)? ?(?:the )?(?:us ?dollars?|u\.s\. dollar|usd))?(?: spot)?")
+
+
+def gold_code(text) -> bool:
+    """A platform's code for gold in dollars, broker suffixes included.
+    XAUEUR, XAUUSD/EUR, GOLDSILVER, GOLD_Z6 are not. The money per point is still
+    checked on the platform before anything is typed."""
+    return bool(_GOLD_CODE.fullmatch(str(text or "").strip().upper()))
+
+
+_GOLD_HELD = re.compile(
+    r"(?:SPOT[^A-Z0-9]?)?(?:XAU|GOLD)(?:[^A-Z0-9]?(?:USD|SPOT))*"
+    rf"(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")
+
+
+def gold_position(text) -> bool:
+    """The code of a position a platform shows, also written the ways no
+    order is accepted by (GOLDUSD, XAU, SPOTGOLD). cTrader shows only the
+    full name before an order and only this code after it: a gold order it
+    took must not be called another product once it is in. Only endings that
+    are known: XAU/SEK, GOLD.NYSE (a share), GOLD_Z6 (a future) are not."""
+    return gold_code(text) or bool(_GOLD_HELD.fullmatch(str(text or "").strip().upper()))
+
+
+def gold_name(text) -> bool:
+    """A cTrader broker's full name that says gold in dollars and nothing
+    else: 「Gold vs US Dollar」, 「Gold Spot」, 「XAU/USD」. Not 「Gold」 alone:
+    a future or a share may be called that, and the code is only seen after
+    the order."""
+    name = " ".join(str(text or "").casefold().split())
+    return name not in ("gold", "xau") and bool(_GOLD_NAME.fullmatch(name))
 
 
 def index_name_matches(product: IndexProduct, text) -> bool:

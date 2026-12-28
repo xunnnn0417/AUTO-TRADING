@@ -11,10 +11,11 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-from PySide6.QtCore import QEvent, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QToolButton,
+    QAbstractSpinBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 
@@ -255,6 +256,36 @@ class CompactTitleBar(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class _WheelPasses(QObject):
+    """The wheel scrolls the page: it never changes the number under it."""
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() != QEvent.Wheel:
+            return False
+        event.ignore()
+        return True
+
+
+class _RowsWidth(QObject):
+    """Rows that scroll keep the window wide enough for them, as they did
+    before: 「套用」 was cut off once another box beside it was shown."""
+
+    def __init__(self, scroll: QScrollArea, body: QWidget) -> None:
+        super().__init__(scroll)
+        self.scroll, self.body = scroll, body
+        body.installEventFilter(self)
+        self.fit()
+
+    def fit(self) -> None:
+        bar = self.scroll.verticalScrollBar().sizeHint().width()
+        self.scroll.setMinimumWidth(self.body.minimumSizeHint().width() + bar)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.LayoutRequest:
+            self.fit()
+        return False
+
+
 class ThemedDialog(FramelessNativeMixin, QDialog):
     """Dialog with the same compact title controls and resize behavior as LAB."""
 
@@ -321,8 +352,61 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         self._center_when_owner_hidden()
+        if self.property("fitHeight"):
+            self.fit_screen(int(self.property("fitHeight")))
         if sys.platform == "win32":
             QTimer.singleShot(0, self, self._ensure_taskbar_entry)
+
+    def fit_screen(self, needed: int, *, scroll_rows: bool=False) -> None:
+        """Be `needed` high, or as high as the screen allows. On a screen
+        lower than the dialog (a laptop at 175 %) 「儲存」 was below its edge.
+        With scroll_rows everything above the last row (「儲存」) then scrolls."""
+        area = self.screen().availableGeometry()
+        room = area.height() - 8
+        if needed <= room:
+            self.resize(self.width(), needed)
+            self.stay_on_screen()       # it was placed before it grew
+            return
+        if scroll_rows and not getattr(self, "_rows_scroll", None):
+            self._rows_scroll = scroll = QScrollArea(self)
+            self._wheel_passes = _WheelPasses(self)
+            scroll.setObjectName("phoneSettingsScroll")
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            body = QWidget()
+            body.setObjectName("phoneSettingsBody")
+            body.setAttribute(Qt.WA_StyledBackground, True)
+            layout, inner = self.layout(), QVBoxLayout(body)
+            inner.setContentsMargins(0, 0, 8, 0)
+            inner.setSpacing(layout.spacing())
+            while layout.count() > 1:
+                row = layout.takeAt(0)
+                if row.widget() is not None:
+                    inner.addWidget(row.widget(), 0, row.alignment())
+                elif row.layout() is not None:
+                    inner.addLayout(row.layout())
+                else:
+                    inner.addItem(row)
+            scroll.setWidget(body)
+            for box in body.findChildren(QAbstractSpinBox):
+                box.installEventFilter(self._wheel_passes)
+            layout.insertWidget(0, scroll, 1)
+            self._rows_width = _RowsWidth(scroll, body)
+            layout.activate()           # else the old lowest height still holds
+        self.resize(self.width(), room)
+        top = max(area.top() + 4, min(self.y(), area.bottom() - 4 - room))
+        self.move(self.x(), top)
+        self.stay_on_screen()
+
+    def stay_on_screen(self) -> None:
+        """Move it just so far that no edge (「儲存」) is off its screen; the
+        main window it opened beside may hang over the edge."""
+        area = self.screen().availableGeometry()
+        x = max(area.left(), min(self.x(), area.right() + 1 - self.width()))
+        y = max(area.top(), min(self.y(), area.bottom() + 1 - self.height()))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def _center_when_owner_hidden(self) -> None:
         """A dialog whose main window is hidden / minimized (e.g. during a

@@ -64,6 +64,46 @@ class Control:
     visible: bool = True
     ancestors: tuple[str, ...] = ()
 
+ORDER_KEYS_NOT_SEEN = (
+    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；請先打開 MT5 的新訂單視窗，"
+    "類型選「市場執行」，兩個鍵要看得到而且不是灰色，再尋找一次"
+)
+
+# What to do on the platform when a field was not found: the search's own
+# reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
+_CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
+_CT_LIST = "下面要停在「Positions」、剛好只有一筆持倉（兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
+_CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
+_MT5_ORDER = "先打開 MT5 的「新訂單」視窗，類型選「市場執行」"
+_MT5_LIST = "MT5 最下面停在「交易」分頁，剛好只有一筆持倉（兩筆以上認不出來）"
+_MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
+_CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
+HOW_TO_SHOW = {
+    True: {
+        "account_number": "把 cTrader 視窗最大化，右上角的帳號號碼要看得到",
+        **dict.fromkeys(("lot_input", "sl_checkbox", "sl_input", "tp_checkbox", "tp_input",
+                         "buy_button", "sell_button"), _CT_PANEL),
+        "order_submit_button": _CT_PANEL + "，最下面的「Place order」要看得到",
+        "positions_entry_price": _CT_LIST + "Entry price",
+        "position_order_lot": _CT_LIST + "Quantity",
+        "position_order_row": _CT_LIST + "TP",
+        "position_close_button": _CLOSE_KEY,
+        **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _CT_MODIFY),
+    },
+    False: {
+        "new_order_button": "MT5 上面的工具列要看得到「新訂單」：把視窗拉寬，還是沒有就到「檢視 → 工具列」打開「標準」",
+        "trade_tab": "MT5 最下面要看得到「交易、敞口、歷史」那一排分頁；沒有就按 Ctrl+T",
+        "position_close_button": _CLOSE_KEY,
+        **dict.fromkeys(("lot_input", "sl_input", "tp_input"), _MT5_ORDER),
+        **dict.fromkeys(("bid_price_left", "ask_price_right"), _MT5_ORDER + "，兩個大的報價數字要看得到"),
+        **dict.fromkeys(("order_submit_buy", "order_submit_sell"), ORDER_KEYS_NOT_SEEN),
+        **dict.fromkeys(("positions_entry_price", "position_order_lot", "position_order_row"), _MT5_LIST),
+        **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _MT5_MODIFY),
+    },
+}
+_FOR_REPAIR = re.compile(r"UIA|AutomationId|候選|人工|手動校準|OCR|不能|唯一")
+
+
 @dataclass(frozen=True)
 class Candidate:
     key: str
@@ -79,8 +119,35 @@ class ScanReport:
     reasons: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
 
+    def how_to(self, key: str) -> str:
+        """What the user can do about a field that was not found."""
+        reason = self.reasons.get(key, "")
+        if reason and not _FOR_REPAIR.search(reason):
+            return reason
+        return HOW_TO_SHOW[self.platform == "cTrader"].get(key, "") or reason or "請讓這個欄位出現在畫面上，再尋找一次"
+
+    def plain_text(self) -> str:
+        """Found / not found in the user's words, before the details."""
+        found = [label for key, label in self.targets if key in self.candidates]
+        missing = [(key, label) for key, label in self.targets if key not in self.candidates]
+        lines = [f"找到 {len(found)} 個：" + ("、".join(found) if found else "沒有")]
+        if missing:
+            lines += ["", f"還沒找到 {len(missing)} 個："]
+            steps: dict[str, list[str]] = {}
+            for key, label in missing:
+                steps.setdefault(self.how_to(key), []).append(label)
+            for step, labels in steps.items():
+                lines += ["・" + "、".join(labels), f"　　怎麼做：{step}"]
+        if self.warnings:
+            lines += ["", "注意：" + "；".join(self.warnings)]
+        return "\n".join(lines)
+
     def as_text(self) -> str:
         lines = [
+            self.plain_text(),
+            "",
+            "",
+            "──── 以下是細節，還是找不到時截圖給幫你處理的人看 ────",
             f"{self.platform}｜完整校準項目唯讀掃描（未儲存、未填值、未下單）",
             f"已檢查 UIA 控制項：{self.scanned} 個",
             f"找到單一候選：{len(self.candidates)}/{len(self.targets)}；均尚未人工確認",
@@ -99,7 +166,7 @@ class ScanReport:
                 lines.append(f"{i:02}. {label} [{key}]\n    未確認：{self.reasons.get(key, '目前視窗沒有唯一可辨識的 UIA 目標')}")
         if self.warnings:
             lines.extend(["", "掃描警示：", *[f"- {x}" for x in self.warnings]])
-        lines.extend(["", "單純掃描與預覽不會覆寫既有校準。只有你預覽後勾選並明確確認，才會儲存已選的位置；未找到的項目仍需手動校準。"])
+        lines.extend(["", "單純掃描與預覽不會覆寫既有校準；看過黃色框、按「全選並儲存」才會存。"])
         return "\n".join(lines)
 
 def _inside(rect: tuple[int, int, int, int], bounds: tuple[int, int, int, int]) -> bool:
@@ -237,6 +304,33 @@ def _mt5_main_new_order_suggestion(
     if len(found) > 1:
         return None, f"同時找到 {len(found)} 個新訂單候選，無法唯一確認"
     return None, "找不到主視窗頂部的唯一新訂單 Button／MenuItem；請保持 MT5 主視窗可見"
+
+
+def _mt5_trade_tab(controls: list[Control]) -> Candidate | None:
+    """The 「交易」 tab of the Toolbox (工具箱), never clicked here.
+
+    In Chinese 市場報價 (Market Watch) has the tabs 「交易品種」 and 「交易」 too,
+    so with that window open there were three 「交易」 and none was taken
+    (使用者 2026-12-28: found on his computer, not on others'). Only in the
+    Toolbox is the next tab 「敞口」 or 「歷史」. When those are out of sight, a
+    lone 「交易」 counts only without any tab of 市場報價 to be seen.
+    """
+    def name(control: Control) -> str:
+        return re.sub(r"[\s\u200b\d]+$", "", control.name).strip().casefold()
+
+    tabs = [c for c in controls if c.kind == "TabItem"]
+    found = {
+        tab.rect: tab for tab in tabs if name(tab) in {"trade", "交易"}
+        and any(name(other) in {"exposure", "敞口", "history", "歷史", "历史"}
+                and abs(other.rect[1] - tab.rect[1]) <= 6
+                and abs(other.rect[0] - tab.rect[2]) <= 8 for other in tabs)
+    }
+    if not found and not any(re.match(
+            r"symbols|details|trading|ticks|交易品|詳細|详细|報價|报价", name(tab)) for tab in tabs):
+        found = {tab.rect: tab for tab in tabs if name(tab) in {"trade", "交易"}}
+    if len(found) != 1:
+        return None
+    return Candidate("trade_tab", next(iter(found)), "MT5 工具箱最左邊的「交易」分頁；僅候選，未點擊")
 
 
 def _mt5_order_dialog_labeled_edits(
@@ -506,6 +600,18 @@ def match_all(
                 result.reasons.pop("new_order_button", None)
             else:
                 result.reasons["new_order_button"] = reason
+        if "trade_tab" in dict(inventory):
+            # Never the one by name alone: that can be a tab of 市場報價.
+            result.candidates.pop("trade_tab", None)
+            tab = _mt5_trade_tab(controls)
+            if tab is not None:
+                result.candidates["trade_tab"] = tab
+                result.reasons.pop("trade_tab", None)
+            else:
+                result.reasons["trade_tab"] = (
+                    "認不出 MT5 最下面「交易、敞口、歷史」那一排分頁；"
+                    "沒有那一排就在 MT5 按 Ctrl+T，有的話把它拉寬到看得見這三個，再尋找一次"
+                )
         if "ask_price" in dict(inventory) and "ask_price" not in result.candidates:
             current_price=_mt5_current_price_suggestion(controls)
             if current_price is not None:
@@ -534,7 +640,7 @@ def match_all(
                 result.candidates[key] = suggested[key]
                 result.reasons.pop(key, None)
             else:
-                result.reasons[key] = "未找到唯一的市價 Buy/Sell 送單按鈕；需先自行開啟 MT5 下單視窗"
+                result.reasons[key] = ORDER_KEYS_NOT_SEEN
     if "position_modify_confirm" in dict(inventory):
         result.candidates.pop("position_modify_confirm", None)
         match = _modify_confirmation_suggestion(controls)
@@ -632,6 +738,10 @@ def inspect_all_targets(
     bounds = (int(r.left), int(r.top), int(r.right), int(r.bottom))
     start = time.monotonic()
     pending = [(root, 0, ())]
+    # A long 市場報價 list used up the whole limit before the tabs were read.
+    # The toolbar button and the tab are never inside a list.
+    skipped = ({"List", "DataGrid", "Table", "Tree"} if platform != "cTrader" and targets
+               and {key for key, _ in targets} <= {"new_order_button", "trade_tab"} else ())
     observed: list[Control] = []
     count = 0
     while pending and count < max_elements and time.monotonic() - start < timeout:
@@ -647,7 +757,7 @@ def inspect_all_targets(
                 (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
                 bool(info.enabled), bool(info.visible), ancestors,
             ))
-            if depth < 9:
+            if depth < 9 and kind not in skipped:
                 parent_identity = (title + " " + automation_id)[:100]
                 children = info.children()
                 pending.extend((child, depth + 1, (parent_identity,) + ancestors[:2]) for child in children)
@@ -668,7 +778,7 @@ def inspect_all_targets(
             and re.search(r"order|訂單|订单|下單", str(win.window_text()), re.I)):
         try:
             from PIL import ImageGrab
-            from .mt5_visual_scan import detect_order_dialog_regions
+            from .mt5_visual_scan import describe_order_dialog, detect_order_dialog_regions
             # Window-only grab: Pillow may capture just CLIENT contents.
             # Determine the real origin of those pixels; do NOT incorrectly
             # add the UIA whole-window top (includes title bar).
@@ -701,6 +811,10 @@ def inspect_all_targets(
                     )
                     report.candidates[key] = candidate
                     report.reasons.pop(key, None)
+                if not candidates:
+                    seen = describe_order_dialog(screenshot)
+                    for key in missed:
+                        report.reasons[key] = f"{ORDER_KEYS_NOT_SEEN}（{seen}）"
                 # A LOW-CONFIDENCE visual match is still a valid PREVIEW
                 # candidate, not a scan failure. Keep the caution in each
                 # candidate's evidence (and checkbox label), NOT in warnings:

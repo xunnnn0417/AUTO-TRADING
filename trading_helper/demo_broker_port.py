@@ -14,16 +14,17 @@ import re
 import time
 from decimal import Decimal, InvalidOperation
 
-from .auto_entry import DemoAccount, Position
-from .products import INDEX_PRODUCTS, index_name_matches, index_product
+from .auto_entry import DemoAccount, Position, same_symbol
+from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
     AutomationError, EmergencyStopped, MODIFY_RETYPES, WindowInfo, WindowController,
+    mt5_title_account, mt5_title_code, mt5_title_is_gold, windows_scale,
 )
 from .uia_inventory import (
     fresh_controls, ACCOUNT_ID, PLACE_ORDER_ID, PLACE_ORDER_IDS, PLACE_ORDER_TARGETS,
-    SYMBOL_DESCRIPTION_ID,
+    QUANTITY_UNIT_ID, SYMBOL_DESCRIPTION_ID,
 )
 
 CTRADER_DESCRIPTIONS = {
@@ -136,6 +137,8 @@ class DemoUiBrokerPort:
         # Ticket values can overlap across two separate brokers.
         self._ticket_role: dict[tuple[str, str], str] = {}
         self._pending_modify_windows: dict[tuple[str, str], object] = {}
+        # role: the MT5 order window the last order was sent from.
+        self._sent_order_windows: dict[str, object] = {}
         # The row each new position was confirmed with (full read, SL/TP
         # columns included) and when: the 場內 SL/TP check right after
         # may use it instead of reading the whole list again.
@@ -197,9 +200,9 @@ class DemoUiBrokerPort:
         from pywinauto import Desktop
         symbol = self._test_symbol_override or self._expected_symbol
         description = CTRADER_DESCRIPTIONS.get(symbol)
-        text_ids = (ACCOUNT_ID,)
-        if index_product(symbol) is not None:
-            # An index's full name differs per broker: read the name box.
+        text_ids = (ACCOUNT_ID, QUANTITY_UNIT_ID)
+        if index_product(symbol) is not None or gold_code(symbol):
+            # Its full name differs per broker: read the name box.
             text_ids += (SYMBOL_DESCRIPTION_ID,)
         return fresh_controls(Desktop(backend='uia').window(handle=window.handle),
                               text_ids=text_ids, text_names=(description,),
@@ -273,33 +276,24 @@ class DemoUiBrokerPort:
             controls=info.descendants(control_type="Text")
         else:
             controls=_controls
+        self._verify_ctrader_unit(controls)
+        panel=self._panel_names(controls,win)
+        names=[name for name,at_top in panel if at_top]
         if index is None:
-            matches=[
-                item for item in controls
-                if str(item.element_info.control_type)=="Text"
-                and str(item.element_info.automation_id).endswith(
-                    "SymbolQuickInfoTemplates__TextBlock_Description_AId"
-                ) and item.is_visible() and str(item.window_text()).strip()==wanted
-                and item.rectangle().left>=1400
-                and 145<=item.rectangle().top<=280
-            ]
+            gold=gold_code(verification_symbol)
+            matches=([name for name in names if name==wanted]
+                     or [name for name in names if gold and gold_name(name)])
             if len(matches)!=1:
-                self._raise_if_panel_moved(controls)
+                self._raise_if_panel_moved(panel)
                 self._seen(platform,role,win,"")
+                shown=[name for name in names if name]
                 raise WrongProductError(
-                    f"cTrader 目前開單商品不是唯一的 {wanted}，禁止送單。"
+                    f"cTrader 目前開單商品不是唯一的 {wanted}"
+                    +(f"（現在顯示「{shown[0]}」）" if len(shown)==1 else "")
+                    +"，禁止送單。"
                 )
             self._seen(platform,role,win,verification_symbol)
             return
-        names=[
-            str(item.window_text()).strip() for item in controls
-            if str(item.element_info.control_type)=="Text"
-            and str(item.element_info.automation_id).endswith(
-                "SymbolQuickInfoTemplates__TextBlock_Description_AId"
-            ) and item.is_visible()
-            and item.rectangle().left>=1400
-            and 145<=item.rectangle().top<=280
-        ]
         # Index: GooeyTrade's own name, a name this 方案 confirmed before,
         # or - the first time - a name that plainly says this index.
         accepted={name for name in (
@@ -318,7 +312,7 @@ class DemoUiBrokerPort:
             self._seen(platform,role,win,verification_symbol)
             return
         if not shown:
-            self._raise_if_panel_moved(controls)
+            self._raise_if_panel_moved(panel)
         seen=f"「{shown[0]}」" if len(shown)==1 else ""
         self._seen(platform,role,win,"")
         raise WrongProductError(
@@ -347,7 +341,28 @@ class DemoUiBrokerPort:
         # Index codes end in digits: NAS100 must not match NAS1000.
         tail=r"(?![A-Z0-9])" if index is not None else r"(?![A-Z])"
         patterns=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in accepted]
-        return lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+        gold=gold_code(verification_symbol)
+        sure=lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+        matches=lambda text: sure(text) or (gold and mt5_title_is_gold(text))
+        # With charts of several, XAUUSD+ is taken before XAUUSDm, and one
+        # called GOLD (at some brokers a mining share) last.
+        matches.rank=lambda text: (
+            0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
+            else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
+        return matches
+
+    def _stop_if_not_known_after(self, platform, win) -> None:
+        """Before anything is sent: MT5 lists the new position under this very
+        code (XAUUSD_SB). One LAB would not take for this product there would
+        leave one side in and the other's SL/TP not synced."""
+        symbol=self.switch_symbol()
+        code=(mt5_title_code(getattr(win,"title","")).split() or [""])[0]
+        if (symbol and "MT5" in platform.upper()
+                and self.mt5_symbol_matcher(symbol)(code) and not same_symbol(code,symbol)):
+            raise WrongProductError(
+                f"LAB 還不認得這個 MT5 的商品代碼「{code}」，已停止，未送單。"
+                "請把這個代碼告訴做這個程式的人。"
+            )
 
     def switch_symbol(self):
         """The product this fill must show, for switching; "" when the
@@ -360,7 +375,7 @@ class DemoUiBrokerPort:
         """What to type in cTrader's product search, in order: the code this
         方案 picked before, then the usual codes (IC: JP225, Lark: JPN225)."""
         index=index_product(symbol)
-        usual=(("XAUUSD",) if symbol in ("GOLD","XAUUSD")
+        usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
                else index.aliases if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
@@ -391,22 +406,71 @@ class DemoUiBrokerPort:
         return main,wrong
 
     @staticmethod
-    def _raise_if_panel_moved(controls) -> None:
+    def _panel_name_area(win):
+        """Where this cTrader window's order panel shows its product name:
+        (its column from, the window's middle, top from, top to). Measured
+        on a full-screen window at 125 %: the panel is the last 529 px, the
+        name 154-289 px below the top. Follows the window's place, its size
+        and Windows' scaling (fixed screen pixels refused gold on a laptop,
+        a 4K screen and a second monitor)."""
+        try:
+            left,top,right=(int(getattr(win,side)) for side in ("left","top","right"))
+        except (AttributeError,TypeError,ValueError):
+            return 1400,1400,145,280
+        if right-left<400:
+            return 1400,1400,145,280
+        k=windows_scale(getattr(win,"handle",0),default=1.25)/1.25
+        return right-529*k,(left+right)/2,top+154*k,top+289*k
+
+    @classmethod
+    def _panel_names(cls, controls, win) -> list:
+        """(name, is it where the panel's top puts it) of every product name
+        box in the order panel's column; a wider panel's one only when that
+        column has none."""
+        column,middle,top_from,top_to=cls._panel_name_area(win)
+        panel,wider,out_of_sight=[],[],False
+        for item in controls:
+            if (str(item.element_info.control_type)!="Text"
+                    or not str(item.element_info.automation_id).endswith(
+                        "SymbolQuickInfoTemplates__TextBlock_Description_AId")):
+                continue
+            rect=item.rectangle()
+            if not item.is_visible():
+                out_of_sight=(out_of_sight or rect.left>=column
+                              or rect.left==rect.right)     # scrolled away: no place
+                continue
+            entry=(str(item.window_text()).strip(),top_from<=rect.top<=top_to)
+            if rect.left>=column:
+                panel.append(entry)
+            elif rect.left>=middle:
+                wider.append(entry)
+        # The panel is there, its name scrolled away: another box is not it.
+        return panel or ([] if out_of_sight else wider)
+
+    @staticmethod
+    def _verify_ctrader_unit(controls) -> None:
+        """The lots LAB types must be counted as lots there: with cTrader set
+        to Units the same number is another amount."""
+        for item in controls:
+            if (str(item.element_info.control_type)!="Text"
+                    or str(item.element_info.automation_id)!=QUANTITY_UNIT_ID
+                    or not item.is_visible()):
+                continue
+            unit=str(item.window_text()).strip()
+            if unit and unit.casefold() not in ("lot","lots","手","手數","手数"):
+                raise AutomationError(
+                    f"cTrader 的數量單位是「{unit}」，不是 Lots，已停止，未送單。"
+                    "請到 cTrader 左下角 Settings → Application → Assets，"
+                    "把交易單位改成 Lots 再試。"
+                )
+
+    @staticmethod
+    def _raise_if_panel_moved(panel) -> None:
         """The name box IS there, just not where the order panel's top puts
         it (the panel was scrolled): say so instead of 'wrong product'."""
-        for item in controls:
-            try:
-                if (str(item.element_info.control_type)=="Text"
-                        and str(item.element_info.automation_id).endswith(
-                            "SymbolQuickInfoTemplates__TextBlock_Description_AId")
-                        and item.is_visible()
-                        and str(item.window_text()).strip()
-                        and item.rectangle().left>=1400
-                        and not 145<=item.rectangle().top<=280):
-                    break
-            except Exception:
-                continue
-        else:
+        if any(name and at_top for name,at_top in panel):
+            return                      # a name is at the top: another product
+        if not any(name and not at_top for name,at_top in panel):
             return
         raise AutomationError(
             "cTrader 右邊下單面板的位置跟校準時不一樣（可能被往下捲了），"
@@ -517,7 +581,9 @@ class DemoUiBrokerPort:
             if empty_ok:return None
             raise AutomationError("MT5 持倉數值空白，不可推測。")
         if text.count(",") and text.count("."):
-            text=text.replace(",","")
+            # 4,101.45 - or 4.101,45 as some Windows regions write it.
+            text=(text.replace(".","").replace(",",".")
+                  if text.rfind(",")>text.rfind(".") else text.replace(",",""))
         elif text.count(",")==1 and "." not in text:
             first,last=text.split(",")
             text=text.replace(",", "." if len(last)!=3 else "")
@@ -627,16 +693,13 @@ class DemoUiBrokerPort:
                 return self._bind_verified_account(
                     platform,role,DemoAccount(platform,recent,"",None,True))
         if "MT5" in platform.upper():
-            m=re.search(r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
-                        title,re.IGNORECASE)
-            if not m:
+            shown=mt5_title_account(title)
+            if not shown:
                 raise AutomationError(
                     f"{role} MT5 視窗未確認帳號和伺服器，禁止送單。"
                 )
-            server=m.group(2).strip()
             return self._bind_verified_account(
-                platform,role,
-                DemoAccount(platform,m.group(1),server,None,True)
+                platform,role,DemoAccount(platform,*shown,None,True)
             )
         from pywinauto import Desktop
         try:
@@ -854,6 +917,52 @@ class DemoUiBrokerPort:
         except Exception:
             return False
 
+    CTRADER_COLUMNS=("symbol","quantity","direction","entry price",
+                     "sl","tp","created (utc+0)")
+
+    def _ctrader_columns(self, grid, *, empty=False) -> dict:
+        """{column: its place} of the position list; refuses, saying what to
+        change in cTrader, when one that is needed is not shown."""
+        seen_names=[]
+        def read_headers():
+            found_headers={}
+            seen_names.clear()
+            for h in grid.descendants(control_type="HeaderItem"):
+                name=str(h.window_text()).strip().casefold()
+                seen_names.append(name)
+                # The header carries the time zone cTrader is set to; with
+                # e.g. UTC+8 every position was refused as unreadable.
+                if re.fullmatch(r"created \(utc[^)]*\)",name):
+                    name="created (utc+0)"
+                if name in self.CTRADER_COLUMNS:
+                    if name in found_headers:raise AutomationError(
+                        f"cTrader 持倉表欄名重複：{name}"
+                    )
+                    found_headers[name]=h.rectangle()
+            return found_headers
+        # Right after a new position appears cTrader may rebuild the list and
+        # briefly expose it without some column headers: re-read (read only)
+        # for up to ~1.5 s before refusing.
+        headers=read_headers()
+        deadline=time.monotonic()+1.5
+        while any(k not in headers for k in self.CTRADER_COLUMNS) and time.monotonic()<deadline:
+            if empty and not any(seen_names):
+                return headers          # no list, no column names: nothing to judge
+            time.sleep(0.25)
+            headers=read_headers()
+        if empty and not any(seen_names):
+            return headers
+        missing=[k for k in self.CTRADER_COLUMNS if k not in headers]
+        if missing:
+            if any("\u4e00"<=c<="\u9fff" for name in seen_names for c in name):
+                raise AutomationError(
+                    "cTrader 現在是中文介面，LAB 認不出持倉的欄位；"
+                    "請在 cTrader 的設定把語言（Language）改成 English 再試。")
+            raise AutomationError(
+                "cTrader 持倉清單必要欄名缺失（"+"、".join(missing)+"），拒絕辨識成交。"
+                "請在 cTrader 持倉清單的任一個欄名上按右鍵，把這些欄位勾起來。")
+        return headers
+
     def _ctrader_positions(self, platform, role, account):
         try:
             grid=self._ctrader_grid(platform,role)
@@ -867,34 +976,22 @@ class DemoUiBrokerPort:
         rows=timed_call("cTrader持倉列讀取",self._ctrader_rows,grid,
                         platform=platform,role=role)
         if not rows:
+            if self._before_order:
+                # A column that cannot be read would only show once the
+                # first order is in (one side open). Never after an order:
+                # there an empty list only means "not yet".
+                try:
+                    self._ctrader_columns(grid,empty=True)
+                except AutomationError:
+                    raise
+                except Exception:       # being redrawn: nothing to judge
+                    pass
             return ()
         row_count=int(grid.iface_grid.CurrentRowCount)
         if row_count != len(rows):
             raise AutomationError("cTrader 持倉表在讀取中更新，請重新核對持倉。")
-        required=("symbol","quantity","direction","entry price",
-                  "sl","tp","created (utc+0)")
-        def read_headers():
-            found_headers={}
-            for h in grid.descendants(control_type="HeaderItem"):
-                name=str(h.window_text()).strip().casefold()
-                if name in required:
-                    if name in found_headers:raise AutomationError(
-                        f"cTrader 持倉表欄名重複：{name}"
-                    )
-                    found_headers[name]=h.rectangle()
-            return found_headers
-        # Right after a new position appears cTrader may rebuild the list and
-        # briefly expose it without some column headers: re-read (read only)
-        # for up to ~1.5 s before refusing.
-        headers=read_headers()
-        deadline=time.monotonic()+1.5
-        while any(k not in headers for k in required) and time.monotonic()<deadline:
-            time.sleep(0.25)
-            headers=read_headers()
-        missing=[k for k in required if k not in headers]
-        if missing:
-            raise AutomationError(
-                "cTrader 持倉清單必要欄名缺失（"+"、".join(missing)+"），拒絕辨識成交。")
+        headers=self._ctrader_columns(grid)
+        required=self.CTRADER_COLUMNS
         found=[]
         for row in rows:
             rr=row.rectangle()
@@ -1113,6 +1210,8 @@ class DemoUiBrokerPort:
 
         def same_symbol(actual):
             actual=str(actual or "").strip().upper()
+            if gold_code(expected_symbol) and gold_code(actual):
+                return True
             return any(
                 actual==candidate or any(
                     actual.startswith(candidate+suffix)
@@ -1197,6 +1296,17 @@ class DemoUiBrokerPort:
                 "未修改止盈止損。"
             )
         return row_indices[0],matched[0]
+
+    _before_order=False
+
+    def snapshot_before_order(self, platform, role) -> tuple[Position,...]:
+        """The read before the first order: also stops when the list, empty
+        now, would not be readable once a position is in it."""
+        self._before_order=True
+        try:
+            return self.snapshot_positions(platform,role)
+        finally:
+            self._before_order=False
 
     def snapshot_positions(
         self, platform, role, *, _window=None, allow_pending_orders=False
@@ -1401,6 +1511,7 @@ class DemoUiBrokerPort:
         self._verify_instrument(
             platform,role,win,_controls=_controls
         )
+        self._stop_if_not_known_after(platform,win)
         points=profile.get("points",{})
         try:
             kwargs=(
@@ -1653,12 +1764,42 @@ class DemoUiBrokerPort:
         # Never retry it in case of timeout or uncertain acknowledgement.
         timestamps["click_started"]=time.perf_counter()
         windows.cover_seconds=short
+        if "MT5" in platform.upper():
+            self._sent_order_windows[role]=win
         try:
             windows.click(win,click_point or point)
         finally:
             windows.cover_seconds=None
         timestamps["click_returned"]=time.perf_counter()
         self.submit_phase_timings[role]=timestamps
+
+    def _close_left_order_window(self, platform, role):
+        """After a confirmed fill. With 「一鍵交易」 off (how MT5 is installed)
+        the order window stays open with the result on it. It is modal: the
+        position list behind it could not be used to change SL/TP, and the
+        next entry would find it instead of a new one. Only the very window
+        this order was sent from is closed, like its X: nothing is sent."""
+        sent=self._sent_order_windows.get(role)
+        if sent is None:
+            return
+        closed=True
+        try:
+            import win32gui
+            if not win32gui.IsWindow(sent.handle):
+                return                       # closed by itself (一鍵交易 on)
+            _,main=self._bound(platform,role)
+            if not self._mt5_owned_order_dialog(main.handle,sent.handle):
+                return
+            closed=self.automation.windows.close_left_dialog(sent.handle)
+        except Exception as exc:             # the fill stays confirmed
+            closed=False
+            self.log(f"{platform} 下單後留下的視窗沒辦法關掉（{exc}），請手動關掉。")
+            return
+        finally:
+            if closed:                       # else asked again before SL/TP
+                self._sent_order_windows.pop(role,None)
+        self.log(f"{platform} 下單後留下的結果視窗已關閉。" if closed
+                 else f"{platform} 下單後留下的視窗關不掉，請手動關掉。")
 
     def _snapshot_positions_for_fill_confirmation(self, platform, role):
         if "MT5" in platform.upper():
@@ -1705,6 +1846,7 @@ class DemoUiBrokerPort:
                         # read as the check's (MT5's allows pending orders).
                         self._fill_reads[(platform,newer[0].ticket)]=(
                             newer[0],read_at)
+                    self._close_left_order_window(platform,role)
                     return newer[0]
                 if len(newer)>1 or len(observed)<len(baseline):
                     raise AutomationError("持倉變化不只一筆，無法確認唯一成交。")
@@ -1772,6 +1914,7 @@ class DemoUiBrokerPort:
         if pos.platform == "MT5" and current.sl == sl and current.tp == tp:
             self.log("MT5 持倉止盈止損已與預期相同，不需重複修改。")
             return
+        self._close_left_order_window(pos.platform,role)
         profile,win=self._bound(pos.platform,role)
         points=profile.get("points",{})
         required=("position_order_row","position_sl_input",

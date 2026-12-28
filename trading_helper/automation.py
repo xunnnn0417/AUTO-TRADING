@@ -12,6 +12,7 @@ from .config import (
 )
 from .models import SideValues, TradeInstruction
 from .products import (
+    gold_code,
     contract_record, platform_contract, foreign_money_reading, index_currency_block,
     index_product,
     learned_contract, lot_for_contract, same_contract, sheet_contract,
@@ -27,6 +28,8 @@ from .windows import (
     EmergencyController,
     EmergencyStopped,
     WindowController,
+    mt5_title_account,
+    mt5_title_code,
 )
 
 
@@ -586,6 +589,8 @@ class PlatformAutomation:
                 raise AutomationError(
                     "MT5 尚未校準左右報價，也沒有設定備用估算價格。"
                 )
+            else:
+                self.log(f"{role_text} MT5 的 Bid／Ask 還沒校準，這次的止損止盈用試算表的估算價格算。")
         if _is_mt5(platform):
             with timed_phase("填入MT5手數", platform=platform, role=role):
                 self._fill_field(
@@ -1119,18 +1124,15 @@ class PlatformAutomation:
         from .mt5_native_readonly import read_mt5_quote, terminal_path_for_window
         symbol = effective_test_symbol(instruction.symbol).strip().upper()
         try:
-            match = re.search(
-                r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
-                str(getattr(main_window, "title", "") or ""),
-            )
-            if not match:
+            account = mt5_title_account(getattr(main_window, "title", ""))
+            if not account:
                 raise AutomationError("主視窗標題看不到帳號")
             names = _mt5_symbol_candidates(getattr(order_window, "title", ""), symbol)
             if not names:
                 raise AutomationError("訂單視窗標題看不到商品代碼")
             name, bid, ask = read_mt5_quote(
                 terminal_path_for_window(main_window),
-                match.group(1), match.group(2).strip(), names,
+                *account, names,
             )
             if ask < bid:
                 raise AutomationError(f"Bid {bid} 高於 Ask {ask}")
@@ -2599,11 +2601,8 @@ class PlatformAutomation:
         contract = usd_per_point(instruction, role) or _contract_size(instruction.symbol)
         label = _product_label(instruction.symbol)
         try:
-            match = re.search(
-                r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)",
-                str(main_window.title or ""),
-            )
-            if not match:
+            account = mt5_title_account(main_window.title)
+            if not account:
                 raise AutomationError("主視窗標題看不到帳號")
             names = _mt5_symbol_candidates(
                 getattr(order_window, "title", ""), instruction.symbol
@@ -2612,7 +2611,7 @@ class PlatformAutomation:
                 raise AutomationError("訂單視窗標題看不到商品代碼")
             spec = read_mt5_symbol_spec(
                 terminal_path_for_window(main_window),
-                match.group(1), match.group(2).strip(), names,
+                *account, names,
             )
         except Exception as exc:
             known = self._verified_contract(profile, platform, role, instruction.symbol)
@@ -2764,6 +2763,11 @@ def _mt5_symbol_candidates(title, symbol) -> list[str]:
             )
         if ok and token not in found:
             found.append(token)
+    if wanted in ("GOLD", "XAUUSD"):
+        # GOLD#, XAUUSD!, XAU/USD: the whole code as the title writes it.
+        code = mt5_title_code(title)
+        if gold_code(code) and code not in found:
+            found.insert(0, code)
     return found
 
 
