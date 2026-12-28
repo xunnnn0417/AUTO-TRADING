@@ -62,6 +62,14 @@ class RowPlaceTests(unittest.TestCase):
         with patch.object(win32gui, "IsIconic", lambda _h: True):
             self.assertIs(self.now(cell(dy=-120)), POINT)
 
+    def test_another_position_at_the_calibrated_place(self):
+        """The calibrated point is known to be on another line: never back to it."""
+        self.assertEqual(self.now(None, rect=cell(dy=-60), otherwise=False)["y_px"], 800)
+        for rect in ((0, 0, 0, 0), cell(dy=-900), cell(dx=900)):
+            self.assertIsNone(self.now(None, rect=rect, otherwise=False))
+        with patch.object(win32gui, "IsIconic", lambda _h: True):
+            self.assertIsNone(self.now(None, rect=cell(dy=-60), otherwise=False))
+
     def test_ctrader_uses_the_place_its_own_read_gave(self):
         self.assertEqual(self.now(None, rect=cell(dy=-60))["y_px"], 800)
         self.read.assert_not_called()
@@ -161,7 +169,8 @@ class CTraderFarSideTests(unittest.TestCase):
         class Windows(sync_fixture.CTraderReadBackTests.Windows):
             read_number_near = lambda self, _w, _p, expected: expected if lot_there else D("9.99")
             double_click = lambda self, _w, point: clicks.append(point)
-            row_point_now = lambda self, _w, point, row=0, rect=None: dict(point, moved=rect)
+            row_point_now = lambda self, _w, point, row=0, rect=None, otherwise=True: (
+                dict(point, moved=rect) if rect[0] else point if otherwise else None)
         points = {name: dict(x=.5, y=.5, id=name, window_width=100, window_height=100) for name in (
             "position_sl_input", "position_tp_input", "position_order_lot", "position_order_row", "position_modify_confirm")}
         auto = PlatformAutomation({"platforms": {"cTrader": dict(
@@ -203,7 +212,8 @@ class CTraderFarSideTests(unittest.TestCase):
         two = [("5", "EURUSD", "", ""), ("6", "EURUSD", "", "")]
         place = {("external", "5"): (1, 2, 3, 4), ("external", "6"): (5, 6, 7, 8)}
         for positions, places in ((two, place), ([], place), ([("5", "EURUSD", "", "")], {}),
-                                  ([("5", "NAS100", "", "")], place), ([("5", "EURUSD", "", "3.33")], place)):
+                                  ([("5", "NAS100", "", "")], place), ([("5", "EURUSD", "", "3.33")], place),
+                                  ([("5", "EURUSD", "", "")], {("external", "5"): (0, 0, 0, 0)})):
             clicks, copy, typed = self.sync(positions, places, False)
             self.assertEqual((clicks, typed), ([], {}))
             self.assertIn("sl", copy)                                      # shown to be typed by hand, as before

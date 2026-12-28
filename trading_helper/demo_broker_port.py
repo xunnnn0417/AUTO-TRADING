@@ -385,7 +385,7 @@ class DemoUiBrokerPort:
         index=index_product(symbol)
         usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
-               else (*index.aliases,*index.more[:4],index.held[0]) if index is not None else (symbol,))
+               else (*index.aliases,*index.more[:4]) if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
         learned=reader("code",platform,role,symbol) if reader is not None else ""
         codes=[]
@@ -1025,9 +1025,10 @@ class DemoUiBrokerPort:
         places=self._ctrader_row_places={
             key:place for key,place in getattr(self,"_ctrader_row_places",{}).items() if key[0]!=role}
         try:
-            edge=int(grid.rectangle().bottom)
+            seen=grid.rectangle()
+            left,edge,right=int(seen.left),int(seen.bottom),int(seen.right)
         except Exception:                   # only the places are not known then
-            edge=-1
+            left=right=edge=-1
         for row in rows:
             rr=row.rectangle()
             children=row.descendants()
@@ -1069,8 +1070,11 @@ class DemoUiBrokerPort:
                  values["direction"]+"|"+created).encode("utf-8")
             ).hexdigest()[:20]
             h=headers["tp"]
-            if rr.top>=h.bottom-2 and rr.bottom<=edge+2:       # the whole line is in sight
-                places[(role,ticket)]=(max(rr.left,h.left),rr.top,min(rr.right,h.right),rr.bottom)
+            place=(max(rr.left,h.left,left),rr.top,min(rr.right,h.right,right),rr.bottom)
+            # The whole line, and its TP cell not scrolled out sideways: past
+            # the list's edge lies the order panel.
+            if rr.top>=h.bottom-2 and rr.bottom<=edge+2 and place[2]-place[0]>=20:
+                places[(role,ticket)]=place
             found.append(Position(
                 ticket,account.account_id,platform,ctrader_position_symbol(values["symbol"]),
                 self._side(values["direction"]),

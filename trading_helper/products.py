@@ -134,7 +134,7 @@ INDEX_PRODUCTS: dict[str, IndexProduct] = {
 # nor is a future, a fund, a bond or the company 「Nasdaq Inc」.
 _NAME_EXCLUDE = ("mini", "micro")
 _NAME_OTHER = re.compile(
-    r"\b(?:futures?|fut|inc|corp|plc|ltd|etf|shares?|stocks?|trust|funds?|bonds?|treasury|years?|yrs?"
+    r"\b(?:futures?|fut|inc|corp|plc|ltd|etf|shares?|stocks?(?! (?:market )?(?:index|average))|trust|funds?|bonds?|treasury|years?|yrs?"
     r"|yields?|notes?|volatility|vix|equal|inverse|leveraged|ultra\w*|[2-5]x"
     r"|sectors?|composite|dividends?|energy|banks?|esg|biotech\w*|transport\w*|utilit\w*|next"
     r"|bear|bull|short|long|calls?|puts?|options?|weekend|gold|silver|oil|oz"
@@ -147,7 +147,7 @@ _NAME_AROUND = re.compile(r"\b(?:index|indices|cash|cfds?|spot|the|usd|eur|jpy)\
 # An index called by its name alone.
 _NAME_ALONE = {
     "NAS100": r"nasdaq|ustec", "US30": r"dow jones(?: (?:ia|industrial)(?: average)?)?",
-    "SPX500": r"spx", "GER40": r"(?:german )?dax(?: performance)?", "JPN225": r"(?:japan )?nikkei"}
+    "SPX500": r"spx", "GER40": r"(?:german |xetra )?dax(?: performance)?", "JPN225": r"(?:japan )?nikkei"}
 _CURRENCY_TEXT = {"EUR": "歐元", "JPY": "日圓"}
 
 _SUFFIXES = (".", "+", "-", "_")
@@ -258,11 +258,13 @@ def ctrader_position_symbol(text) -> str:
     """The code of a position cTrader shows, as LAB knows it. Before an order
     cTrader shows only the full name (「Nasdaq 100 Index」, checked) and only
     this code after it: an index it took as NDX must not be called another
-    product, or gold, once it is in. Every other code stays as it is."""
+    product, or gold, once it is in (NAS100USD, US100Cash too). Every other
+    code stays as it is."""
     code = str(text or "").strip()
     if index_product(code) is None:
         for product in INDEX_PRODUCTS.values():
-            if re.fullmatch(rf"[.#]?(?:{'|'.join(product.held)}){_INDEX_ENDING}[.+#!_-]?", code.upper()):
+            if re.fullmatch(rf"[.#]?(?:{'|'.join(product.codes + product.held)})(?:[/._-]?{product.currency})?"
+                            rf"{_INDEX_ENDING}[.+#!_-]?", code.upper()):
                 return product.code
     return code
 
@@ -304,7 +306,8 @@ def index_name_matches(product: IndexProduct, text) -> bool:
         if numbers - its:
             return False                    # MDAX 50, US 1000
         if not numbers:                     # 「Nasdaq」, not 「Amazon.com (NASDAQ)」
-            return bool(re.fullmatch(rf"(?:us |usa )?(?:{_NAME_ALONE[item.code]})", bare))
+            alone = " ".join(re.sub(r"\bstock (?:market )?(?:index|average)?", " ", bare).split())
+            return bool(re.fullmatch(rf"(?:us |usa )?(?:{_NAME_ALONE[item.code]})", alone))
         return bool(re.fullmatch(rf"(?:usa? )?(?:{item.words})(?: (?:{item.words}))?[ -]?(?:{item.number})", bare)
                     or any(re.search(r"(?<![a-z])" + re.escape(word), name) for word in item.keywords))
 
@@ -314,18 +317,18 @@ def index_name_matches(product: IndexProduct, text) -> bool:
     )
 
 
-def pickable_index_code(text, index: IndexProduct) -> bool:
+def pickable_index_code(text, index: IndexProduct) -> int:
     """A code read in cTrader's own list that LAB may choose for this index:
     one it also knows once the position is in. Not a future (US100_Z26, US30-M)
-    or a mini."""
+    or a mini. 0: no; 2 before 1: US100.cash before US100.x."""
     code = str(text or "").strip().upper()
     if index_product(code) is None:
-        return ctrader_position_symbol(code) == index.code       # NDX, DAX.cash
+        return 2 * (ctrader_position_symbol(code) == index.code)     # NDX, NAS100USD
     ending = next((code.lstrip("#.")[len(alias):] for alias in sorted(index.codes, key=len, reverse=True)
                    if code.lstrip("#.").startswith(alias)), "")
-    return index_product(code) is index and (
-        ordinary_code(code, index.code)
-        or bool(re.fullmatch(r"[.+#!_-]?[A-Z]{2,}", ending)) and not re.search(r"MINI|MICRO|FUT", ending))
+    if index_product(code) is not index or re.search(r"MINI|MICRO|FUT", ending):
+        return 0
+    return 2 if ordinary_code(code, index.code) else int(bool(re.fullmatch(r"[.+#!_-]?[A-Z]{2,}|\.[A-Z]", ending)))
 
 
 def is_foreign_index(symbol) -> bool:

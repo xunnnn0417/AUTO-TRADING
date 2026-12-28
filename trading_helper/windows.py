@@ -2240,8 +2240,10 @@ class WindowController:
                 if rows and time.monotonic() >= settle:
                     written = [item for item in results if str(item.window_text() or "").strip()]
                     if like is not None and written:
-                        # Read, and none is this product: the next code.
-                        exact = next((item for item in written if like(item.window_text())), None)
+                        # Read, and none is this product: the next code. The
+                        # best one, not the first (US100.cash before US100.x).
+                        best = max(written, key=lambda item: like(item.window_text()))
+                        exact = best if like(best.window_text()) else None
                         rows = exact is not None
                     break
             if exact is not None:
@@ -2366,17 +2368,20 @@ class WindowController:
                 )
             time.sleep(0.1)
 
-    def row_point_now(self, window: WindowInfo, point: dict[str, float], row: int = 0, rect=None) -> dict[str, float]:
+    def row_point_now(self, window: WindowInfo, point: dict[str, float], row: int = 0, rect=None, otherwise=True):
         """The calibrated place in the position list, moved to where that cell
         is now: the list was dragged higher, or a column moved. The very same
         point when it still is on that line at the cell (or the one beside it:
         SL and TP open the same window), or the list cannot be read.
-        rect: the cell, when it was read already (cTrader); else MT5's."""
+        rect: the cell, when it was read already (cTrader); else MT5's.
+        otherwise False: None instead of the calibrated point when that is not
+        known to be on that line (another position is there)."""
+        fallback = point if otherwise else None
         try:
             import win32gui
             from .position_calibration import mt5_row_rect
             if win32gui.IsIconic(window.handle):
-                return point
+                return fallback
             left, top, right, bottom = rect or mt5_row_rect(window.handle, row)
             origin = win32gui.GetWindowRect(window.handle)
             x, y = origin[0] + int(point["x_px"]), origin[1] + int(point["y_px"])
@@ -2384,13 +2389,13 @@ class WindowController:
             if left - beside <= x < right + beside and top <= y < bottom:
                 return point
             if not (origin[0] <= left < right <= origin[2] and origin[1] <= top < bottom <= origin[3]):
-                return point
+                return fallback
             x, y = (left + right) // 2 - origin[0], (top + bottom) // 2 - origin[1]
             return dict(point, x_px=x, y_px=y, x=x / max(1, origin[2] - origin[0]), y=y / max(1, origin[3] - origin[1]))
         except EmergencyStopped:
             raise
         except Exception:
-            return point
+            return fallback
 
     def calibrated_place(self, window: WindowInfo, point: dict[str, float]):
         """(focused window, x, y) of a calibrated point, checked like a click

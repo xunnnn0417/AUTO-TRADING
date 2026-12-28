@@ -96,6 +96,10 @@ class CTraderLotReadbackTests(unittest.TestCase):
         self.assertEqual(self.places((0,10,1400,60))[1],[])             # under the column names
         self.assertEqual(self.places((0,280,1400,330))[1],[])           # cut off at the bottom
         self.assertEqual(self.places((0,60,1400,110),grid=None),("GOLD",[]))    # never stops the reading
+        # Scrolled out sideways: past the list's edge lies the order panel.
+        self.assertEqual(self.places((0,60,1400,110),grid=(0,0,1050,300))[1],[(950,60,1050,110)])
+        self.assertEqual(self.places((0,60,1400,110),grid=(0,0,960,300))[1],[])
+        self.assertEqual(self.places((0,60,1400,110),grid=(1120,0,1400,300))[1],[])
         self.port._ctrader_row_places={("external","9"):(1,2,3,4),("internal","8"):(5,6,7,8)}
         self.places((0,280,1400,330))
         self.assertEqual(self.port._ctrader_row_places,{("external","9"):(1,2,3,4)})

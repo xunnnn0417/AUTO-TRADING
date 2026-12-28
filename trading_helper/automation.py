@@ -1790,10 +1790,10 @@ class PlatformAutomation:
             self.log(f"{platform} 持倉清單沒有讀到：{exc}")
             return None
         place = port._ctrader_row_places.get((role, found[0].ticket)) if len(found) == 1 else None
-        if place is None:
-            return None
-        self.log(f"{platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
-        return self.windows.row_point_now(window, point, rect=place)
+        now = self.windows.row_point_now(window, point, rect=place, otherwise=False) if place else None
+        if now is not None:
+            self.log(f"{platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
+        return now
 
     def _modify_external_sl_tp(
         self, instruction: TradeInstruction, external_platform: str, entry_price: Decimal,
@@ -2850,6 +2850,11 @@ def _mt5_symbol_candidates(title, symbol) -> list[str]:
         # GOLD#, XAUUSD!, XAU/USD: the whole code as the title writes it.
         code = mt5_title_code(title)
         if gold_code(code) and code not in found:
+            found.insert(0, code)
+    elif index is not None:
+        # #US30, .US500: that one, not the US30 listed beside it.
+        code = (mt5_title_code(title).split() or [""])[0]
+        if code[:1] in ("#", ".") and index_product(code) is index:
             found.insert(0, code)
     return found
 

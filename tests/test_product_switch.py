@@ -51,9 +51,9 @@ class CodesAndLineTests(unittest.TestCase):
 
     def test_codes_try_the_learned_one_first(self):
         self.assertEqual(self.port("JPN225").ctrader_symbol_codes("cTrader", "internal", "JPN225"),
-                         ["JPN225", "JP225", "NIKKEI225", "NI225", "NK225", "JAPAN225", "NIKKEI"])
+                         ["JPN225", "JP225", "NIKKEI225", "NI225", "NK225", "JAPAN225"])
         self.assertEqual(self.port("JP225").ctrader_symbol_codes("cTrader", "internal", "JPN225"),
-                         ["JP225", "JPN225", "NIKKEI225", "NI225", "NK225", "JAPAN225", "NIKKEI"])
+                         ["JP225", "JPN225", "NIKKEI225", "NI225", "NK225", "JAPAN225"])
         self.assertEqual(self.port().ctrader_symbol_codes("cTrader", "internal", "XAUUSD"),
                          ["XAUUSD", "GOLD"])
 

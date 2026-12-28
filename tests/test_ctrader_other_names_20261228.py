@@ -133,7 +133,7 @@ class OtherNamesTests(unittest.TestCase):
         products = {"NAS100.F": "Nasdaq 100 Future", "USTEC.x3": "Nasdaq 100 3x"}
         for readable in (True, False):
             shown, told = self.switch("NAS100", products, readable=readable)
-            self.assertIn("都搜尋不到" if readable else "找到的是「Nasdaq 100 Future」、「Nasdaq 100 3x」", told)
+            self.assertIn("找到的是「Nasdaq 100 Future」" + ("，" if readable else "、「Nasdaq 100 3x」"), told)
             self.assertIn("請在 cTrader 右邊下單面板手動選 那斯達克 100", told)
             self.assertEqual(self.app.switched_products, {})
             self.assertEqual(self.app.learned_ctrader("code", "cTrader", "internal", "NAS100"), "")
@@ -147,15 +147,17 @@ class OtherNamesTests(unittest.TestCase):
         for symbol, code, name in (
                 ("NAS100", "NDX", "Nasdaq 100 Index"), ("GER40", "DAX", "Germany 40 Index"),
                 ("US30", "DJI", "Dow Jones Industrial"), ("SPX500", "SPX", "US SPX 500"), ("JPN225", "NIKKEI", "Nikkei 225")):
-            for readable in (True, False):
-                with self.subTest(code=code, readable=readable):
-                    others = {"M" + code: "M" + name + " 50"}
-                    self.assertEqual(self.switch(symbol, {code: name, **others}, readable=readable), (name, ""))
-                    self.assertTrue(same_symbol(ctrader_position_symbol(code), symbol))
+            # Chosen by the user: LAB does not search for such a word itself.
+            self.assertIn("手動選", self.switch(symbol, {code: name}, readable=False)[1])
+            self.assertTrue(index_name_matches(INDEX_PRODUCTS[symbol], name))
+            self.assertTrue(same_symbol(ctrader_position_symbol(code), symbol))
             self.assertEqual(ctrader_position_symbol(code + ".cash"), symbol)
             self.assertFalse(same_symbol(code, symbol))                    # an MT5 share called DAX is not it
             self.assertFalse(DemoUiBrokerPort.mt5_symbol_matcher(symbol)(f"Order: {code}, {name}"))
-        for code in ("XAUUSD", "GOLD", "NAS100", "US100.cash", "EURUSD", "NDX_Z26", "DAXEX", "DOW.US", "MDAX", "XAUUSD_SB", ""):
+        for code, symbol in (("NAS100USD", "NAS100"), ("US100Cash", "NAS100"), ("US30/USD", "US30"), ("GER40EUR", "GER40"),
+                             ("#SPX500USD.r", "SPX500")):
+            self.assertEqual(ctrader_position_symbol(code), symbol)
+        for code in ("NAS100EUR", "US100USD_Z26", "US100M", "XAUUSD", "GOLD", "NAS100", "US100.cash", "EURUSD", "NDX_Z26", "DAXEX", "DOW.US", "MDAX", "XAUUSD_SB", ""):
             self.assertEqual(ctrader_position_symbol(code), code)
 
     def test_what_is_something_else_is_not_taken(self):
@@ -173,8 +175,10 @@ class OtherNamesTests(unittest.TestCase):
 
     def test_the_codes_read_in_the_list(self):
         nasdaq = INDEX_PRODUCTS["NAS100"]
-        for code in ("NAS100", "#US100", ".US100", "US100.cash", "NDX100", "US100.lmax", "USTEC.r"):
+        for code in ("NAS100", "#US100", ".US100", "US100.cash", "NDX100", "US100.lmax", "USTEC.r", "NAS100.x", "NAS100USD"):
             self.assertTrue(pickable_index_code(code, nasdaq), code)
+        self.assertEqual(self.switch("NAS100", {"NAS100.x": "US Nasdaq 100 x", "NAS100.cash": "US Nasdaq 100"}, readable=True),
+                         ("US Nasdaq 100", ""))
         for code in ("US100_Z26", "US100-DEC26", "US100_Z", "NAS100.mini", "US100MICRO", "NDX_Z26", "US1000", "US30", "", None):
             self.assertFalse(pickable_index_code(code, nasdaq), code)
 
@@ -211,7 +215,7 @@ class OtherNamesTests(unittest.TestCase):
         nasdaq, dow, spx, dax, nikkei = (INDEX_PRODUCTS[code] for code in ("NAS100", "US30", "SPX500", "GER40", "JPN225"))
         for product, names in (
                 (nasdaq, ("Nasdaq Inc", "US 1000 Small Cap", "Nasdaq 100 Future", "US Nasdaq 100 Mar 27",
-                          "ProShares UltraPro Nasdaq 100 3x", "E-mini Nasdaq 100", "Invesco Nasdaq 100 ETF",
+                          "Nasdaq 100 Stocks", "US Stock Index 100", "ProShares UltraPro Nasdaq 100 3x", "E-mini Nasdaq 100", "Invesco Nasdaq 100 ETF",
                           "Amazon.com (NASDAQ)", "Nasdaq Composite", "Nasdaq 100 Technology Sector", "China Tech 100",
                           "US 100 oz Gold", "Global Indxx", "Nasdaq-100 Weekend", "Nasdaq 100 Bear")),
                 (dow, ("US 30 Year Treasury Bond", "US 30Y T-Bond", "US 300", "Dow Inc", "US30Y", "Dow Jones Transportation",
@@ -224,10 +228,10 @@ class OtherNamesTests(unittest.TestCase):
                     self.assertFalse(index_name_matches(product, name))
         for product, names in (
                 (nasdaq, ("US Nasdaq 100", "USA NASDAQ 100 Index", "US Tech 100 Index", "USTEC", "US100 Cash", "Nasdaq",
-                          "US Nasdaq-100 Index", "US 100 Cash CFD (USD)", "Nasdaq 100 (1 USD per point)", "US100Cash")),
+                          "US Nasdaq-100 Index", "NASDAQ 100 Stock Market Index", "US 100 Cash CFD (USD)", "Nasdaq 100 (1 USD per point)", "US100Cash")),
                 (dow, ("US Dow Jones 30", "USA Dow Jones IA Index", "US Wall Street 30 Index", "Dow Jones Industrial Average")),
-                (dax, ("German DAX 40", "Germany 40", "DAX Index", "DE40 Cash", "Germany 30")),
-                (nikkei, ("Japan Nikkei 225", "Nikkei Index", "Japan 225 Cash", "JP 225")),
+                (dax, ("German Stock Index DAX", "DAX 40 German Stock Index", "Xetra DAX", "German DAX 40", "Germany 40", "DAX Index", "DE40 Cash", "Germany 30")),
+                (nikkei, ("Nikkei 225 Stock Average", "Nikkei Stock Average", "Japan Nikkei 225", "Nikkei Index", "Japan 225 Cash", "JP 225")),
                 (spx, ("US SPX 500", "USA S&P 500 Index", "US S&P 500", "SPX", "S&P500"))):
             for name in names:
                 with self.subTest(name=name):
