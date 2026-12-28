@@ -237,7 +237,7 @@ except Exception:
 #    2. Python's automatic clean-up runs in whatever thread it is due in. In a
 #       background thread (e.g. the one watching ESC) it deleted dropped windows
 #       whose timers still ran; the next timer ended the whole program without a
-#       word. Here it runs between test classes, in the thread of the windows.
+#       word. Here it runs between tests, in the thread of the windows.
 #    3. Should the program still end like that, the log says where.
 #    (2026-12-28)
 import faulthandler as _faulthandler  # noqa: E402
@@ -252,7 +252,7 @@ if "pytest" not in sys.modules:                 # pytest has its own
 
 
 def _run_then_delete_windows(self, result=None):
-    if type(self) is not _last_class[0]:
+    if type(self) is not _last_class[0] or _gc.get_count()[0] > 10_000:   # new objects since the last time
         _last_class[0] = type(self)
         _gc.collect()
     try:
