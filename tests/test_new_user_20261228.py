@@ -62,7 +62,7 @@ class PointingByHandTests(unittest.TestCase):
 
     def test_only_places_that_can_never_send_or_close(self):
         self.assertEqual(set(gui.MANUAL_FIELD_HINTS),
-                         {"new_order_button", "trade_tab", "bid_price_left", "ask_price_right"})
+                         {"new_order_button", "bid_price_left", "ask_price_right"})
 
     def test_quotes(self):
         self.assertEqual(self.problem("bid_price_left", self.ORDER, 700, 400), "")
@@ -78,21 +78,20 @@ class PointingByHandTests(unittest.TestCase):
         self.assertIn("同一個", self.problem("ask_price_right", self.ORDER, 700, 400, points=bid))
         self.assertIn("輸入欄", self.problem("bid_price_left", self.ORDER, 700, 260, "Edit"))
 
-    def test_tab_and_toolbar_never_on_a_position_row_or_the_chart(self):
-        for name in ("交易", "Trade"):
-            self.assertEqual(self.problem("trade_tab", self.MAIN, 40, 985, "TabItem", name=name), "")
-        for x, y, kind, name in ((40, 900, "Pane", ""), (1890, 985, "Pane", ""), (40, 985, "ListItem", ""),
-                                 (40, 100, "Button", ""), (900, 960, "Text", "✕"), (900, 960, "Text", ""),
-                                 (900, 960, "Text", "交易"), (160, 985, "TabItem", "歷史"), (40, 985, "TabItem", ""),
-                                 (40, 985, "TabItem", "交易品種"), (40, 985, "", ""), (40, 1020, "StatusBar", "")):
-            self.assertTrue(self.problem("trade_tab", self.MAIN, x, y, kind, name=name), (x, y, kind, name))
+    def test_wrong_quote_says_how_to_point_at_the_other_again(self):
+        bid = {"bid_price_left": {"x_px": 400, "window_width": 600}}
+        text = self.problem("ask_price_right", self.ORDER, 900, 400, points=bid)
+        self.assertIn("先前的 Bid", text)
+        self.assertIn("清除目前欄位", text)
+
+    def test_toolbar_never_on_a_position_row_or_the_chart(self):
         for kind, name in (("Button", "新訂單"), ("MenuItem", "New Order")):
             self.assertEqual(self.problem("new_order_button", self.MAIN, 400, 60, kind, name=name), "")
         for x, y, kind, name in ((60, 140, "Pane", ""), (60, 140, "", ""), (400, 800, "Button", "新訂單"),
                                  (1890, 15, "Button", "關閉"), (300, 60, "Button", "演算法交易"), (30, 40, "MenuItem", "檔案"),
                                  (80, 150, "Button", "SELL"), (400, 60, "Button", "")):
             self.assertTrue(self.problem("new_order_button", self.MAIN, x, y, kind, name=name), (x, y, kind, name))
-        self.assertTrue(self.problem("trade_tab", self.ORDER, 520, 690, "TabItem", name="交易"))
+        self.assertTrue(self.problem("new_order_button", self.ORDER, 520, 230, "Button", name="新訂單"))
 
 
 class CalibrationPageTests(unittest.TestCase):

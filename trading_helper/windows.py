@@ -79,7 +79,7 @@ def mt5_title_is_gold(title) -> bool:
     says = re.split(r"[,，]", text, maxsplit=1)[1:]
     if not order and (not says or re.fullmatch(r"\s*(?:M\d+|H\d+|D1|W1|MN1?|Daily|Weekly|Monthly)\s*", says[0], re.IGNORECASE)):
         return True                     # a chart: only its code is written
-    return bool(says) and gold_name(says[0])
+    return bool(says) and (gold_name(says[0]) or says[0].strip().casefold() == "gold")
 
 
 def windows_scale(handle, default: float = 1.0) -> float:

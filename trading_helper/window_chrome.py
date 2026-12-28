@@ -365,9 +365,7 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
         room = area.height() - 8
         if needed <= room:
             self.resize(self.width(), needed)
-            over = self.y() + needed - (area.bottom() + 1)
-            if over > 0:                # it was placed before it grew
-                self.move(self.x(), self.y() - over)
+            self.stay_on_screen()       # it was placed before it grew
             return
         if scroll_rows and not getattr(self, "_rows_scroll", None):
             self._rows_scroll = scroll = QScrollArea(self)
@@ -399,6 +397,16 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
         self.resize(self.width(), room)
         top = max(area.top() + 4, min(self.y(), area.bottom() - 4 - room))
         self.move(self.x(), top)
+        self.stay_on_screen()
+
+    def stay_on_screen(self) -> None:
+        """Move it just so far that no edge (「儲存」) is off its screen; the
+        main window it opened beside may hang over the edge."""
+        area = self.screen().availableGeometry()
+        x = max(area.left(), min(self.x(), area.right() + 1 - self.width()))
+        y = max(area.top(), min(self.y(), area.bottom() + 1 - self.height()))
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
 
     def _center_when_owner_hidden(self) -> None:
         """A dialog whose main window is hidden / minimized (e.g. during a

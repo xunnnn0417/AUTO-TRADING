@@ -1337,10 +1337,11 @@ def capture_over_wrong_program(app, platform: str, active) -> str:
 
 # MT5 fields a user may point at when the search does not find them. Nothing
 # that sends or changes an order: those keys must be recognised (red Sell,
-# blue Buy, native controls), at the search and again before every click.
+# blue Buy, native controls), at the search and again before every click. Nor
+# 「交易」: only the row it stands in tells it from the one of 市場報價, and
+# that row is what the search looks at.
 MANUAL_FIELD_HINTS = {
     "new_order_button": "把游標停在 MT5 上面工具列的「新訂單」上（不會點擊）；按 ESC 或右鍵取消",
-    "trade_tab": "把游標停在 MT5 最下面那排的「交易」上（不會點擊）；按 ESC 或右鍵取消",
     "bid_price_left": "把游標停在新訂單視窗左邊的大報價數字正中間（不會點擊）；按 ESC 或右鍵取消",
     "ask_price_right": "把游標停在新訂單視窗右邊的大報價數字正中間（不會點擊）；按 ESC 或右鍵取消",
 }
@@ -1349,7 +1350,7 @@ _MT5_NAMES = ("MT5", "BYBIT MT5", "原版MT5")
 
 def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> str:
     """Why the place pointed at cannot be this MT5 field ("" = fine). A wrong
-    one is clicked at the next entry: a 平倉 ✕, or the chart's own Sell/Buy."""
+    one is clicked at the next entry: MT5's ✕, or the chart's own Sell/Buy."""
     title = str(active.title or "")
     order_window = bool(re.search(r"\border\b|新訂單|訂單|订单|下單", title, re.I))
     if key in ("bid_price_left", "ask_price_right"):
@@ -1358,13 +1359,15 @@ def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> s
         if kind in ("Edit", "ComboBox"):
             return "這是輸入欄，不是報價。請停在下面兩個大的報價數字上。"
         other = points.get("ask_price_right" if key == "bid_price_left" else "bid_price_left")
+        swapped = (f"如果是先前的 {'Ask' if key == 'bid_price_left' else 'Bid'} 指錯了："
+                   "選那一欄，按「清除欄位」→「清除目前欄位」，再指一次。")
         if (isinstance(other, dict) and other.get("x_px") is not None
                 and other.get("window_width") == active.width):
             if abs(x - active.left - int(other["x_px"])) < 40:
-                return "這跟另一邊是同一個數字。Bid 是左邊的數字，Ask 是右邊的數字。"
+                return "這跟另一邊是同一個數字。Bid 是左邊的數字，Ask 是右邊的數字。" + swapped
             left = x - active.left < int(other["x_px"])
             if left != (key == "bid_price_left"):
-                return "左右弄反了：Bid 是左邊的數字，Ask 是右邊的數字。"
+                return "左右弄反了：Bid 是左邊的數字，Ask 是右邊的數字。" + swapped
         try:
             read_price()
         except EmergencyStopped:
@@ -1374,16 +1377,10 @@ def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> s
         return ""
     if order_window:
         return "游標停在新訂單視窗上；這一欄在 MT5 的主視窗。"
-    # Its own name must say so: the cell of a position's 平倉 ✕ is a 「Text」
-    # just above the tabs, and MT5's ✕ or the chart's SELL are buttons too.
+    # Its own name must say so: MT5's ✕ and the chart's SELL are buttons too.
     seen = f"（現在讀到「{name}」）" if str(name or "").strip() else ""
-    if key == "trade_tab":
-        low = active.bottom - y <= 75 * windows_scale(active.handle) and x < (active.left + active.right) / 2
-        if not low or kind != "TabItem" or not re.fullmatch(r"\s*(?:交易|Trade)\s*", str(name or ""), re.I):
-            return ("游標不在 MT5 最下面那排的「交易」分頁上" + seen
-                    + "。請停在那排左邊的「交易」兩個字上（沒有那排就按 Ctrl+T）。")
-    elif (kind not in ("Button", "SplitButton", "MenuItem") or y - active.top > active.height * .3
-          or not re.search(r"new[\s-]*order|新訂單|新订单", str(name or ""), re.I)):
+    if (kind not in ("Button", "SplitButton", "MenuItem") or y - active.top > active.height * .3
+            or not re.search(r"new[\s-]*order|新訂單|新订单", str(name or ""), re.I)):
         return "游標不在 MT5 上面工具列的「新訂單」按鈕上" + seen + "。請停在「新訂單」按鈕正中間。"
     return ""
 
@@ -18755,6 +18752,8 @@ class RestCloseSettingsDialog(ThemedDialog):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if self.isVisible() and QApplication.mouseButtons() == Qt.NoButton:
+            QTimer.singleShot(0, self, self.stay_on_screen)     # 「自訂」 made it wider
         if getattr(self, "apply_dot", None) is not None:
             self.apply_dot.move(max(0, self.apply_button.width() - 6), 0)
 

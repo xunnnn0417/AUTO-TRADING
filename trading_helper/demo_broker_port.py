@@ -14,7 +14,7 @@ import re
 import time
 from decimal import Decimal, InvalidOperation
 
-from .auto_entry import DemoAccount, Position
+from .auto_entry import DemoAccount, Position, same_symbol
 from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
@@ -281,8 +281,8 @@ class DemoUiBrokerPort:
         names=[name for name,at_top in panel if at_top]
         if index is None:
             gold=gold_code(verification_symbol)
-            matches=[name for name in names
-                     if name==wanted or (gold and gold_name(name))]
+            matches=([name for name in names if name==wanted]
+                     or [name for name in names if gold and gold_name(name)])
             if len(matches)!=1:
                 self._raise_if_panel_moved(panel)
                 self._seen(platform,role,win,"")
@@ -347,8 +347,22 @@ class DemoUiBrokerPort:
         # With charts of several, XAUUSD+ is taken before XAUUSDm, and one
         # called GOLD (at some brokers a mining share) last.
         matches.rank=lambda text: (
-            0 if sure(text) else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
+            0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
+            else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
         return matches
+
+    def _stop_if_not_known_after(self, platform, win) -> None:
+        """Before anything is sent: MT5 lists the new position under this very
+        code (XAUUSD_SB). One LAB would not take for this product there would
+        leave one side in and the other's SL/TP not synced."""
+        symbol=self.switch_symbol()
+        code=(mt5_title_code(getattr(win,"title","")).split() or [""])[0]
+        if (symbol and "MT5" in platform.upper()
+                and self.mt5_symbol_matcher(symbol)(code) and not same_symbol(code,symbol)):
+            raise WrongProductError(
+                f"LAB 還不認得這個 MT5 的商品代碼「{code}」，已停止，未送單。"
+                "請把這個代碼告訴做這個程式的人。"
+            )
 
     def switch_symbol(self):
         """The product this fill must show, for switching; "" when the
@@ -422,7 +436,8 @@ class DemoUiBrokerPort:
                 continue
             rect=item.rectangle()
             if not item.is_visible():
-                out_of_sight=out_of_sight or rect.left>=column
+                out_of_sight=(out_of_sight or rect.left>=column
+                              or rect.left==rect.right)     # scrolled away: no place
                 continue
             entry=(str(item.window_text()).strip(),top_from<=rect.top<=top_to)
             if rect.left>=column:
@@ -1496,6 +1511,7 @@ class DemoUiBrokerPort:
         self._verify_instrument(
             platform,role,win,_controls=_controls
         )
+        self._stop_if_not_known_after(platform,win)
         points=profile.get("points",{})
         try:
             kwargs=(

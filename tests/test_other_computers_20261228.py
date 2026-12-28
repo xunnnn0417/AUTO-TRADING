@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from trading_helper import demo_broker_port as port_module, windows as windows_module
 from trading_helper.auto_entry import DemoAccount, canonical_symbol, same_symbol
 from trading_helper.automation import _mt5_symbol_candidates
-from trading_helper.demo_broker_port import DemoUiBrokerPort
+from trading_helper.demo_broker_port import DemoUiBrokerPort, WrongProductError
 from trading_helper.margin_check import day_high_name_ok
 from trading_helper.products import gold_code, gold_name
 from trading_helper.uia_inventory import QUANTITY_UNIT_ID, SYMBOL_DESCRIPTION_ID
@@ -85,6 +85,17 @@ class OrderPanelPlaceTests(unittest.TestCase):
         checked([elsewhere], window, 1.25)
         with self.assertRaises(AutomationError):
             checked([Text("Silver vs US Dollar", left, top - 140, visible=False), elsewhere], window, 1.25)
+        no_place = Text("Silver vs US Dollar", 0, 0, visible=False)
+        no_place.box = NS(left=0, top=0, right=0, bottom=0)
+        with self.assertRaises(AutomationError):
+            checked([no_place, elsewhere], window, 1.25)
+        checked([no_place, Text(GOLD, left, top)], window, 1.25)
+
+    def test_the_usual_name_wins_over_another_spelling_beside_it(self):
+        window, left, top = self.panel(1920, 1080, 1.25)
+        checked([Text(GOLD, left, top), Text("Gold Spot", left + 200, top)], window, 1.25)
+        with self.assertRaises(WrongProductError):
+            checked([Text(GOLD, left, top), Text(GOLD, left + 200, top)], window, 1.25)
 
     def test_owner_window_keeps_exactly_the_old_limits(self):
         with patch.object(port_module, "windows_scale", return_value=1.25):
@@ -170,6 +181,26 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
                 self.assertFalse(accepts(f"Order: {code}, Gold vs Euro") or gold_code(code))
                 self.assertNotEqual(canonical_symbol(code), "XAUUSD")
 
+    def test_unknown_endings_of_xauusd_are_not_gold_once_held(self):
+        for code in ("XAUUSD_Z6", "XAUUSD_T", "XAUUSD/EUR", "XAUUSD 24", "XAUUSD_fut"):
+            self.assertFalse(gold_code(code) or canonical_symbol(code) == "XAUUSD", code)
+
+    def test_a_code_not_known_after_the_order_stops_before_it(self):
+        port = DemoUiBrokerPort(NS(), lambda text: None)
+        for symbol, title, stops in (
+                ("GOLD", "訂單: XAUUSD+, Gold US Dollar", False), ("GOLD", "訂單: XAUUSDm, Gold", False),
+                ("GOLD", "訂單: GOLD, Gold", False), ("GOLD", "Order: XAUUSD_SB, Gold vs US Dollar", True),
+                ("GOLD", "Order: XAUUSD/EUR, Gold", True), ("NAS100", "Order: NAS100.r, US Tech", False),
+                ("NAS100", "Order: USTEC, US Tech", False), ("NAS100", "Order: NAS100#, US Tech", True)):
+            port.set_expected_symbol(symbol)
+            with self.subTest(title=title):
+                if stops:
+                    with self.assertRaisesRegex(WrongProductError, "未送單"):
+                        port._stop_if_not_known_after("MT5", NS(title=title))
+                else:
+                    port._stop_if_not_known_after("MT5", NS(title=title))
+                port._stop_if_not_known_after("cTrader", NS(title=title))
+
     def test_a_share_called_gold_is_not_gold(self):
         accepts = DemoUiBrokerPort.mt5_symbol_matcher("GOLD")
         for title in ("訂單: GOLD, Barrick Gold Corporation", "Order: GOLD.r, Gold Fields Ltd", "Order: GOLD",
@@ -182,7 +213,7 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
     def test_the_usual_code_is_taken_before_a_chart_called_gold(self):
         for charts, front, shown in (
             ([(1, "GOLD"), (2, "XAUUSD+")], 1, 2), ([(3, "EURUSD"), (1, "GOLD"), (2, "XAUUSD+")], 3, 2),
-            ([(1, "GOLD"), (2, "XAUUSDm")], 1, 2), ([(1, "XAUUSDm"), (2, "XAUUSD")], 1, 2), ([(1, "XAUUSD"), (2, "XAUUSD+")], 2, 2),
+            ([(1, "GOLD"), (2, "XAUUSDm")], 1, 2), ([(1, "XAUUSDm"), (2, "XAUUSD")], 1, 2), ([(1, "XAUUSD_Z6"), (2, "XAUUSD+")], 1, 2), ([(1, "XAUUSD"), (2, "XAUUSD+")], 2, 2),
             ([(2, "XAUUSD+"), (1, "GOLD")], 2, 2), ([(3, "EURUSD"), (1, "GOLD")], 3, 1), ([(1, "GOLD")], 1, 1),
         ):
             controller, active = WindowController(MagicMock()), [front]
@@ -200,13 +231,14 @@ class NamesOfOtherBrokersTests(unittest.TestCase):
         for code in ("XAUUSD", "GOLDUSD", "GOLD/USD", "XAU", "XAU/USD", "SPOTGOLD", "SPOT_GOLD", "GOLDUSD.r", "XAUUSD.r"):
             self.assertTrue(same_symbol(code, "GOLD"), code)
         for code in ("XAUEUR", "GOLD/EUR", "GOLDSILVER", "XAUXAG", "XAUUSDT", "GOLDMAN", "SILVER", "NAS100", "",
-                     "XAU/SEK", "XAU/NOK", "XAU/BTC", "GOLD/PLATINUM", "GOLD.NYSE", "GOLD.24", "GOLD_Z6"):
+                     "XAU/SEK", "XAU/NOK", "XAU/BTC", "GOLD/PLATINUM", "GOLD.NYSE", "GOLD.24", "GOLD_Z6",
+                     "XAUUSD_Z6", "XAUUSD_T", "XAUUSD/EUR"):
             self.assertFalse(same_symbol(code, "GOLD"), code)
 
     def test_ctrader_names_of_gold(self):
-        for name in (GOLD, "Gold", "Gold Spot", "Spot Gold", "XAU/USD", "Gold/US Dollar", "Gold vs. US Dollar"):
+        for name in (GOLD, "Gold Spot", "Spot Gold", "XAU/USD", "Gold/US Dollar", "Gold vs. US Dollar"):
             self.assertTrue(gold_name(name) and day_high_name_ok("GOLD", name), name)
-        for name in ("Gold vs Euro", "Gold vs Silver", "Gold Futures", "Gold Mini", "Barrick Gold", "", "US Dollar"):
+        for name in ("Gold vs Euro", "Gold vs Silver", "Gold Futures", "Gold Mini", "Barrick Gold", "", "US Dollar", "Gold", "XAU"):
             self.assertFalse(gold_name(name) or day_high_name_ok("GOLD", name), name)
 
     def test_mt5_server_with_spaces(self):
@@ -351,10 +383,11 @@ class LowScreenTests(unittest.TestCase):
     def test_a_window_that_just_fits_is_moved_onto_the_screen(self):
         dialog = self.dialog(1000)
         height = dialog.height()
-        for start, room, top in ((700, 1000, 1000 - height), (10, 1000, 10)):
-            dialog.move(30, start)
+        for x, start, left, top in ((30, 700, 30, 1000 - height), (30, 10, 30, 10),
+                                    (790, 10, 800 - dialog.width(), 10), (-40, -9, 0, 0)):
+            dialog.move(x, start)
             dialog.fit_screen(height, scroll_rows=True)
-            self.assertEqual((dialog.x(), dialog.y(), dialog.height()), (30, top, height))
+            self.assertEqual((dialog.x(), dialog.y(), dialog.height()), (left, top, height))
         self.assertIsNone(getattr(dialog, "_rows_scroll", None))
 
     def test_a_normal_screen_changes_nothing(self):
