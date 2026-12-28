@@ -27,7 +27,7 @@ class MultiProfileClosedCardTests(unittest.TestCase):
              patch.object(self.w, '_after_close_background'), \
              patch.object(gui.QTimer, 'singleShot') as later:
             self.w._live_pnl_closed({'profile': name, 'ticket': ticket, 'outcome': 'tp'})
-        return [c.args[1] for c in later.call_args_list
+        return [c.args[-1] for c in later.call_args_list
                 if c.args[0] == gui.AFTER_CLOSE_CARD_SECONDS * 1000]
 
     def test_closed_a_and_live_b_stay_selectable_and_b_keeps_quotes(self):
@@ -134,7 +134,7 @@ class MultiProfileClosedCardTests(unittest.TestCase):
         with patch.object(self.w, 'profiles', SimpleNamespace(active_name='B')), \
              patch.object(gui.QTimer, 'singleShot') as later:
             self.w._after_close_user_action()
-        callbacks = [c.args[1] for c in later.call_args_list
+        callbacks = [c.args[-1] for c in later.call_args_list
                      if c.args[0] == gui.AFTER_CLOSE_CARD_SECONDS * 1000]
         self.assertEqual(len(callbacks), 1)
         callbacks[0]()

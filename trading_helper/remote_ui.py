@@ -1339,7 +1339,7 @@ class RemoteController(QObject):
             self.consumed_dialog = None
             self.last_busy = time.monotonic()
             self.server.reply(device, dict(type="ack", id=identifier, status="accepted"))
-            QTimer.singleShot(0, self._dispatch)
+            QTimer.singleShot(0, self, self._dispatch)
         except (ValueError, TypeError, KeyError) as exc:
             self._reject(device, identifier, str(exc))
 
@@ -1743,7 +1743,7 @@ class RemoteController(QObject):
         def show_qr(visible):
             qr.setVisible(visible)
             qr_toggle.setText('收起 QR Code ▴' if visible else '顯示 QR Code ▾')
-            QTimer.singleShot(0, fit)
+            QTimer.singleShot(0, dialog, fit)
         qr_toggle.toggled.connect(show_qr)
 
         def update_code():
@@ -1887,4 +1887,4 @@ class RemoteController(QObject):
         dialog.finished.connect(cleanup)
         refresh()
         dialog.show()
-        QTimer.singleShot(0, fit)
+        QTimer.singleShot(0, dialog, fit)

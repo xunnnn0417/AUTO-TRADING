@@ -189,7 +189,10 @@ def entry_push(entry: dict | None, report: dict, *, sync_requested: bool,
             "SL／TP 已同步" if sync_requested and entry.get("sl_tp_synchronized") else "",
         ) if part)
         return dict(title="兩邊進場完成",
-                    body="\n".join(part for part in (legs, second) if part))
+                    body="\n".join(part for part in (
+                        legs, second, "平倉後請自己讀一次場內餘額（兩邊都是 cTrader）"
+                        if report.get("internal_platform") == report.get("external_platform") == "cTrader" else "")
+                        if part))
     if internal and external:
         problem = title.split("，", 1)[1] if "，" in title else "後續處理未完成"
         return dict(title=problem,
@@ -297,6 +300,9 @@ def build_entry_status_report(
         parts.append("自動補進：已嘗試，結果待核對；不會重試")
     elif incident_role:
         parts.append("未補進：還不能確認另一邊沒進場")
+    if success and internal_platform == external_platform == "cTrader":
+        # Only MT5 tells LAB that a trade has ended.
+        parts.append("兩邊都是 cTrader：在平台平倉或止盈止損後，LAB 不會自己知道，請自己讀一次場內餘額。")
     if not success:
         parts.append("已停止，不會重送或自行平倉；請核對兩邊目前持倉。")
         if reason:

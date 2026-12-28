@@ -306,7 +306,7 @@ class ReceiptWindowTests(unittest.TestCase):
         with patch("trading_helper.gui.QTimer.singleShot") as q:
             TradingHelperApp._queue_auto_entry_result(fake,payload)
             self.assertEqual(q.call_args.args[0],450)
-            self.assertTrue(callable(q.call_args.args[1]))
+            self.assertTrue(callable(q.call_args.args[-1]))
 
     def test_internal_close_receipt_offers_reentry_with_exam_rule_reminder(self):
         fake=SimpleNamespace(

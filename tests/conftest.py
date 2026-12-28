@@ -230,3 +230,38 @@ try:
     _sheet_balance_sync.SheetBalanceSync.PREFETCH = False
 except Exception:
     pass
+
+# -- all tests in ONE program (GitHub), hundreds of windows made and dropped:
+#    1. A window given back with deleteLater() is really deleted after its test.
+#       processEvents() alone never does it: each main window (~20 MB) stayed.
+#    2. Python's automatic clean-up runs in whatever thread it is due in. In a
+#       background thread (e.g. the one watching ESC) it deleted dropped windows
+#       whose timers still ran; the next timer ended the whole program without a
+#       word. Here it runs between test classes, in the thread of the windows.
+#    3. Should the program still end like that, the log says where.
+#    (2026-12-28)
+import faulthandler as _faulthandler  # noqa: E402
+import gc as _gc  # noqa: E402
+import unittest as _unittest  # noqa: E402
+
+_original_run = _unittest.TestCase.run
+_last_class = [None]
+_gc.disable()
+if "pytest" not in sys.modules:                 # pytest has its own
+    _faulthandler.enable()
+
+
+def _run_then_delete_windows(self, result=None):
+    if type(self) is not _last_class[0]:
+        _last_class[0] = type(self)
+        _gc.collect()
+    try:
+        return _original_run(self, result)
+    finally:
+        core = sys.modules.get("PySide6.QtCore")
+        app = core.QCoreApplication.instance() if core is not None else None
+        if app is not None:
+            app.sendPostedEvents(None, core.QEvent.Type.DeferredDelete)
+
+
+_unittest.TestCase.run = _run_then_delete_windows

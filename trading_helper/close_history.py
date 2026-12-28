@@ -18,7 +18,10 @@ FIELDS=('profile','ticket','side','outcome','balance','tp','sl','counter_side','
         'pnl_internal','pnl_external',
         # an entry that stopped with one side: the side not entered ('' = it
         # was added later), the filled one's ticket and account (half_entry)
-        'half','entry_ticket','entry_account')
+        'half','entry_ticket','entry_account',
+        # the entry's position per side, {'internal': …, 'external': …}: which
+        # close belongs to this row (another order of the same account does not)
+        'tickets')
 
 
 def current_day_rows(store, app):
@@ -78,7 +81,7 @@ class CloseHistory:
         return max(found,key=lambda r:r.get('entry_at') or 0)['id'] if found else None
 
     def record_entry(self, profile, *, internal_dir, external_dir, balance_before, spread='', at=None,
-                     half='', ticket='', account=''):
+                     half='', ticket='', account='', tickets=None):
         """A row as soon as an entry is confirmed; an older 持倉中 row of the
         same 方案 that never got its close is marked 結果未記錄."""
         at=time.time() if at is None else at
@@ -93,6 +96,7 @@ class CloseHistory:
         self.upsert(dict(close_id='entry-'+str(stamp),profile=profile,state='open',entry_at=at,
                          internal_dir=internal_dir,external_dir=external_dir,
                          balance_before=balance_before,entry_spread=spread,
+                         **(dict(tickets=dict(tickets)) if tickets else {}),
                          **(dict(half=half,entry_ticket=ticket,entry_account=account) if half else {})))
 
     def _save(self, updated):

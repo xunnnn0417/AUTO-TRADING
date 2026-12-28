@@ -305,7 +305,7 @@ class AfterCloseTests(ApplyBalanceTests):
         AT = gui.AFTER_CLOSE_CARD_SECONDS * 1000
 
         def countdown(calls):
-            return next((c.args[1] for c in calls if c.args[0] == AT), None)
+            return next((c.args[-1] for c in calls if c.args[0] == AT), None)
 
         def make_card():
             with patch.object(self.w, "read_internal_balance"),                  patch.object(self.w, "can_update", return_value=True),                  patch.object(gui.QTimer, "singleShot") as later:
@@ -323,7 +323,7 @@ class AfterCloseTests(ApplyBalanceTests):
         self.assertIsNotNone(self.w.after_close_card)
         starts = [c for c in later.call_args_list if c.args[0] == AT]
         self.assertEqual(len(starts), 1)
-        starts[0].args[1]()                         # 30 s later
+        starts[0].args[-1]()                         # 30 s later
         self.assertIsNone(self.w.after_close_card)
 
         other = {"profile": "另一個方案", "choices": ["另一個方案"], "state": {"x": 1}}

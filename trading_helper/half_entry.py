@@ -93,7 +93,8 @@ def joined(app, entry) -> bool:
         return False
     if not entry.get("half"):
         _save(app, row, half="", internal_dir=entry.get("internal_dir"), external_dir=entry.get("external_dir"),
-              entry_spread=entry.get("spread") or "")
+              entry_spread=entry.get("spread") or "",
+              tickets=dict(row.get("tickets") or {}, **(entry.get("tickets") or {})))
     return True
 
 

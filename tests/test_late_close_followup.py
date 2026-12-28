@@ -169,7 +169,7 @@ class LateCloseFollowupTests(unittest.TestCase):
         card = self.closed()
         with patch.object(gui.QTimer, 'singleShot') as later:
             self.w._start_after_close_countdown(card)
-        expired_callback = later.call_args.args[1]
+        expired_callback = later.call_args.args[-1]
         card['balance_recovery_pending'] = True
         with patch.object(gui.QTimer, 'singleShot') as renewed:
             self.w._update_visible_closed_card(card, balance='50,200.00')
