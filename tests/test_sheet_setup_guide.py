@@ -141,6 +141,18 @@ class KeyFileTests(GuideCase):
             self.assertEqual(Path(self.field()), key)
             self.assertEqual(self.settings.credential_email.text(), EMAIL)
 
+    def test_guide_closed_half_way_says_the_key_is_not_saved(self):
+        note, before = self.settings.account_note, self.settings.account_note.text()
+        with patch("trading_helper.sheet_setup_guide.SheetSetupGuide.run", lambda _guide: False):    # no Mock: PySide crashes on one in a class
+            self.settings._show_service_account_help()            # looked at it only
+            self.assertEqual(note.text(), before)
+            self.settings.sheet_fields["service_account_file"].setText(str(self.key()))
+            self.settings._show_service_account_help()
+        self.assertIn("還沒儲存", note.text())
+        self.settings.draft["sheet"]["service_account_file"] = self.field()     # 「儲存」
+        self.settings._say_unsaved_key()
+        self.assertEqual(note.text(), before)
+
     def test_another_file_replaces_nothing(self):
         used = str(self.key())
         self.settings.sheet_fields["service_account_file"].setText(used)

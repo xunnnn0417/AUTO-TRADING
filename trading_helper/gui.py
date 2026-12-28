@@ -18955,6 +18955,10 @@ class RestCloseSettingsDialog(ThemedDialog):
             QMessageBox.warning(self, "儲存失敗", "平倉範圍未儲存，請重試。")
 
 
+ACCOUNT_NOTE = ("此模式可以讀取並更新試算表。請把每個方案使用的試算表，"
+                "分享給上方顯示的服務帳戶電子郵件，權限設為「編輯者」。")
+
+
 class SettingsDialog(ThemedDialog):
     def __init__(self, app: TradingHelperApp):
         super().__init__(app)
@@ -19046,10 +19050,8 @@ class SettingsDialog(ThemedDialog):
         email_form = QFormLayout()
         email_form.addRow("要分享給試算表的帳戶", self.credential_email)
         account_layout.addLayout(email_form)
-        account_note = QLabel(
-            "此模式可以讀取並更新試算表。請把每個方案使用的試算表，"
-            "分享給上方顯示的服務帳戶電子郵件，權限設為「編輯者」。"
-        )
+        self._guide_left = False
+        account_note = self.account_note = QLabel(ACCOUNT_NOTE)
         account_note.setWordWrap(True)
         account_note.setObjectName("serviceAccountHelpText")
         account_layout.addWidget(account_note)
@@ -19246,6 +19248,15 @@ class SettingsDialog(ThemedDialog):
             path_text.text().strip() if path_text else ""
         )
         self.credential_email.setText(email or "尚未選擇有效的 JSON 檔案")
+        self._say_unsaved_key()
+
+    def _say_unsaved_key(self) -> None:
+        """Guide closed half way: the key it took is only in the box, and the
+        next start of LAB was without one."""
+        chosen = self.sheet_fields["service_account_file"].text().strip()
+        saved = str(self.draft["sheet"].get("service_account_file", "") or "")
+        waiting = self._guide_left and chosen != saved and bool(_service_account_email(chosen))
+        self.account_note.setText("金鑰已經選好，但還沒儲存：請按最下面的「儲存」。" if waiting else ACCOUNT_NOTE)
 
     def _setup_sheet_tab_badge(self) -> None:
         """Mark the Google Sheets tab with the same quiet dot as other setup items."""
@@ -19283,6 +19294,8 @@ class SettingsDialog(ThemedDialog):
         guide = SheetSetupGuide(self, _service_account_email)
         finished = guide.run()
         guide.deleteLater()
+        self._guide_left = not finished
+        self._say_unsaved_key()
         if finished:
             self.read_after_save = True
             self.save()
