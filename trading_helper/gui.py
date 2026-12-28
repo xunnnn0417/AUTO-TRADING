@@ -19049,6 +19049,12 @@ class SettingsDialog(ThemedDialog):
         picker.setOption(QFileDialog.DontUseNativeDialog, True)
         picker.setFileMode(QFileDialog.ExistingFile)
         picker.setNameFilters(["JSON 檔案 (*.json)", "所有檔案 (*.*)"])
+        # Where the key is: beside the one in use, else in 「下載」 (it opened
+        # in LAB's own folder, 使用者 2026-12-28).
+        from PySide6.QtCore import QStandardPaths
+        used = self.sheet_fields["service_account_file"].text().strip()
+        picker.setDirectory(str(Path(used).parent) if used and Path(used).is_file()
+                            else QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))
         picker.setParent(dialog, Qt.Widget)
         picker.accepted.connect(dialog.accept)
         picker.rejected.connect(dialog.reject)
@@ -19067,6 +19073,10 @@ class SettingsDialog(ThemedDialog):
 
     def _update_credential_email(self) -> None:
         path_text = self.sheet_fields.get("service_account_file")
+        typed = path_text.text().strip() if path_text else ""
+        if len(typed) > 2 and typed[0] == typed[-1] == '"':
+            path_text.setText(typed[1:-1])      # 「複製路徑」 of Windows puts it in quotes
+            return
         email = _service_account_email(
             path_text.text().strip() if path_text else ""
         )
