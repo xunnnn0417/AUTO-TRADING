@@ -377,6 +377,11 @@ class NewUserSettingTests(WindowCase):
         for name in ("XAG/XAU", "SILVER/GOLD", "BTCXAU", "XAUEUR", "XAUUSDT", "GOLDMAN SACHS"):
             with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
                 apply_sheet_product(values, name, label=label)
+        for name in ("XAUUSD SILVER", "GOLD SILVER", "Barrick Gold", "XAUUSD/EUR", "GOLD NAS100"):
+            with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
+                apply_sheet_product(values, name, label=label)
+        for name in ("Gold (XAUUSD)", "XAUUSD(GOLD)", "XAU/USD Gold", "OANDA:XAUUSD", "XAUUSD Bybit", "GOLD XAUUSD"):
+            self.assertIs(apply_sheet_product(values, name, label=label), values)
         for name in ("", "GOLD", "gold", "黃金", "黄金", "XAUUSD", "XAUUSD.r", "XAUUSD+", "XAU/USD", "XAU", "GOLD#",
                      "黃金 XAUUSD", "黃金(XAUUSD)", "Spot Gold", "Gold Spot"):
             self.assertIs(apply_sheet_product(values, name, label=label), values)
@@ -491,11 +496,35 @@ class NewUserSettingTests(WindowCase):
         self.assertEqual(seen[0]["kind"], "error")
         self.assertIn("場內餘額是空的", seen[0]["error"])
 
+    def test_a_days_result_that_is_no_number_is_not_written_over(self):
+        self.w.signals.after_close_background.disconnect()
+        seen = []
+        self.w.signals.after_close_background.connect(seen.append)
+        for shown, kind in (("載入中...", "error"), ("-120 元", "error"), ("", "done")):
+            sent = {}
+
+            def write(_sheet, values, **_kw):
+                sent.update(values)
+                return {field: field for field in values}
+
+            with self.subTest(shown), \
+                    patch.object(self.w, "_profile_sheet_cash", return_value=(4, Decimal("49500"), None)), \
+                    patch.object(self.w.reader, "read_field_values",
+                                 side_effect=lambda _s, fields, **_k: {f: sent.get(f, shown) for f in fields}), \
+                    patch.object(self.w.reader, "write_field_values", side_effect=write), \
+                    patch.object(self.w.reader, "read_a1_values", return_value={}), \
+                    patch.object(self.w, "_read_profile_balance", return_value=Decimal("50310.25")):
+                self.w._after_close_background_task("P", {"sheet": {}}, "cTrader", "")
+                self.assertEqual(seen[-1]["kind"], kind, seen[-1])
+                self.assertEqual(sent, {} if kind == "error" else
+                                 {"internal_balance": "50310.25", "daily_pnl": "810.25"})
+
     def test_numbers_shown_as_money(self):
-        for text, number in (("$49,500.00", "49500"), ("-$120.00", "-120"), ("$-120.00", "-120"), ("US$ 500", "500")):
+        for text, number in (("$49,500.00", "49500"), ("-$120.00", "-120"), ("$-120.00", "-120"), ("US$ 500", "500"),
+                             ("($120.00)", "-120"), ("$(1,120.50)", "-1120.50"), ("(120)", "-120")):
             self.assertEqual(Decimal(without_commas(text)), Decimal(number))
             self.assertEqual(gui.decimal_value(text), Decimal(number))
-        for text in ("$0,40", "50,000 元", "$", "約 $500"):
+        for text in ("$0,40", "($0,40)", "(120", "50,000 元", "$", "約 $500"):
             self.assertIsNone(gui.decimal_value(text))
         with self.assertRaisesRegex(ValidationError, "單純的數字"):
             _decimal("50,000 元", "場內餘額")

@@ -6235,8 +6235,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         with it, a half-typed one stopped it without a word (the card stayed
         at 更新中), and a balance read by hand meanwhile took the 「~」 away -
         the trade's result was then left out of 每日盈虧 (2026-12-26)."""
-        if self.instruction is not None and self._cash_reference_values()[0] is None:
-            self._close_cash_not_written("試算表的場內餘額是空的，算不出這筆賺賠。請先在試算表填好場內餘額。")
+        if ((self.instruction is not None or self._balance_warning_active())
+                and self._cash_reference_values()[0] is None):
+            self._close_cash_not_written("試算表的場內餘額是空的或不是數字，算不出這筆賺賠。請先在試算表填好場內餘額。")
             return
         try:
             balance, pnl = self._resolve_internal_balance_delta_input("~" + format(value, "f"))
@@ -6508,7 +6509,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         try:
             sheet = copy.deepcopy(config["sheet"])
             row, old_balance, old_pnl = self._profile_sheet_cash(sheet)
-            old_pnl = old_pnl or Decimal("0")
+            if old_pnl is None:
+                shown = [str(text).strip() for text in self.reader.read_field_values(
+                    sheet, ["daily_pnl"], source_row=row).values()]
+                if any(shown):
+                    # 「載入中...」, 「-120 元」: counted as 0, the day's result was lost.
+                    raise ValidationError(f"試算表的每日獲利/虧損不是數字（現在是「{shown[0][:20]}」），"
+                                          "算不出今天的盈虧，沒有自動寫回。請先在試算表改成數字。")
+                old_pnl = Decimal("0")
             if old_balance is None:
                 # The whole balance was written as today's profit.
                 raise ValidationError("試算表的場內餘額是空的或不是數字，算不出這筆賺賠，沒有自動寫回。"
@@ -8464,7 +8472,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if (time.monotonic() - pending < 120 and pending_context == context
                     and not meta.get("failed")
                     and recovery_ready
-                    and (kind or self.account_ruler.state is not None or not meta.get("reason"))):
+                    and (kind or self.account_ruler.state is not None or not meta.get("reason")
+                         # the balance that was written stands in the sheet
+                         or actual_balance is not None
+                         and actual_balance == getattr(self, "_after_close_notify_value", None))):
                 self._send_after_close_summary()
         elif (verified and not meta.get("failed") and getattr(self, "_after_close_manual_armed", False)
               and time.monotonic() < getattr(self, "_after_close_manual_until", 0)):
@@ -10780,6 +10791,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             balance_audit.sample(self, value, None, True)
             self._after_close_notify_at = time.monotonic()
             self._after_close_notify_context = self._trade_settings_context()
+            self._after_close_notify_value = value
             self._set_balance_button_state("idle")
             self._write_close_cash(value)
             return
@@ -10867,6 +10879,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 card["expected_recovery_pnl"] = str(expected_pnl)
                 self._after_close_notify_at = time.monotonic()
                 self._after_close_notify_context = self._trade_settings_context()
+                self._after_close_notify_value = value
                 if origin == "sync":
                     manager = self._sheet_balance_sync_manager
                     manager.balance_ready(value, expected_pnl, changed)
@@ -13509,6 +13522,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self, raw: str
     ) -> tuple[Decimal, Decimal]:
         old_balance, current_pnl = self._cash_reference_values()
+        if (current_pnl is None and self.instruction is None and self._balance_warning_active()
+                and not str((self._display_trade_values or {}).get("daily_pnl") or "").strip()):
+            current_pnl = Decimal("0")      # an empty cell, as in a sheet whose values are accepted
         if self.instruction is None and (old_balance is None or current_pnl is None):
             raise AutomationError("請先讀取試算表。")
         text = without_commas(raw).strip()

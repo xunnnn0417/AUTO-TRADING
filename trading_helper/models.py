@@ -25,7 +25,9 @@ def without_commas(text: object) -> str:
     cell shown as money ($50,000.00, -$120.00). Any other comma
     stays, so the text is no number: 「0,40」 of a sheet that writes the decimal
     point as a comma was 40 lots, and a typed 「-6,5」 was -65 points."""
-    text = re.sub(r"^(\s*[-+~]?\s*)(?:US|NT)?\$\s*(?=[-+]?[\d.])", r"\1", str(text))
+    # (a bookkeeper's minus: ($120.00), $(120.00))
+    text = re.sub(r"^\s*\$?\s*\(\s*\$?\s*([\d.,]+)\s*\)\s*$", r"-\1", str(text))
+    text = re.sub(r"^(\s*[-+~]?\s*)(?:US|NT)?\$\s*(?=[-+]?[\d.])", r"\1", text)
     if "," in text and re.fullmatch(r"[^\d,.]*[1-9]\d{0,2}(?:,\d{2,3})*,\d{3}(?:\.\d*)?[^\d,.]*", text):
         return text.replace(",", "")
     return text

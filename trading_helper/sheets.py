@@ -347,6 +347,7 @@ class SheetReader:
             # These are actual read-back values, for display only, never an order.
             if not hasattr(exc, "display_values"):
                 exc.display_values = dict(mapped)
+            if not hasattr(exc, "source_row"):
                 # The row the values came from: 場內餘額 / 每日獲利/虧損 can
                 # still be written there (see TradingHelperApp._profile_sheet_cash).
                 exc.source_row = row_number

@@ -147,8 +147,14 @@ def other_product_named(text, label="") -> bool:
         return False
     if index_product(name) is not None or _OTHER_PRODUCT.fullmatch(name):
         return True
-    return (re.search(r"標的|商品|标的|品種", str(label or "")) is not None
-            and not (re.search(r"黃金|黄金", name) or gold_position(name) or gold_name(text)))
+    if not re.search(r"標的|商品|标的|品種", str(label or "")):
+        return False
+    # 「Gold (XAUUSD)」, 「OANDA:XAUUSD」 too, but not 「Gold / Silver」.
+    parts = [part for part in re.split(r"[\s()（）\[\]:：,，]+", str(text).upper()) if part]
+    return not (re.search(r"黃金|黄金", name) or gold_position(name) or gold_name(text)
+                or all(gold_position(part) for part in parts)
+                or any(part.startswith("XAU") and gold_code(part) for part in parts)
+                and not any(_OTHER_PRODUCT.fullmatch(part) or index_product(part) for part in parts))
 
 
 def index_product(symbol) -> IndexProduct | None:
