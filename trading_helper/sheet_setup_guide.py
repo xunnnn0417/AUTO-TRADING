@@ -19,6 +19,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
+from .sheets import spreadsheet_gid_from_url
 from .ui_theme import DIALOG_THEME
 from .window_chrome import ThemedDialog
 
@@ -28,8 +29,8 @@ KEY_STEP, SHARE_STEP, URL_STEP = 4, 5, 6      # counted from 0
 # title, text of the link button, link, what to do, how to tell it worked
 STEPS = (
     ("建立專案", "打開「新增專案」", "https://console.cloud.google.com/projectcreate",
-     ("用<b>要使用這個 LAB 的人自己的 Gmail</b> 登入。第一次會請你選國家、同意條款。",
-      "「專案名稱」隨便打，例如 <b>LAB</b>，其他不用動。",
+     ("用<b>要使用這個 LAB 的人自己的 Gmail</b> 登入。第一次會請你同意條款；要你開「兩步驟驗證」就照做，開好再按上面的連結。",
+      "「專案名稱」打英文，至少 4 個字，例如 <b>LAB sheet</b>，其他不用動。",
       "按「<b>建立</b>」，等幾秒。"),
      "右上角鈴鐺出現「建立專案」和綠色勾勾。已經有專案的話，直接按下一步。"),
     ("開啟試算表功能", "打開 Google Sheets API", "https://console.cloud.google.com/apis/library/sheets.googleapis.com",
@@ -40,7 +41,7 @@ STEPS = (
     ("建立服務帳戶", "打開「服務帳戶」", ACCOUNTS,
      ("叫你選專案時，選<b>同一個</b>專案。",
       "按上面的「<b>＋ 建立服務帳戶</b>」。",
-      "名稱打 <b>lab</b>，按「<b>建立並繼續</b>」。",
+      "名稱打 <b>lab-sheet</b>，按「<b>建立並繼續</b>」。",
       "後面問角色、權限都不用選，直接按「<b>完成</b>」。"),
      "清單多一行很長的 email，結尾是 gserviceaccount.com。"),
     ("下載金鑰檔", "打開「服務帳戶」", ACCOUNTS,
@@ -51,7 +52,7 @@ STEPS = (
     ("把金鑰檔放進來", "", "", (), ""),
     ("把試算表分享給它", "打開我的試算表", "https://docs.google.com/spreadsheets/",
      ("按「<b>複製</b>」，複製下面這個 email。",
-      "打開 LAB 要用的那份試算表，按右上角「<b>共用</b>」。",
+      "打開 LAB 要用的那份試算表，按右上角「<b>共用</b>」。還沒有的話，跟給你 LAB 的人要一份，按「檔案 → 建立副本」。",
       "貼上 email，權限選「<b>編輯者</b>」，按「<b>傳送</b>」或「共用」。"),
      "「共用」的名單裡看得到這個 email，後面寫「編輯者」。"),
     ("貼上試算表網址", "", "",
@@ -79,6 +80,20 @@ def dropped_file(mime) -> str:
     """The one file being dropped, else ''."""
     files = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()] if mime.hasUrls() else []
     return files[0] if len(files) == 1 and Path(files[0]).is_file() else ""
+
+
+def dropped_link(mime) -> str:
+    """The link of a sheet being dropped (from the browser), else ''."""
+    text = mime.text().strip() if mime.hasText() else ""
+    return text if "docs.google.com/spreadsheets" in text else ""
+
+
+def same_tab(one: str, other: str) -> bool:
+    """Two links of the same tab of the same sheet (?usp=…, #gid=… or not)."""
+    def tab(link):
+        found = re.search(r"/spreadsheets/d/([\w-]{3,})", link)
+        return (found.group(1), spreadsheet_gid_from_url(link)) if found else None
+    return tab(one) is not None and tab(one) == tab(other)
 
 
 def newest_key(folder: str) -> Path | None:
@@ -122,6 +137,7 @@ class SheetSetupGuide(ThemedDialog):
         # settings window would cover the browser again.
         super().__init__(None)
         self.settings, self.email_of = settings, email_of
+        self.link_before = settings.sheet_fields["spreadsheet_url"].text().strip()
         self.setProperty("desktopOnly", True)
         self.setWindowTitle("設定試算表")
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
@@ -169,7 +185,7 @@ class SheetSetupGuide(ThemedDialog):
         for name in ("service_account_file", "spreadsheet_url"):
             settings.sheet_fields[name].textChanged.connect(self._refresh)
         # A computer that has its key only needs the sheet of this 方案.
-        self.go(SHARE_STEP if self._email() else 0)
+        self.go(SHARE_STEP if self._email() else KEY_STEP if self._path() else 0)
 
     # ---- the pages ---------------------------------------------------------
     def _label(self, name: str, text: str = "") -> QLabel:
@@ -206,6 +222,7 @@ class SheetSetupGuide(ThemedDialog):
             line.setSpacing(8)
             mark = QLabel(f"{number}、")
             mark.setObjectName("guideText")
+            mark.setFixedWidth(20)
             line.addWidget(mark, 0, Qt.AlignTop)
             words = self._label("guideText", text)
             words.setAlignment(Qt.AlignTop | Qt.AlignLeft)
@@ -278,6 +295,7 @@ class SheetSetupGuide(ThemedDialog):
             self.key_note.setText("這個檔案不是服務帳戶的金鑰，沒有放進去。請回第 4 步下載 JSON。")
             return False
         self.settings.sheet_fields["service_account_file"].setText(str(Path(path)))
+        self._refresh()         # also when it is the one already used: a refusal before it goes away
         return True
 
     def _show_key(self) -> None:
@@ -294,12 +312,23 @@ class SheetSetupGuide(ThemedDialog):
 
     def _refresh(self) -> None:
         email, url = self._email(), self.settings.sheet_fields["spreadsheet_url"].text().strip()
-        self.key_note.setText(f"已放進來：{Path(self._path()).name}，可以按下一步。" if email else "")
+        self.key_note.setText(f"已放進來：{Path(self._path()).name}，可以按下一步。" if email else
+                              f"原本的金鑰檔「{Path(self._path()).name}」讀不到了。請重新放進來，或回第 4 步再下載一個。"
+                              if self._path() else "")
         self.email.setText(email or "還沒有金鑰檔，請先做第 5 步")
+        self.email.setCursorPosition(0)
+        self.email.setToolTip(email)
         self.copy_email.setEnabled(bool(email))
         if self.url.text() != self.settings.sheet_fields["spreadsheet_url"].text():
             self.url.setText(self.settings.sheet_fields["spreadsheet_url"].text())
-        self.url_note.setText(self.settings.gid_preview.text() if url else "網址結尾會有 gid=數字。")
+        right_link = bool(re.search(r"docs\.google\.com/spreadsheets/d/(?!e/)[\w-]+", url)
+                          and "/pubhtml" not in url and spreadsheet_gid_from_url(url))
+        self.url_note.setText("還沒有金鑰檔，請先做第 5 步。" if not email else
+                              "網址結尾會有 gid=數字。" if not url else self.settings.gid_preview.text())
+        # What keeps 「完成並儲存」 grey is said as clearly as the steps.
+        self.url_note.setObjectName("guideMuted" if email and (right_link or not url) else "guideText")
+        self.url_note.style().unpolish(self.url_note)
+        self.url_note.style().polish(self.url_note)
         at = self.pages.currentIndex()
         if at == KEY_STEP:
             self._show_key()
@@ -310,7 +339,7 @@ class SheetSetupGuide(ThemedDialog):
         self.back.setVisible(at > 0)
         self.next.setText("完成並儲存" if at == URL_STEP else "下一步")
         self.next.setEnabled(bool(email) if at == KEY_STEP else True if at != URL_STEP else
-                             bool(email and re.search(r"docs\.google\.com/spreadsheets/d/[\w-]+", url)))
+                             bool(email) and right_link)
 
     def go(self, index: int) -> None:
         self.pages.setCurrentIndex(max(0, min(index, len(STEPS) - 1)))
@@ -322,6 +351,9 @@ class SheetSetupGuide(ThemedDialog):
 
     def _next(self) -> None:
         if self.pages.currentIndex() == URL_STEP:
+            link = self.settings.sheet_fields["spreadsheet_url"]
+            if same_tab(link.text(), self.link_before):
+                link.setText(self.link_before)      # another spelling is no new sheet to 「儲存」
             self.accept()
         else:
             self.go(self.pages.currentIndex() + 1)
@@ -337,6 +369,9 @@ class SheetSetupGuide(ThemedDialog):
             event.acceptProposedAction()
             self.go(KEY_STEP)
             self._over(True)
+        elif dropped_link(event.mimeData()):
+            event.acceptProposedAction()
+            self.go(URL_STEP)
 
     def dragLeaveEvent(self, event) -> None:
         self._over(False)
@@ -344,7 +379,10 @@ class SheetSetupGuide(ThemedDialog):
     def dropEvent(self, event) -> None:
         self._over(False)
         event.acceptProposedAction()
-        self.take(dropped_file(event.mimeData()))
+        if dropped_link(event.mimeData()):
+            self.url.setText(dropped_link(event.mimeData()))
+        else:
+            self.take(dropped_file(event.mimeData()))
 
     # ---- its place ---------------------------------------------------------
     def run(self) -> bool:
@@ -357,7 +395,10 @@ class SheetSetupGuide(ThemedDialog):
         for window in below:
             keep_on_top(window, False)
         try:
-            return self.exec() == ThemedDialog.Accepted
+            finished = self.exec() == ThemedDialog.Accepted
+            if not finished and not self.url.text().strip():
+                self.url.setText(self.link_before)      # emptied and closed: not a wish to remove it
+            return finished
         finally:
             self._look.stop()
             for window in reversed(below):

@@ -239,6 +239,29 @@ def _mt5_main_new_order_suggestion(
     return None, "找不到主視窗頂部的唯一新訂單 Button／MenuItem；請保持 MT5 主視窗可見"
 
 
+def _mt5_trade_tab(controls: list[Control]) -> Candidate | None:
+    """The 「交易」 tab of the Toolbox (工具箱), never clicked here.
+
+    In Chinese 市場報價 (Market Watch) has the tabs 「交易品種」 and 「交易」 too,
+    so with that window open there were three 「交易」 and none was taken
+    (使用者 2026-12-28: found on his computer, not on others'). Only in the
+    Toolbox is the next tab 「敞口」 or 「歷史」.
+    """
+    def name(control: Control) -> str:
+        return re.sub(r"[\s\u200b\d]+$", "", control.name).strip().casefold()
+
+    tabs = [c for c in controls if c.kind == "TabItem"]
+    found = {
+        tab.rect: tab for tab in tabs if name(tab) in {"trade", "交易"}
+        and any(name(other) in {"exposure", "敞口", "history", "歷史", "历史"}
+                and abs(other.rect[1] - tab.rect[1]) <= 6
+                and abs(other.rect[0] - tab.rect[2]) <= 8 for other in tabs)
+    }
+    if len(found) != 1:
+        return None
+    return Candidate("trade_tab", next(iter(found)), "MT5 工具箱最左邊的「交易」分頁；僅候選，未點擊")
+
+
 def _mt5_order_dialog_labeled_edits(
     controls: list[Control],
 ) -> dict[str, Candidate]:
@@ -506,6 +529,16 @@ def match_all(
                 result.reasons.pop("new_order_button", None)
             else:
                 result.reasons["new_order_button"] = reason
+        if "trade_tab" in dict(inventory):
+            tab = _mt5_trade_tab(controls)
+            if tab is not None:
+                result.candidates["trade_tab"] = tab
+                result.reasons.pop("trade_tab", None)
+            elif "trade_tab" not in result.candidates:
+                result.reasons["trade_tab"] = (
+                    "看不到 MT5 最下面「交易、歷史、日誌」那一排分頁；"
+                    "請在 MT5 按 Ctrl+T 打開工具箱，再尋找一次"
+                )
         if "ask_price" in dict(inventory) and "ask_price" not in result.candidates:
             current_price=_mt5_current_price_suggestion(controls)
             if current_price is not None:

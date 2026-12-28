@@ -13772,6 +13772,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     label.setText("-")
                 self.log("試算表設定已變更，重新讀取試算表。")
                 self.read_sheet()
+            elif getattr(dialog, "read_after_save", False) is True:
+                # The guide says so: the sheet may just have been shared.
+                self.read_sheet()
 
     def _show_sheet_title(self, value) -> None:
         name, title = value
@@ -18803,6 +18806,7 @@ class SettingsDialog(ThemedDialog):
         super().__init__(app)
         self.app = app
         self.draft = copy.deepcopy(app.store.data)
+        self.read_after_save = False
         self.setWindowTitle("試算表設定")
         self.resize(760, 700)
         self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
@@ -19120,19 +19124,22 @@ class SettingsDialog(ThemedDialog):
         finished = guide.run()
         guide.deleteLater()
         if finished:
+            self.read_after_save = True
             self.save()
 
     # A key file can be dropped anywhere on this window (使用者 2026-12-28).
     def dragEnterEvent(self, event) -> None:
-        from .sheet_setup_guide import dropped_file
-        if dropped_file(event.mimeData()):
+        from .sheet_setup_guide import dropped_file, dropped_link
+        if dropped_file(event.mimeData()) or dropped_link(event.mimeData()):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        from .sheet_setup_guide import dropped_file
+        from .sheet_setup_guide import dropped_file, dropped_link
         path = dropped_file(event.mimeData())
         event.acceptProposedAction()
-        if _service_account_email(path):
+        if dropped_link(event.mimeData()):
+            self.sheet_fields["spreadsheet_url"].setText(dropped_link(event.mimeData()))
+        elif _service_account_email(path):
             self.sheet_fields["service_account_file"].setText(str(Path(path)))
         else:
             QMessageBox.warning(self, "金鑰檔",

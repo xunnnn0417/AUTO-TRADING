@@ -84,6 +84,39 @@ class CalibrationScanTests(unittest.TestCase):
         self.assertEqual(report.candidates["new_order_button"].rect,(517,56,605,93))
         self.assertIn("MenuItem",report.candidates["new_order_button"].evidence)
 
+    def tabs(self, names, left, top, width=45):
+        # As Windows gives them: each tab starts a pixel inside the one before.
+        return [c("TabItem", name, "", (left+i*width, top, left+(i+1)*width+1, top+21))
+                for i, name in enumerate(names)]
+
+    def trade_tab(self, *rows):
+        controls = [tab for row in rows for tab in row]
+        report = match_all("MT5", (("trade_tab", "MT5 交易分頁"),), controls, (0, 0, 1600, 1000))
+        found = report.candidates.get("trade_tab")
+        return found.rect if found else None, report.reasons.get("trade_tab", "")
+
+    def test_mt5_trade_tab_is_the_one_of_the_toolbox(self):
+        # 市場報價 has a 「交易」 of its own; the words are those of MT5 itself.
+        for watch, toolbox in (
+            (("交易品種", "詳細", "交易", "報價"), ("交易", "敞口", "歷史", "新聞", "郵箱\u200011", "專家", "日誌")),
+            (("交易品种", "详细", "交易", "报价"), ("交易", "敞口", "历史", "新闻", "邮箱", "EA交易", "日志")),
+            (("Symbols", "Details", "Trading", "Ticks"), ("Trade", "Exposure", "History", "News", "Experts", "Journal")),
+            (("交易品種", "詳細", "交易", "報價"), ("交易", "歷史", "新聞")),
+        ):
+            below = self.tabs(toolbox, 26, 940)
+            beside = self.tabs(toolbox, 420, 940)
+            with self.subTest(toolbox=toolbox):
+                self.assertEqual(self.trade_tab(below), (below[0].rect, ""))
+                self.assertEqual(self.trade_tab(self.tabs(watch, 10, 600), below), (below[0].rect, ""))
+                # the Toolbox beside 市場報價, both rows of tabs at the same height
+                self.assertEqual(self.trade_tab(beside, self.tabs(watch, 10, 940)), (beside[0].rect, ""))
+
+    def test_mt5_without_the_toolbox_takes_no_tab_and_says_how_to_open_it(self):
+        for rows in ((), (self.tabs(("交易品種", "詳細", "交易", "報價"), 10, 600),)):
+            rect, reason = self.trade_tab(*rows)
+            self.assertIsNone(rect)
+            self.assertIn("Ctrl+T", reason)
+
     def test_mt5_labeled_unidentified_order_fields_remain_low_confidence(self):
         controls=[
             c("Text","Volume:","",(110,160,205,187)),
