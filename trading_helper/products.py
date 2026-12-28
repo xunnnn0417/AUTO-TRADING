@@ -280,7 +280,7 @@ def load_position_codes(config) -> None:
         try:
             if entry.get("held"):
                 remember_position_code(entry["held"], json.loads(key)[4])
-        except (AttributeError, IndexError, TypeError, ValueError):
+        except Exception:            # a damaged setting never keeps LAB from starting
             continue
 
 

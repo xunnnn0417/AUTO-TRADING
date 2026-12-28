@@ -143,6 +143,8 @@ class DemoUiBrokerPort:
         # (platform, role): the product whose full name the order panel showed
         # at the last check - the one right before Send.
         self._named: dict[tuple[str, str], str] = {}
+        # ticket -> the position's code as cTrader writes it.
+        self._shown_codes: dict[str, str] = {}
         self._pending_modify_windows: dict[tuple[str, str], object] = {}
         # role: the MT5 order window the last order was sent from.
         self._sent_order_windows: dict[str, object] = {}
@@ -1031,6 +1033,7 @@ class DemoUiBrokerPort:
         headers=self._ctrader_columns(grid)
         required=self.CTRADER_COLUMNS
         found=[]
+        shown=self._shown_codes={**getattr(self,"_shown_codes",{})}
         places=self._ctrader_row_places={
             key:place for key,place in getattr(self,"_ctrader_row_places",{}).items() if key[0]!=role}
         try:
@@ -1084,6 +1087,7 @@ class DemoUiBrokerPort:
             # the list's edge lies the order panel.
             if rr.top>=h.bottom-2 and rr.bottom<=edge+2 and place[2]-place[0]>=20:
                 places[(role,ticket)]=place
+            shown[ticket]=values["symbol"]
             found.append(Position(
                 ticket,account.account_id,platform,position_symbol(values["symbol"]),
                 self._side(values["direction"]),
@@ -1871,15 +1875,17 @@ class DemoUiBrokerPort:
         under a code only; when LAB does not know that code, the full name
         checked right before Send says what it is, and the code is learned."""
         wanted=self._named.get((platform,role),"")
-        if ("MT5" in platform.upper() or not wanted or same_symbol(position.symbol,wanted)
+        # As cTrader writes it: known from another 方案, it is kept for this one too.
+        code=self._shown_codes.get(position.ticket,position.symbol)
+        if ("MT5" in platform.upper() or not wanted or same_symbol(code,wanted)
                 or position.direction!=direction or position.volume!=volume
-                or not remember_position_code(position.symbol,wanted)):
+                or not remember_position_code(code,wanted)):
             return position
-        writer=getattr(self.automation,"learn_ctrader",None)
-        if writer is not None:
-            writer("held",platform,role,wanted,position.symbol)
-        self.log(f"cTrader 把這個商品的持倉寫成「{position.symbol}」，已記住。")
-        return replace(position,symbol=position_symbol(position.symbol))
+        reader=getattr(self.automation,"learned_ctrader",None)
+        if reader is not None and reader("held",platform,role,wanted)!=code:
+            self.automation.learn_ctrader("held",platform,role,wanted,code)
+            self.log(f"cTrader 把這個商品的持倉寫成「{code}」，已記住。")
+        return replace(position,symbol=position_symbol(code))
 
     def confirm_new_position(self,platform,role,baseline,direction,volume,account_id):
         previous={p.ticket for p in baseline}

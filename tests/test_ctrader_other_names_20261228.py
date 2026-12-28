@@ -366,7 +366,7 @@ class PositionCodeTests(unittest.TestCase):
             port._ctrader_grid = lambda *_a, **_k: self.grid(self.line("NDX"))
             self.assertEqual(port.confirm_new_position("cTrader", "internal", (), "BUY", D("1"), "1").symbol, "NDX")
         port, _position = self.order("NAS100", "Nasdaq 100 Index", "NDX")
-        self.assertEqual(port.as_ordered("cTrader", "external", NS(symbol="DAX", direction="BUY", volume=D("1")), "BUY", D("1")).symbol, "DAX")
+        self.assertEqual(port.as_ordered("cTrader", "external", NS(ticket="9", symbol="DAX", direction="BUY", volume=D("1")), "BUY", D("1")).symbol, "DAX")
         self.assertEqual(products_module._HELD_CODES, {"NDX": "NAS100"})
 
     def test_a_whole_entry_gets_both_sides_in(self):
@@ -411,8 +411,27 @@ class PositionCodeTests(unittest.TestCase):
         position = flow._visual_second_chance("cTrader", "internal", (), "BUY", D("1"), account, "NAS100", "key")
         self.assertTrue(same_symbol(position.symbol, "NAS100"))
 
+    def test_each_scheme_keeps_it(self):
+        """Known from 方案 A already: 方案 B, with its own settings, still knows
+        its position when LAB is opened again."""
+        self.order("NAS100", "Nasdaq 100 Index", "NDX")
+        self.config = {"sheet": {"spreadsheet_url": "https://docs.google.com/b"}}
+        self.app = self.fresh_app("Beta")
+        _port, position = self.order("NAS100", "Nasdaq 100 Index", "NDX")
+        self.valid(position, "NAS100")
+        products_module._HELD_CODES.clear()
+        self.fresh_app("Beta")
+        self.assertEqual(position_symbol("NDX"), "NAS100")
+
+    def test_a_wrong_one_is_put_right_by_the_next_order(self):
+        products_module._HELD_CODES["DJX"] = "NAS100"
+        _port, position = self.order("US30", "US Wall Street 30", "DJX")
+        self.valid(position, "US30")
+        self.assertEqual(position_symbol("DJX"), "US30")
+
     def test_broken_or_foreign_settings_are_ignored(self):
-        for learned in (None, [], {"x": 1}, {"[1]": {"held": "NDX"}}, {"no json": {"held": "NDX"}},
+        for learned in (None, [], {"x": 1}, {"[1]": {"held": "NDX"}}, {"no json": {"held": "NDX"}}, {'{"a":1}': {"held": "NDX"}},
+                        {"[" * 100000: {"held": "NDX"}},
                         {'["A","","cTrader","internal","EURUSD"]': {"held": "NDX"}}, {'["A","","cTrader","internal","NAS100"]': {"held": "XAUUSD"}}):
             load_position_codes({"ui": {"ctrader_learned": learned}})
         load_position_codes(None)
