@@ -40,8 +40,8 @@ def run_one(name: str) -> tuple[str, int, int, str, float]:
         except subprocess.TimeoutExpired as stopped:
             code, text = -1, (stopped.stdout or b"").decode("utf-8", "replace") + f"\nstopped after {LIMIT_SECONDS} s\n"
     count = re.search(r"^Ran (\d+) tests? in", text, re.M)
-    if count is None and code == 0:
-        code = -2                                   # ended early, and said all is well
+    if code == 0 and (count is None or count.group(1) == "0"):
+        code = -2                                   # ended early or ran nothing, and said all is well
     return name, code, int(count.group(1)) if count else 0, text, time.monotonic() - started
 
 
