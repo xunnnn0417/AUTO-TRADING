@@ -319,7 +319,9 @@ def read_mt5_symbol_spec(
             }
         finally:
             mt.shutdown()
-    _SPEC_CACHE[key] = spec
+    # A product that was only just opened in MT5 may not have its numbers yet.
+    if spec["tick_size"] > 0 and spec["tick_value"] > 0:
+        _SPEC_CACHE[key] = spec
     return spec
 
 

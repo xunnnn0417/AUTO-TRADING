@@ -15,7 +15,7 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position, same_symbol
-from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product
+from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
@@ -349,6 +349,7 @@ class DemoUiBrokerPort:
         matches.rank=lambda text: (
             0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
             else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
+        matches.ordinary=lambda code: ordinary_code(code,verification_symbol)
         return matches
 
     def _stop_if_not_known_after(self, platform, win) -> None:
@@ -410,11 +411,14 @@ class DemoUiBrokerPort:
         one in it. "" when that cannot be done; its title is checked by the
         caller as ever."""
         symbol=self.switch_symbol()
-        _,wrong=self.wrong_mt5_order_dialogs(platform,role)
+        main,wrong=self.wrong_mt5_order_dialogs(platform,role)
         if not symbol or len(wrong)!=1:
             return ""
-        return self.automation.windows.mt5_pick_order_symbol(
-            wrong[0].handle,self.mt5_symbol_matcher(symbol))
+        windows=self.automation.windows
+        # The very code of the chart in front (just checked): what New Order
+        # would have opened with.
+        return windows.mt5_pick_order_symbol(
+            wrong[0].handle,self.mt5_symbol_matcher(symbol),windows.mt5_front_chart(main))
 
     def other_mt5_order_product(self, platform, role) -> str:
         """The product of the one open order window that is not this one's."""

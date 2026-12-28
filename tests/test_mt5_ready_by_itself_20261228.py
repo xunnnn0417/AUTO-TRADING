@@ -17,7 +17,7 @@ from trading_helper.automation import PlatformAutomation
 from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.models import SideValues, TradeInstruction
 from trading_helper.position_calibration import POSITION_GRID_KEYS, scan_position_grid
-from trading_helper.windows import AutomationError, EmergencyController, WindowController, WindowInfo
+from trading_helper.windows import AutomationError, WindowController, WindowInfo
 
 D = Decimal
 MAIN = WindowInfo(1, "11111111 - Example-Demo", 0, 0, 1900, 1000)
@@ -43,7 +43,7 @@ class ChartTests(unittest.TestCase):
         def post(handle, message, wparam, lparam):
             self.posted.append((handle, message, wparam, lparam))
             if self.opens:
-                self.charts.append((77, dict(MENU)[wparam]))
+                self.charts.append((77, dict(self.windows.mt5_new_chart_items(handle))[wparam].upper()))
                 self.active = 77
             return 1
 
@@ -78,6 +78,57 @@ class ChartTests(unittest.TestCase):
             self.windows.mt5_show_chart(MAIN, GOLD, "沒有圖表")
         self.assertEqual(len(self.posted), 1)            # asked for once only
 
+    def test_a_twin_of_the_product_is_never_chosen_by_lab(self):
+        """A future, a mini or a cent contract listed before the normal one."""
+        for symbol, listed, wanted in (
+                ("US30", ["US30-DEC26", "US30"], "US30"),
+                ("NAS100", ["US100_Z26", "US100.cash"], "US100.cash"),
+                ("US500", ["US500.mini", "US500"], "US500"),
+                ("GOLD", ["XAUUSD-DEC26", "XAUUSD.c", "XAUUSD+"], "XAUUSD+"),
+                ("GOLD", ["GOLD", "XAUUSDm"], "XAUUSDm"),
+                ("GOLD", ["XAUUSD-DEC26"], ""),                 # only a future: the user's choice
+                ("NAS100", ["US100", "NAS100"], ""),            # two that could be meant: too
+                ("GOLD", ["XAUUSD", "XAUUSD+"], "")):
+            with self.subTest(symbol=symbol, listed=listed):
+                self.setUp()
+                menu = [(40000 + n, name) for n, name in enumerate(listed)]
+                self.windows.mt5_new_chart_items = lambda _handle: menu
+                matches = DemoUiBrokerPort.mt5_symbol_matcher(symbol)
+                self.charts = [(11, "EURUSD")]
+                self.opened = dict(menu)
+                if not wanted:
+                    with self.assertRaisesRegex(AutomationError, "沒有圖表"):
+                        self.windows.mt5_show_chart(MAIN, matches, "沒有圖表")
+                    self.assertEqual(self.posted, [])
+                    continue
+                self.assertEqual(self.windows.mt5_show_chart(MAIN, matches, "沒有圖表"), wanted.upper())
+                self.assertEqual([self.opened[command] for _h, _m, command, _l in self.posted], [wanted])
+
+    def test_the_menu_is_file_new_chart_and_no_other(self):
+        """bar: {maximised chart's own menu}, 檔案, 檢視; an indicator named
+        like the product stands in another menu's first list."""
+        menus = {1: [("", 2), ("檔案(&F)", 3), ("插入(&I)", 4)], 2: [("還原", 9)], 3: [("新圖(&N)", 5), ("開啟", 57601)],
+                 4: [("指標", 6)], 5: [("&XAUUSD+", 40001), ("Forex", 7)], 6: [("XAUUSD Trend", 40500)],
+                 7: [("EURUSD+\tCtrl+1", 40002), ("Other", 50001)]}
+        subs = {key for key in menus}
+
+        def text(menu, place, buffer, _size, _flag):
+            buffer.value = menus[getattr(menu, "value", menu)][place][0]
+            return 1
+
+        def sub(menu, place):
+            below = menus[menu][place][1] if place < len(menus[menu]) else 0
+            return below if below in subs else None
+
+        user = NS(GetMenu=MagicMock(return_value=1), GetSubMenu=MagicMock(side_effect=sub),
+                  GetMenuItemCount=MagicMock(side_effect=lambda menu: len(menus[menu])),
+                  GetMenuItemID=MagicMock(side_effect=lambda menu, place: menus[menu][place][1]),
+                  GetMenuStringW=text)
+        with patch.object(windows_module, "user32", user):
+            self.assertEqual([name.lstrip("&") for _n, name in WindowController.mt5_new_chart_items(1)], ["XAUUSD+", "EURUSD+"])
+            menus[3][0] = ("新圖(&N)", 57600)                     # nothing there: no other menu is tried
+            self.assertEqual(WindowController.mt5_new_chart_items(1), [])
+
     def test_a_product_change_only_warns_when_mt5_cannot_open_it(self):
         for code, warns in (("JPN225", False), ("US500", True)):
             windows = NS(find_broker_main_for_display=lambda *_a, **_k: MAIN,
@@ -93,7 +144,7 @@ class OrderListTests(unittest.TestCase):
 
     ITEMS = {21: ["0.01", "0.10"], 22: ["EURUSD+, Euro", "XAUEUR+, Gold vs Euro", "XAUUSD+, Gold US Dollar"]}
 
-    def pick(self, items):
+    def pick(self, items, chart="", symbol="GOLD"):
         windows, sent = WindowController(NS(guard=lambda: None)), []
 
         def send(handle, message, wparam=0, lparam=0):
@@ -120,13 +171,19 @@ class OrderListTests(unittest.TestCase):
                   GetParent=lambda _h: 5, GetDlgCtrlID=lambda _h: 1234)
         windows._send_message = send
         with patch.object(windows_module, "user32", fake):
-            return windows.mt5_pick_order_symbol(5, GOLD), sent
+            return windows.mt5_pick_order_symbol(5, DemoUiBrokerPort.mt5_symbol_matcher(symbol), chart), sent
 
     def test_gold_is_chosen_and_nothing_else_is_pressed(self):
         picked, sent = self.pick(self.ITEMS)
         self.assertEqual(picked, "XAUUSD+")
         self.assertEqual(sent, [(22, 0x014E, 2, 0), (5, 0x0111, 1234 | (9 << 16), 22),
                                 (5, 0x0111, 1234 | (1 << 16), 22)])
+
+    def test_exactly_the_chart_in_front_is_taken(self):
+        rows = {22: ["EURUSD, Euro", "US100_Z26, US 100 Dec 26", "US100.cash, US 100", "NAS100, Nasdaq"]}
+        self.assertEqual(self.pick(rows, "US100.CASH", "NAS100")[0], "US100.cash")
+        self.assertEqual(self.pick(rows, "USTEC", "NAS100"), ("", []))       # not in the list: left alone
+        self.assertEqual(self.pick(rows, "", "NAS100"), ("", []))            # no chart to go by, two could be meant
 
     def test_a_list_without_it_is_left_alone(self):
         self.assertEqual(self.pick({21: ["0.01"], 22: ["EURUSD+, Euro"]}), ("", []))
@@ -170,14 +227,14 @@ class FillTests(unittest.TestCase):
     def fill(self, *, pick):
         side = SideValues(D("0.10"), D("5"), D("5"))
         item = TradeInstruction(1, "", "GOLD", "SELL", side, side, D("4000"), D("0.1"), 2)
-        windows, log, state = WindowController(EmergencyController(lambda *_a: None)), [], NS(title="訂單: EURUSD+, Euro", clicks=0)
+        windows, log, state = WindowController(NS(guard=lambda: None)), [], NS(title="訂單: EURUSD+, Euro", clicks=0)
         points = {"new_order_button": {"x": 1, "y": 1}, "lot_input": {"window_width": 900, "window_height": 600},
                   "sl_input": {"x": 1}, "tp_input": {"x": 1}}
         app = PlatformAutomation({"platforms": {"MT5": {
             "window_title": {"external": "x"}, "points": points}}}, windows, windows.emergency, log.append)
         shown = lambda: [MAIN] + ([WindowInfo(8, state.title, 0, 0, 900, 600)] if state.clicks else [])
 
-        def choose(_handle, matches):
+        def choose(_handle, matches, _chart):
             if pick and matches("XAUUSD+"):
                 state.title = "訂單: XAUUSD+, Gold US Dollar"
                 return "XAUUSD+"
@@ -241,6 +298,7 @@ class EmptyListTests(unittest.TestCase):
         parts = {"DataItem": [NS(rectangle=lambda: Rect(62, 589, 1426, 621))] * rows, "HeaderItem": head}
         grid = NS(element_info=NS(automation_id="PositionListDataGrid_AId"), is_visible=lambda: True,
                   rectangle=lambda: Rect(62, 561, 1426, bottom), descendants=lambda control_type: parts[control_type])
+        parts["DataItem"] += [NS(rectangle=lambda: Rect(0, 0, 0, 0))]        # a hidden row of an empty list
         return self.scan("cTrader", NS(descendants=lambda control_type: [grid]))
 
     def test_ctrader_finds_the_same_places_with_and_without_a_position(self):
@@ -324,13 +382,58 @@ class CloseOneSideTests(unittest.TestCase):
             port.close_position_once(self.POSITION, "internal")
         port.close_whole_side.assert_not_called()
 
+    def really(self, platform, reads, captions=("",)):
+        """The real close with a made-up platform: what is pressed?"""
+        import pyautogui
+        mine = Position("111111", "11111111", platform, "XAUUSD", "BUY", D("0.1"), D("4000"))
+        other = Position("222222", "11111111", platform, "EURUSD", "BUY", D("1"), D("1.1"))
+        book, clicks, captions = {0: (), 1: (mine,), 2: (mine, other), 3: (other,)}, [], list(captions)
+        left = [book[number] for number in reads]
+        nxt = lambda rows: rows.pop(0) if len(rows) > 1 else rows[0]
+        data = {"platforms": {platform: {"points": {"position_order_row": {"x": 1}, "bulk_close_button": {"x": 1}},
+                                         "window_title": {"internal": "x"}, "account_number": {"internal": "11111111"}}}}
+        emergency = NS(guard=lambda: None, commit=lambda: None, committed=False)
+        windows = MagicMock(focus=lambda window: window, close_click_guard=lambda _told: (lambda *_a: False),
+                            read_ctrader_account=lambda _window: "11111111")
+        app = NS(store=NS(data=data), windows=windows, emergency=emergency, log=lambda _text: None,
+                 signals=MagicMock(), OPERATION_HINT="")
+        app._close_one_side = lambda entry, **options: gui.TradingHelperApp._close_one_side(app, entry, **options)
+        port = DemoUiBrokerPort(NS(config=data, windows=windows, emergency=emergency), lambda _text: None)
+        account = DemoAccount(platform, "11111111", "Example-Demo", None, True)
+        port.inspect_account = lambda name, role: port._bind_verified_account(name, role, account)
+        port.close_whole_side = lambda position, role: gui.TradingHelperApp._close_confirmed_side(app, position, role)
+        with patch.object(gui, "_bound_broker_main", lambda *_a, **_k: MAIN), \
+                patch.object(DemoUiBrokerPort, "snapshot_positions", lambda *_a, **_k: nxt(left)), \
+                patch.multiple(close_both, open_mt5_context=lambda *_a: None, hover_mt5_bulk_actions=lambda *_a: None,
+                               find_mt5_menu_item=lambda *_a, **_k: (10, 10, 20, 20), last_mt5_match_enabled=lambda: True,
+                               ctrader_close_all_state=lambda _w: ((10, 10, 20, 20), nxt(captions)),
+                               find_ctrader_confirmation=lambda *_a: {"yes": (30, 30, 40, 40)}, hold_on_top=lambda *_a: None), \
+                patch.object(close_both.time, "sleep"), \
+                patch("trading_helper.bulk_close_calibration.mt5_menu_at", lambda *_a: None), \
+                patch.object(pyautogui, "click", lambda x, y: clicks.append((x, y))):
+            try:
+                port.close_position_once(mine, "internal")
+                return "", clicks
+            except AutomationError as exc:
+                return str(exc), clicks
+
+    def test_a_second_position_that_came_in_between_stops_it(self):
+        """全關 closes everything there: only pressed while this one is alone."""
+        self.assertEqual(self.really("MT5", (1, 1, 0)), ("", [(15, 15)]))
+        self.assertEqual(self.really("cTrader", (1, 0), ("Close 1", "Close 1", "Nothing to close")),
+                         ("", [(15, 15), (35, 35)]))
+        for said, clicks in (self.really("MT5", (1, 2, 0)), self.really("MT5", (1, 3, 0)),
+                             self.really("cTrader", (1, 0), ("Close 2", "Close 2", "Nothing to close"))):
+            self.assertIn("沒有平倉", said)
+            self.assertEqual(clicks, [])
+
     def test_the_window_hands_over_exactly_that_side(self):
         sides = []
         points = {"bulk_close_button": {"x": 1}}
         fake = NS(store=NS(data={"platforms": {"cTrader": {"points": points}}}), emergency=NS(),
-                  _close_one_side=lambda entry: sides.append(entry) or ("等確認", lambda: "cTrader：已平倉。"))
+                  _close_one_side=lambda entry, only: sides.append((entry, only)) or ("等確認", lambda: "cTrader：已平倉。"))
         self.assertEqual(gui.TradingHelperApp._close_confirmed_side(fake, self.POSITION, "internal"), "cTrader：已平倉。")
-        self.assertEqual(sides, [("internal", "場內", "cTrader", points)])
+        self.assertEqual(sides, [(("internal", "場內", "cTrader", points), "P1")])
         points.clear()
         self.assertEqual(gui.TradingHelperApp._close_confirmed_side(fake, self.POSITION, "internal"), "")
         self.assertEqual(len(sides), 1)

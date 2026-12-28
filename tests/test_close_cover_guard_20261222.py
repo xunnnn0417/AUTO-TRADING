@@ -29,6 +29,7 @@ class Screen:
         self.controller._cover_name = lambda root: "LINE"
         self.controller._cover_at = lambda x, y, handle, own: self.look(x, y, handle)
         self.controller._park_mouse = lambda window: setattr(self, "parked", self.parked + 1)
+        self.controller.list_windows = lambda: []        # no window of MT5 was left open
         self.clear = self.controller.close_click_guard(self.told.append)
         for item in (patch.object(windows, "user32", user32), patch.object(windows, "note_window_touch"),
                      patch.object(windows, "_is_topmost", return_value=True),

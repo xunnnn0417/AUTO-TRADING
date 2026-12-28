@@ -40,7 +40,9 @@ def scan_position_grid(handle: int, platform: str, targets):
                     f"cTrader 畫面上有 {len(grids)} 張持倉清單；只留一張，再尋找一次"
                 )
             grid=grids[0]
-            rows=grid.descendants(control_type="DataItem")
+            # An empty list can keep a hidden row without any size.
+            rows=[row for row in grid.descendants(control_type="DataItem")
+                  if row.rectangle().bottom>row.rectangle().top]
             if len(rows)>1:
                 raise ValueError(f"最多一筆持倉才認得出來，現在看到 {len(rows)} 筆")
             headers={}

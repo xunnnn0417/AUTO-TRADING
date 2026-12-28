@@ -7426,7 +7426,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if missing_calibration(position.platform,points):
             return ""
         # The mouse is held for the whole operation already (_start).
-        text,confirm=self._close_one_side((role,side_word(role),position.platform,points))
+        text,confirm=self._close_one_side(
+            (role,side_word(role),position.platform,points),only=str(position.ticket))
         return confirm() if confirm is not None else text
 
     def _execute_user_approved_incident_action(
@@ -11518,11 +11519,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 results.append(f"{alias} {text}（共用帳戶，同一執行結果）")
         self.signals.close_both_result.emit("\n".join(results))
 
-    def _close_one_side(self, entry, *, check=False, look=False, prepared=False, before_click=None):
+    def _close_one_side(self, entry, *, check=False, look=False, prepared=False, before_click=None, only=""):
         """check: can this side be closed right now ('' / 「無持倉」 / raises)?
         look: "closed" / "open" / "unknown", only read (nothing is brought up).
         Else close it: (result text, its 「平乾淨了嗎」 check or None).
-        prepared: that check was passed a moment ago."""
+        prepared: that check was passed a moment ago.
+        only: the ticket of the one position that may be there (「平掉場內／
+        場外」); anything else there and nothing is closed."""
         import pyautogui
         from .close_both import (close_ctrader, close_mt5, look_ctrader, look_mt5, missing_calibration,
                                  ready_ctrader, ready_mt5, verify_ctrader_account)
@@ -11534,7 +11537,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if name:
                 text = (f"{side} 的平倉按鈕被「{name}」擋住，等它讓開"
                         + ("" if running else "｜按 ESC 或右鍵停止"))
-                self.log(f"兩邊平倉：{text}")
+                self.log(f"{'平倉' if only else '兩邊平倉'}：{text}")
             else:
                 text = "正在平倉｜完成前不能停止" if running else self.OPERATION_HINT
             self.signals.operation_hint_text.emit(text)
@@ -11558,7 +11561,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                                  process_id_for_window, self.emergency,
                                  lambda x, y: pyautogui.click(x, y),
                                  before_click=before_click, verify_account=verify_account,
-                                 confirm_later=pending, clear=clear,
+                                 confirm_later=pending, clear=clear, only_one=bool(only),
                                  focus_first=prepared or recent_ctrader_has_position(
                                      getattr(main, "handle", None), expected))
         else:
@@ -11567,7 +11570,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             from types import SimpleNamespace
             automation = SimpleNamespace(config=data, windows=self.windows, emergency=self.emergency)
             port = DemoUiBrokerPort(automation, self.log)
-            reader = lambda: port.snapshot_positions(platform, role, _window=main, allow_pending_orders=True)
+            seen = []
+
+            def reader():
+                positions = port.snapshot_positions(platform, role, _window=main, allow_pending_orders=True)
+                if only and not seen and positions and [str(item.ticket) for item in positions] != [only]:
+                    from .close_both import NOT_THAT_ONE
+                    raise AutomationError(NOT_THAT_ONE.format(platform))
+                seen.append(True)       # the first read is the one before the press
+                return positions
             if check:
                 return ready_mt5(self.windows, main, points, reader, clear)
             if look:

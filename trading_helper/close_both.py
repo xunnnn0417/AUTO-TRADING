@@ -52,6 +52,9 @@ def verify_ctrader_account(controller, main, config, role):
         raise AutomationError('cTrader 帳戶已變更，未執行平倉。請重新確認綁定帳戶。')
 
 
+NOT_THAT_ONE = "{} 的持倉跟剛才讀到的不一樣了，沒有平倉。請到平台看一下，再決定要不要平。"
+
+
 def commit(abort) -> None:
     """開始平倉: from this press on every selected side is closed, the user
     can no longer stop half way. A stop pressed before it still stops."""
@@ -215,8 +218,10 @@ def look_mt5(read_positions) -> str:
 
 def close_ctrader(controller, main, points, list_windows, pid_for_window, abort, click_at,
                   before_click=None, verify_account=None, confirm_later=None,
-                  focus_first=False, clear=None) -> str:
-    """before_click: called right before the final 「Yes」 (everything else
+                  focus_first=False, clear=None, only_one=False) -> str:
+    """only_one: 「平掉場內／場外」 is about exactly one position; the button
+    says how many it closes (「Close 2」) and is not pressed for more.
+    before_click: called right before the final 「Yes」 (everything else
     is already done), e.g. to wait for a countdown's zero.
     focus_first: this window showed the bound account and a position moments
     ago - skip the slow background precheck (a background cTrader reads
@@ -260,6 +265,9 @@ def close_ctrader(controller, main, points, list_windows, pid_for_window, abort,
             return unreadable
     else:
         raise AutomationError("「全部平倉」按鈕一直被別的視窗擋住，沒有平倉。請把它關掉或移開再試。")
+    count = re.search(r"\d+", caption or "") if only_one else None
+    if count is not None and int(count.group()) != 1:
+        raise AutomationError(NOT_THAT_ONE.format("cTrader"))
     if before_click is None:
         commit(abort)       # cTrader may close right on this press (no confirm window)
     click_at(*_centre(rect))
