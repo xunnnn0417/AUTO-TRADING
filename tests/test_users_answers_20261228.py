@@ -423,6 +423,90 @@ class OnePushForOneSideTests(AfterCloseCase):
                     self.assertIsNone(self.waited_for("internal"))
                     self.w._held_closes.clear()
 
+    INNER_LEFT = "場內 MT5：已執行，結果待確認（仍有持倉）。\n場外 cTrader：已平倉，並確認無剩餘持倉。"
+
+    def inner_left(self, balance, before="50000"):
+        """場外 closed, 場內 still open - and a balance was written meanwhile."""
+        self.enter()
+        self.result(self.INNER_LEFT, half="")
+        card = self.w._close_followup_card()
+        card.update(balance=balance, tp="3", sl="4", balance_verified=True, balance_recovery_pending=False,
+                    balance_before_retry=before)
+        self.w._record_close_card(card, daily_pnl="-3.50")
+        self.w._close_followup_owner = self.w._after_close_notify_at = None
+        return card, self.outside.replace("mt5", "in")
+
+    def test_a_balance_from_while_it_was_open_is_not_the_result(self):
+        # An entry commission (or another order, a deposit) had moved it.
+        for later in (0.0, 300.0):
+            for pnl in ({"internal": (160.0, False)}, {"internal": (160.0, True)}, {}):
+                with self.subTest(later=later, pnl=pnl):
+                    card, inside = self.inner_left("49,996.50")
+                    self.assertEqual(self.gone(inside, later, True, pnl=pnl, outcome="tp"), [])
+                    self.assertTrue(card["balance_recovery_pending"])
+                    self.assertFalse(card["balance_verified"])
+                    self.assertNotIn("balance_before_retry", card)      # compared with the sheet of now
+                    row = self.w.close_history.row(card["close_id"])
+                    self.assertFalse(row.get("balance") or row.get("daily_pnl"))    # not shown as the result
+                    self.w._held_closes.clear()
+
+    def test_a_balance_that_has_the_money_is_not_read_again(self):
+        card, inside = self.inner_left("50,156.50")
+        told = self.gone(inside, pnl={"internal": (156.5, False)}, outcome="tp")
+        self.assertEqual([args[0] for args in told], ["場內也平掉了"])
+        self.assertEqual(self.w.close_history.row(card["close_id"])["balance"], "50,156.50")
+
+    def test_a_read_under_way_is_waited_for_and_then_judged(self):
+        for came, reads in (("50,156.50", 0), ("49,996.50", 1)):
+            with self.subTest(came=came):
+                card, inside = self.inner_left("")
+                self.w._after_close_notify_at = gui.time.monotonic()         # being written just now
+                info = dict(profile=self.w.profiles.active_name, ticket=inside, outcome="tp",
+                            pnl={"internal": (156.5, False)})
+                with patch.object(self.w, "_after_close_update") as update, \
+                        patch.object(self.w, "_flash_with_phone"), patch.object(gui.QTimer, "singleShot") as later:
+                    self.w._live_pnl_closed(info)
+                    update.assert_not_called()
+                    again = [c.args for c in later.call_args_list if c.args[0] == 500][-1][-1]
+                    again()                                                 # still under way
+                    update.assert_not_called()
+                    card["balance"], self.w._after_close_notify_at = came, None
+                    again()
+                    self.assertEqual(update.call_count, reads)
+                self.w._held_closes.clear()
+
+    def test_a_press_that_closes_more_than_was_left_is_another_trade(self):
+        # Trade 1: 場外 cTrader left open, then closed by hand. Trade 2 was
+        # made by hand (no row): its close was written over trade 1.
+        self.enter()
+        self.result("場內 MT5：已平倉，並確認無剩餘持倉。\n場外 cTrader：已執行，結果待確認（仍有持倉）。", half="")
+        first = self.w.close_history.rows()[0]
+        self.assertEqual(set(first["left_open"]), {"external"})
+        for card in self.w._close_followups.values():
+            card["observed_at"] -= 18000
+        name = self.w.profiles.active_name
+        self.w._close_both_target_roles = {(name, "9100001"): "internal"}
+        self.result("場內 MT5：已平倉，並確認無剩餘持倉。\n場外 cTrader：已平倉，並確認無剩餘持倉。", half="")
+        rows = self.w.close_history.rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(self.w.close_history.row(first["id"]), first)      # untouched
+
+    def test_the_position_number_decides_whose_press_it_is(self):
+        name, closed = self.w.profiles.active_name, ["internal", "external"]
+        self.enter()
+        self.result(self.LEFT)
+        row, history = self.w.close_history.rows()[0], self.w.close_history
+        find = lambda sides, **seen: (history.row_ended_by_press(name, sides, seen) or {}).get("id")
+        self.assertEqual(find(["external"], external=[self.outside]), row["id"])
+        self.assertEqual(find(closed, internal=["555"], external=["556", self.outside]), row["id"])   # his own went along
+        self.assertIsNone(find(["external"], external=["777"]))
+        self.assertIsNone(find(closed, external=["777"]))
+        self.assertIsNone(find(closed))
+        self.assertEqual(find(["external"]), row["id"])                     # nobody knows the number
+        history.upsert(dict(close_id="later", profile=name, outcome="closed"))
+        self.assertIsNone(find(["external"]))
+        self.assertEqual(find(["external"], external=[self.outside]), row["id"])
+
     def test_the_next_trade_reads_the_balance_itself(self):
         left = "場內 MT5：已執行，結果待確認（仍有持倉）。\n場外 cTrader：已平倉，並確認無剩餘持倉。"
         self.enter()

@@ -221,7 +221,10 @@ class CloseLifecycleMixin:
             # trade, so the same row (兩邊平倉 again, 休市平倉 again: it made a
             # second row, 2026-12-28).
             history=getattr(self,'close_history',None)
-            left=next((row for r in closed for row in [history.left_row(name,r)] if row),None) if history is not None else None
+            seen={}
+            for (n,t),r in captured.items():
+                if n==name:seen.setdefault(r,[]).append(str(t))
+            left=history.row_ended_by_press(name,closed,seen) if history is not None else None
             before=tuple((previous or {}).get('manual_closed_sides') or ()) if left is not None else ()
             if left is not None and (previous is None or previous.get('close_id')!=left['id']):
                 previous=dict(left,close_id=left['id'],profile=name,ticket=left.get('ticket') or 'manual-'+str(time.time_ns()),

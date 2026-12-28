@@ -5557,12 +5557,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._record_close_card(card)
         self._left_side_answered(name, role, card)
         self._refresh_after_close_card()
-        read = role == "internal" and self._left_balance_missing(name, card)
+        read = role == "internal" and self._left_balance_missing(name, card, info)
         if read:
             card["left_closed"] = role                  # the balance notice speaks of it
         self._say_left_side_closed(name, role, card, wait=read)
         if read:
-            self._read_left_balance(name, card)
+            self._read_left_balance(name, card, info)
         return role
 
     def _card_of_row(self, name, row) -> dict:
@@ -5599,23 +5599,59 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 and box is not None and shiboken6.isValid(box)):
             box.done(0)
 
-    def _left_balance_missing(self, name, card) -> bool:
-        """Is the balance of that close still to be read and written?"""
+    def _left_balance_missing(self, name, card, info) -> bool:
+        """Is the balance after that close still to be read and written?"""
         if (self._close_followup_card(name) is not card or self.close_history.open_entry(name)
                 or name not in self.profiles.names() or is_test_profile(name)):
             return False            # (entered again since: that trade's close reads it)
-        if card.get("balance") or (card.get("balance_verified") and not card.get("balance_recovery_pending")):
+        if self._balance_has_close(card, info):
             return False            # read just before MT5 told of the close
         internal = (self.internal_platform.currentText() if name == self.profiles.active_name
                     else self._profile_config(name).get("ui", {}).get("internal_platform"))
         return internal in ("cTrader", "MT5")
 
-    def _read_left_balance(self, name, card) -> None:
+    def _balance_has_close(self, card, info) -> bool:
+        """The balance on the card may have been read while 場內 was still
+        open (an entry commission, another order, a deposit moved it): only
+        when it moved by exactly what MT5 paid is this close in it. (Else
+        the sheet stayed without the trade's money, 2026-12-28.)"""
+        from .trade_pnl import to_decimal
+        value, approx = (info.get("pnl") or {}).get("internal") or (None, True)
+        paid, now = None if approx else to_decimal(value), to_decimal(card.get("balance"))
+        if paid is None or now is None:
+            return False
+        row = self.close_history.row(card.get("close_id")) or {}
+        return any(before is not None and abs(now - before - paid) < Decimal("0.01")
+                   for before in (to_decimal(card.get("balance_before_retry")), to_decimal(row.get("balance_before"))))
+
+    def _left_balance_running(self, name) -> bool:
+        """A balance read or its update is under way for that 方案."""
+        if time.monotonic() < self.__dict__.get("_close_bg_running", {}).get(name, 0):
+            return True
+        told = getattr(self, "_after_close_notify_at", None)
+        return name == self.profiles.active_name and bool(
+            self._close_followup_mine() or self._parameter_write_active or self._parameter_write_pending
+            or (told is not None and time.monotonic() - told < 60))
+
+    def _read_left_balance(self, name, card, info, left=240) -> None:
+        name = card.get("profile") or name                  # (it follows a rename)
+        if (getattr(self, "_deferred_close_balance", None) or (None,))[0] is card:
+            return                  # is read as soon as LAB is free
+        if left > 0 and self._left_balance_running(name):
+            # That read may have begun before 場內 ended: looked at again
+            # when it is done.
+            QTimer.singleShot(500, self, lambda: self._read_left_balance(name, card, info, left - 1))
+            return
+        if not self._left_balance_missing(name, card, info):
+            return
         self.__dict__.get("_close_balance_watches", {}).pop(name, None)     # this read takes its place
-        if ((getattr(self, "_deferred_close_balance", None) or (None,))[0] is card
-                or (name == self.profiles.active_name and self._close_followup_mine())
-                or time.monotonic() < self.__dict__.get("_close_bg_running", {}).get(name, 0)):
-            return                  # being read right now
+        if card.get("balance"):
+            # From while 場內 was still open: what is compared with now, not
+            # the result.
+            card.update(balance="", tp="", sl="", balance_verified=False, balance_recovery_pending=True)
+            card.pop("balance_before_retry", None)
+            self._record_close_card(card, daily_pnl="")
+            self._refresh_after_close_card()
         if name == self.profiles.active_name:
             self._after_close_outcome = "closed"
             self._after_close_update("場內也平掉了")

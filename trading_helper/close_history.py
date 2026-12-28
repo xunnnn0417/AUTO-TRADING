@@ -149,6 +149,24 @@ class CloseHistory:
             return None
         return dict(newest)
 
+    def row_ended_by_press(self, profile, closed, tickets):
+        """The row whose side left open is closed by this press. ``closed``:
+        the sides it closed, ``tickets``: the position numbers it saw there,
+        {role: [...]}. The number decides. Without one (cTrader) only when the
+        press closed nothing that row had closed already: else it is another
+        trade (it was written over the one before, 2026-12-28)."""
+        for role in closed:
+            for ticket in filter(None, tickets.get(role) or ()):
+                row = self.left_row(profile, role, ticket)
+                if row is not None:
+                    return row
+        for role in closed:
+            row = self.left_row(profile, role)
+            if (row is not None and set(closed) <= set(row['left_open'])
+                    and not (row['left_open'][role] and tickets.get(role))):
+                return row
+        return None
+
     def rows(self):
         return sorted((dict(row) for row in self._rows.values()),key=lambda row:row.get('recorded_at',0),reverse=True)
 
