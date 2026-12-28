@@ -30,10 +30,13 @@ class SubmitCalibrationTests(unittest.TestCase):
     def test_stage_counts_and_meaningful_new_roles(self):
         ct=dict(CALIBRATION_TARGETS["cTrader"])
         mt=dict(CALIBRATION_TARGETS["MT5"])
-        self.assertEqual(len(ct),18)
-        self.assertEqual(len(mt),18)
-        self.assertIn("position_close_button",ct)
-        self.assertIn("position_close_button",mt)
+        self.assertEqual(len(ct),17)
+        self.assertEqual(len(mt),17)
+        # 使用者 2026-12-28: not used on either platform, hidden for now.
+        self.assertNotIn("position_close_button",ct)
+        self.assertNotIn("position_close_button",mt)
+        self.assertIn("bulk_close_button",ct)
+        self.assertIn("bulk_close_all",mt)
         self.assertIn("order_submit_button",ct)
         self.assertIn("order_submit_buy",mt)
         self.assertIn("order_submit_sell",mt)

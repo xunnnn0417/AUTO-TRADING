@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+      actions: read
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: "1"
@@ -28,6 +29,24 @@ jobs:
     steps:
       - name: Checkout LAB source only
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      # A merge whose files are exactly those of the branch that has already
+      # passed here: the same 5 minutes of tests are not run a second time.
+      - name: Was this very code tested already
+        id: tested
+        if: github.event_name == 'push' && github.ref == 'refs/heads/lab/2026-10-16-safe-defaults-preflight'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          passed=no
+          if branch=$(git rev-parse -q --verify "HEAD^2") && [ "$(git rev-parse "HEAD^{tree}")" = "$(git rev-parse "HEAD^2^{tree}")" ]; then
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/lab-offline-windows.yml/runs?head_sha=$branch&event=workflow_dispatch&status=success" --jq .total_count || echo 0)
+            if [ "$runs" -gt 0 ]; then passed=yes; fi
+          fi
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+          echo "Tested before: $passed"
       - name: Setup Python
         id: python
         uses: actions/setup-python@v5
@@ -43,8 +62,10 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt -r requirements-build.txt
       - name: Compile complete LAB code
+        if: steps.tested.outputs.passed != 'yes'
         run: python -m compileall -q main.py trading_helper tests
       - name: Run all isolated offline unit tests (NO BROKERS)
+        if: steps.tested.outputs.passed != 'yes'
         run: python scripts/run_offline_tests.py
       - name: Verify no generated differences
         run: git diff --exit-code

@@ -192,6 +192,23 @@ def gold_code(text) -> bool:
     return bool(_GOLD_CODE.fullmatch(str(text or "").strip().upper()))
 
 
+def ordinary_code(text, symbol) -> bool:
+    """A code LAB may choose BY ITSELF out of a platform's list for this
+    product: its own code, at most with an ending known to be the same
+    contract (US100.cash, XAUUSD+). A future (US100_Z26, XAUUSD-DEC26), a mini
+    or a cent contract (XAUUSD.c) is only ever the user's own choice."""
+    index = index_product(symbol)
+    names = (("XAUUSD", "XAU/USD", "GOLD") if gold_code(symbol)
+             else ("XAGUSD",) if symbol in ("SILVER", "XAGUSD")
+             else index.aliases if index is not None else (str(symbol).upper(),))
+    # US100_Z, US30-M: there a letter is a future's month.
+    ending = (rf"(?:[.+#!_-]?{_GOLD_LETTERS})?" if index is None
+              else r"(?:[.+#!_-]?(?:I|R|S|B|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH))?")
+    return bool(re.fullmatch(
+        rf"[.#]?(?:{'|'.join(map(re.escape, names))}){ending}[.+#!_-]?",
+        str(text or "").strip().upper()))
+
+
 _GOLD_HELD = re.compile(
     r"(?:SPOT[^A-Z0-9]?)?(?:XAU|GOLD)(?:[^A-Z0-9]?(?:USD|SPOT))*"
     rf"(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")

@@ -15,7 +15,7 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position, same_symbol
-from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product
+from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
@@ -349,6 +349,7 @@ class DemoUiBrokerPort:
         matches.rank=lambda text: (
             0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
             else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
+        matches.ordinary=lambda code: ordinary_code(code,verification_symbol)
         return matches
 
     def _stop_if_not_known_after(self, platform, win) -> None:
@@ -404,6 +405,27 @@ class DemoUiBrokerPort:
             except AutomationError:
                 continue
         return main,wrong
+
+    def pick_mt5_order_symbol(self, platform, role) -> str:
+        """The one open New Order window shows another product: choose this
+        one in it. "" when that cannot be done; its title is checked by the
+        caller as ever."""
+        symbol=self.switch_symbol()
+        main,wrong=self.wrong_mt5_order_dialogs(platform,role)
+        if not symbol or len(wrong)!=1:
+            return ""
+        windows=self.automation.windows
+        # The very code of the chart in front (just checked): what New Order
+        # would have opened with.
+        return windows.mt5_pick_order_symbol(
+            wrong[0].handle,self.mt5_symbol_matcher(symbol),windows.mt5_front_chart(main))
+
+    def other_mt5_order_product(self, platform, role) -> str:
+        """The product of the one open order window that is not this one's."""
+        if not isinstance(self.automation.windows,WindowController) or not self.switch_symbol():
+            return ""
+        _,wrong=self.wrong_mt5_order_dialogs(platform,role)
+        return mt5_title_code(wrong[0].title) if len(wrong)==1 else ""
 
     @staticmethod
     def _panel_name_area(win):
@@ -1917,6 +1939,9 @@ class DemoUiBrokerPort:
             return
         self._close_left_order_window(pos.platform,role)
         profile,win=self._bound(pos.platform,role)
+        if "MT5" in pos.platform.upper() and isinstance(self.automation.windows,WindowController):
+            if self.automation.windows.mt5_close_left(win,keep=pos.ticket):
+                self.log("MT5 開著另一筆的修改持倉視窗，已先關掉（沒有改到任何東西）。")
         points=profile.get("points",{})
         required=("position_order_row","position_sl_input",
                   "position_tp_input","position_modify_confirm")
@@ -2044,7 +2069,9 @@ class DemoUiBrokerPort:
         self.log("止盈止損已符合預期，已關閉留下的 MT5 修改視窗。")
 
     def close_position_once(self, pos: Position, role: str) -> tuple[Position, ...]:
-        """Click one manually calibrated close control and verify that ticket exits."""
+        """Close the one position there and verify that ticket exits: with the
+        platform's own 全關 (close_whole_side, given by LAB's window), else with
+        a close control calibrated earlier."""
         if role not in ("internal", "external"):
             raise AutomationError("平倉場別無效，未操作。")
         self.automation.emergency.guard()
@@ -2058,24 +2085,17 @@ class DemoUiBrokerPort:
             raise AutomationError(
                 "平倉前持倉不再是唯一且相同的訂單；未點擊平倉。"
             )
-        profile, window = self._bound(pos.platform, role)
-        point = profile.get("points", {}).get("position_close_button")
-        if not isinstance(point, dict) or not point:
+        told = self.close_whole_side(pos, role) if self.close_whole_side is not None else ""
+        if "沒有平倉" in told:
+            raise AutomationError(told)
+        if "已略過" in told:
+            # Nothing was pressed: a list just being refreshed is empty for a
+            # moment, that is no proof that this position is gone.
             raise AutomationError(
-                f"{pos.platform} 尚未校準持倉列右側的平倉按鈕，沒有按平倉。請到「編輯」校準，做「持倉列表」那一頁的平倉按鈕。"
-            )
-        # Fail before clicking if the terminal window no longer matches the
-        # geometry used when the user captured the yellow preview.
-        place = self.automation.windows.screen_point(window, point)
-        self.automation.emergency.guard()
-        # Pointed at by hand: the chart's Buy or 「新訂單」 could be saved here.
-        from .bulk_close_calibration import close_button_problem
-        problem = close_button_problem(window.handle, pos.platform, *place)
-        if problem:
-            raise AutomationError(
-                f"沒有按平倉：校準的{problem}請自己到 {pos.platform} 平倉，"
-                "再到「編輯」重新校準「已進場持倉的平倉按鈕」。")
-        self.automation.windows.click(window, point)
+                f"要按平倉的時候 {pos.platform} 剛好讀不到這筆持倉，沒有按平倉；"
+                f"可能它剛好自己結束了，也可能清單還在更新，請到 {pos.platform} 看一下。")
+        if not told:
+            self._press_saved_close_button(pos, role)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             self.automation.emergency.guard()
@@ -2095,9 +2115,34 @@ class DemoUiBrokerPort:
                 )
             time.sleep(0.25)
         raise AutomationError(
-            "已點擊一次校準的平倉按鈕，但 15 秒內仍無法確認指定持倉消失；"
-            "不會再次點擊。"
+            (told.rstrip("。") + "；" if told else "已按一次平倉，但")
+            + "15 秒內仍無法確認指定持倉消失；不會再次點擊。"
         )
+
+    close_whole_side = None     # (position, role) -> result text, "" = not calibrated
+
+    def _press_saved_close_button(self, pos, role) -> None:
+        profile, window = self._bound(pos.platform, role)
+        point = profile.get("points", {}).get("position_close_button")
+        if not isinstance(point, dict) or not point:
+            from .close_both import missing_calibration
+            why = missing_calibration(pos.platform, profile.get("points", {})) or f"{pos.platform} 的平倉還沒校準。"
+            raise AutomationError(
+                f"{why}沒有按平倉，請自己到 {pos.platform} 平倉；"
+                f"之後要讓 LAB 平，先到「編輯」按「校準 {pos.platform}」補上。"
+            )
+        # Fail before clicking if the terminal window no longer matches the
+        # geometry used when the user captured the yellow preview.
+        place = self.automation.windows.screen_point(window, point)
+        self.automation.emergency.guard()
+        # Pointed at by hand: the chart's Buy or 「新訂單」 could be saved here.
+        from .bulk_close_calibration import close_button_problem
+        problem = close_button_problem(window.handle, pos.platform, *place)
+        if problem:
+            raise AutomationError(
+                f"沒有按平倉：校準的{problem}請自己到 {pos.platform} 平倉，"
+                "再到「編輯」重新校準「全關」那一頁。")
+        self.automation.windows.click(window, point)
 
     def snapshot_for_close(self, platform, role, *, deadline=None):
         """Only reread a still-processing market request; never click twice."""

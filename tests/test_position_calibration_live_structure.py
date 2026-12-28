@@ -119,11 +119,7 @@ class BrokerPositionCalibrationTests(unittest.TestCase):
             mock.return_value.window.return_value=root
             result=scan_position_grid(100,"cTrader",tuple((k,k) for k in POSITION_GRID_KEYS))
         self.assertFalse(result.warnings)
-        self.assertEqual(
-            set(result.candidates),set(POSITION_GRID_KEYS)-{"position_close_button"}
-        )
-        self.assertIn("position_close_button",result.reasons)
-        self.assertIn("手動校準",result.reasons["position_close_button"])
+        self.assertEqual(set(result.candidates),set(POSITION_GRID_KEYS))
         self.assertEqual(result.candidates["position_order_row"].rect,(480,60,580,90))
 
     def test_ctrader_missing_positions_grid_explains_how_to_rescan(self):
@@ -131,7 +127,7 @@ class BrokerPositionCalibrationTests(unittest.TestCase):
         with patch("pywinauto.Desktop") as mock:
             mock.return_value.window.return_value=root
             result=scan_position_grid(
-                100,"cTrader",(("position_close_button","close"),)
+                100,"cTrader",(("position_order_row","row"),)
             )
         self.assertFalse(result.candidates)
         self.assertIn("Positions 頁面",result.warnings[0])
@@ -189,8 +185,6 @@ class BrokerPositionCalibrationTests(unittest.TestCase):
         self.assertEqual(result.candidates["position_order_row"].rect,(1107,841,1287,866))
         self.assertIn("低信度",result.candidates["position_order_row"].evidence)
         self.assertIn("不可用於自動成交",result.candidates["position_order_row"].evidence)
-        self.assertIn("position_close_button",result.reasons)
-        self.assertIn("手動校準",result.reasons["position_close_button"])
 
 if __name__=="__main__":
     unittest.main()

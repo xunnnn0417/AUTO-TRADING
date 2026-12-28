@@ -77,6 +77,16 @@ class CloseButtonPlaceTests(unittest.TestCase):
 
 
 class CaptureTests(WindowCase):
+    def setUp(self):
+        super().setUp()
+        # The single close button is hidden since 0.1.121 (its way of being
+        # pointed at stays): shown again here as the note in gui.py says.
+        row = ("position_close_button", "已進場持倉平倉按鈕")
+        for change in (patch.dict(gui.CALIBRATION_TARGETS, {"MT5": [*gui.CALIBRATION_TARGETS["MT5"], row]}),
+                       patch.object(gui, "POSITION_GRID_KEYS", (*gui.POSITION_GRID_KEYS, row[0]))):
+            change.start()
+            self.addCleanup(change.stop)
+
     def capture(self, title, *, program="", at=(960, 300), key="position_close_button", platform="MT5"):
         active = WindowInfo(9, title, 0, 0, 1938, 1038)
         dialog = gui.CalibrationDialog(self.w, platform)

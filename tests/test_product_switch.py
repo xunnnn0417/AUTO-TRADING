@@ -238,7 +238,7 @@ class Mt5ReadyTests(unittest.TestCase):
         with self.assertRaises(AutomationError):
             automation._mt5_product_ready(port, "MT5", "external", MAIN, "場外")
         self.assertEqual(seen["missing"],
-                         "場外 MT5 沒有 日經 225 的圖表，沒辦法自動切換商品；"
+                         "場外 MT5 沒有 日經 225 的圖表，也沒辦法自動開一個；"
                          "請先在 MT5 開一個 日經 225 圖表（任何週期都可以）。")
         self.assertIn("Ctrl+M", summarize_interruption_reason("場外 MT5 填入失敗：" + seen["missing"], next_step=True))
 

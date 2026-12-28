@@ -74,10 +74,10 @@ ORDER_KEYS_NOT_SEEN = (
 # reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
 _CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
 _CT_GREY = "（按鈕是灰的代表休市或唯讀帳號，換一個開盤中的商品再尋找）"
-_CT_LIST = "下面要停在「Positions」、剛好只有一筆持倉（兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
+_CT_LIST = "下面要停在「Positions」（沒有持倉也可以，兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
 _CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
 _MT5_ORDER = "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」"
-_MT5_LIST = "MT5 最下面停在「交易」分頁（沒有就按 Ctrl+T），剛好只有一筆持倉（兩筆以上認不出來）"
+_MT5_LIST = "MT5 最下面停在「交易」分頁（沒有就按 Ctrl+T）；沒有持倉也可以，兩筆以上或有掛單就認不出來"
 _MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
 _CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
 MT5_LANGUAGE = "MT5 的語言要用中文或英文（檢視 View → Languages）"

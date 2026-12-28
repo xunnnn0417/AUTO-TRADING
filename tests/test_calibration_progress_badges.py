@@ -87,14 +87,14 @@ class ProgressTests(unittest.TestCase):
             dlg.close()
             parent.close()
 
-    def test_missing_ctrader_first_stage_from_full_16(self):
+    def test_missing_ctrader_first_stage_from_full_15(self):
         all_keys=[k for k,_ in CALIBRATION_TARGETS["cTrader"] if not k.startswith('bulk_close_')]
         first=all_keys[:9]
         saved={k:pt() for k in all_keys}
         for k in first:saved.pop(k)
-        self.assertEqual(completion(saved,all_keys),(7,16))
+        self.assertEqual(completion(saved,all_keys),(6,15))
         self.assertEqual(completion(saved,first),(0,9))
-        self.assertEqual(completion(saved,all_keys[9:]),(7,7))
+        self.assertEqual(completion(saved,all_keys[9:]),(6,6))
 
     def test_tiny_stage_notification_dot_size(self):
         parent=QMainWindow()
