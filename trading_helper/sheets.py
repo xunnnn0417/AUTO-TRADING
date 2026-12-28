@@ -443,8 +443,10 @@ class SheetReader:
         try:
             mapped = apply_sheet_product(mapped, product_text, calc, label=label)
         except ValidationError as exc:
-            # No trade from it, but the balance after a close is still written.
-            exc.cash = (min(source_rows, default=1), mapped.get("internal_balance", ""), mapped.get("daily_pnl", ""))
+            # As with a verdict in the sheet (已達到獲利目標): no trade from
+            # these values, but the balance after a close is still written.
+            exc.display_values = dict(mapped)
+            exc.source_row = min(source_rows, default=1)
             raise
         return self._instruction_from_values(min(source_rows, default=1), mapped)
 
@@ -519,7 +521,7 @@ class SheetReader:
                     # A link without a tab in it (「共用 → 複製連結」). No tab
                     # is picked for the user: another tab of the same book
                     # may hold another account's numbers.
-                    raise ValidationError(
+                    raise NothingWritten(
                         "網址裡沒有指定分頁" + ("" if worksheet_name == "Sheet1" else
                                                 f"，試算表裡也沒有叫「{worksheet_name}」的分頁") + "。"
                         "請打開試算表、點到要用的分頁，從瀏覽器網址列複製網址（結尾有 gid=數字），"
@@ -527,7 +529,7 @@ class SheetReader:
                     )
                 if worksheet is None:
                     if target[0] == "gid":
-                        raise ValidationError(
+                        raise NothingWritten(
                             f"網址中的工作表 GID {gid} 不存在。"
                             "這個分頁可能已被刪除；請打開要用的分頁，從瀏覽器網址列重新複製網址，"
                             "貼到「編輯 → 試算表設定」。"
@@ -543,7 +545,7 @@ class SheetReader:
                     # Its cells were shown as trade values, and 更新 / 多空
                     # wrote the balance, 預期止損 and the direction into it
                     # (2026-12-26). Nothing is read from or written to it.
-                    raise ValidationError(
+                    raise NothingWritten(
                         f"網址指到的是「{title}」分頁，不是放交易數值的那一頁（通常叫「{MAIN_TAB}」）；"
                         "LAB 不會讀也不會寫這一頁。請打開正確的分頁，從瀏覽器網址列複製網址"
                         "（結尾有 gid=數字），貼到「編輯 → 試算表設定」。"
@@ -554,7 +556,7 @@ class SheetReader:
             self._worksheet_cache[cache_key] = worksheet
             return worksheet
         except Exception as exc:
-            error = ValidationError(
+            error = (NothingWritten if isinstance(exc, NothingWritten) else ValidationError)(
                 str(exc) if isinstance(exc, ValidationError)       # its own words already say what to do
                 else open_failure_text(exc) or f"Google 試算表 API 錯誤：{exc}")
             if getattr(exc, "_sheet_busy", None):
@@ -579,7 +581,7 @@ class SheetReader:
         Google again). The values are then most likely another tab's: he is
         told before he 「adjusts」 them there."""
         try:
-            url = str(config.get("spreadsheet_url", "")).strip()
+            url = plain_sheet_link(str(config.get("spreadsheet_url", "")).strip())
             key = (str(config.get("service_account_file", "")).strip(), url)
             gid = spreadsheet_gid_from_url(url)
             tabs = self._workbook_tabs.get(key) or []

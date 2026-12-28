@@ -1331,10 +1331,14 @@ class AutoEntryWorkflow:
         if role=="internal":
             try:
                 self.port.verify_internal_protection(pos,side.sl_points,side.tp_points)
-            except AutomationError as exc:
-                if not isinstance(exc,EmergencyStopped):
-                    # (「…再按一次」 was said over a position that is already open)
-                    exc.args=(f"這筆已經成交（單號 {pos.ticket}），請到 {platform} 平台核對止損、止盈，不要再按進場。"+str(exc),)
+            except EmergencyStopped:
+                raise
+            except Exception as exc:
+                # (「…再按一次」 was said over a position that is already open)
+                filled=f"這筆已經成交（單號 {pos.ticket}），請到 {platform} 平台核對止損、止盈，不要再按進場。"+str(exc)
+                if not isinstance(exc,AutomationError):
+                    raise AutomationError(filled) from exc
+                exc.args=(filled,)
                 raise
         self.journal.record(key,"complete",pos.ticket)
         self.log(f"單邊進場完成：{side_word(role)} {platform} {pos.ticket}，成交價 {pos.entry_price}")

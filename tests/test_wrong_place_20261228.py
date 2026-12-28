@@ -321,7 +321,7 @@ class DecimalCommaTests(WindowCase):
 
     def test_only_commas_between_thousands_are_taken_out(self):
         for text, number in (("50,000.00", "50000.00"), ("-1,234.5", "-1234.5"), ("1,234,567", "1234567"),
-                             ("~50,310.5", "~50310.5"), ("$50,000.00", "$50000.00"), ("=+1,000", "=+1000"),
+                             ("~50,310.5", "~50310.5"), ("$50,000.00", "50000.00"), ("=+1,000", "=+1000"),
                              ("0.40", "0.40"), ("", "")):
             self.assertEqual(without_commas(text), number)
         for text in ("0,40", "-6,5", "50,00", "0,400", "50.310,00", "50,0000"):
@@ -346,7 +346,7 @@ class DecimalCommaTests(WindowCase):
                     self.assertIs(reader._open_gspread_worksheet(config), tabs[0])
                 else:
                     for _again in range(2):
-                        with self.assertRaisesRegex(ValidationError, "語言代碼"):
+                        with self.assertRaisesRegex(NothingWritten, "語言代碼"):
                             reader._open_gspread_worksheet(config)
 
     def test_a_typed_decimal_comma_is_told_and_not_used(self):
@@ -374,7 +374,11 @@ class NewUserSettingTests(WindowCase):
         for name in ("Bitcoin", "比特币", "白银", "歐元", "NVDA", "銅", "HK50", "一筆備註"):
             with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
                 apply_sheet_product(values, name, label=label)
-        for name in ("", "GOLD", "黃金", "黄金", "XAUUSD.r", "黃金 XAUUSD", "Spot Gold"):
+        for name in ("XAG/XAU", "SILVER/GOLD", "BTCXAU", "XAUEUR", "XAUUSDT", "GOLDMAN SACHS"):
+            with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
+                apply_sheet_product(values, name, label=label)
+        for name in ("", "GOLD", "gold", "黃金", "黄金", "XAUUSD", "XAUUSD.r", "XAUUSD+", "XAU/USD", "XAU", "GOLD#",
+                     "黃金 XAUUSD", "黃金(XAUUSD)", "Spot Gold", "Gold Spot"):
             self.assertIs(apply_sheet_product(values, name, label=label), values)
         self.assertEqual(apply_sheet_product(values, "US30", label=label)["symbol"], "US30")
         self.assertEqual(apply_sheet_product(values, "NAS100")["symbol"], "NAS100")
@@ -433,6 +437,8 @@ class NewUserSettingTests(WindowCase):
             with patch.object(platform_launch, "program_name", return_value="terminal.exe"), \
                     patch.object(platform_launch, "program_version", return_value=version):
                 self.assertEqual("這是 MT4" in platform_launch.not_the_desktop_program("MT5", 1, title), mt4)
+                self.assertEqual("這是 MT4" in platform_launch.not_the_desktop_program(
+                    "MT5", 1, "12345678 - Broker-MT4 - Netting - [EURUSD,H1]"), version != 5)
         self.assertGreaterEqual(platform_launch.program_version(sys.executable), 3)
         self.assertEqual(platform_launch.program_name(os.getpid()), Path(sys.executable).name.lower())
 
@@ -450,8 +456,49 @@ class NewUserSettingTests(WindowCase):
         with patch.object(self.w.reader, "_fetch_rows", return_value=rows):
             with self.assertRaisesRegex(ValidationError, "不認得"):
                 self.w.reader.read(sheet)
-            _row, balance, pnl = self.w._profile_sheet_cash(sheet)
-        self.assertEqual((balance, pnl), (Decimal("49500"), Decimal("-120")))
+            with patch.object(gui.time, "sleep"):
+                _row, balance, pnl = self.w._profile_sheet_cash(sheet)
+            self.assertEqual((balance, pnl), (Decimal("49500"), Decimal("-120")))
+            # The 方案 on the screen: nothing to fill, but its two values are known.
+            with patch.object(self.w.reader, "read_a1_values", return_value={}), \
+                    patch.object(self.w, "_read_ruler_sheet"), self.assertRaises(ValidationError):
+                self.w._read_sheet_task()
+            self.qtapp.processEvents()
+        self.assertIsNone(self.w.instruction)
+        self.assertEqual(self.w._cash_reference_values(), (Decimal("49500"), Decimal("-120")))
+        with patch.object(self.w, "_update_cash_by_itself") as written:
+            self.w._write_close_cash(Decimal("50310.25"))
+        self.assertEqual(written.call_args.args[0],
+                         {"internal_balance": Decimal("50310.25"), "daily_pnl": Decimal("690.25")})
+
+    def test_an_empty_balance_cell_is_not_todays_profit(self):
+        self.w.instruction = NS(internal_balance=None, daily_pnl=None, source_row=4)
+        self.assertEqual(self.w._resolve_internal_balance_delta_input("~50000"), (Decimal("50000"), Decimal("0")))
+        with patch.object(self.w, "_update_cash_by_itself") as written, \
+                patch.object(self.w, "_after_close_notice") as told:
+            self.w._write_close_cash(Decimal("50310.25"))
+        written.assert_not_called()
+        self.assertIn("場內餘額是空的", told.call_args.args[1])
+        # Another 方案, in the background: nothing is written either.
+        seen = []
+        self.w.signals.after_close_background.disconnect()
+        self.w.signals.after_close_background.connect(seen.append)
+        with patch.object(self.w, "_profile_sheet_cash", return_value=(4, None, Decimal("-120"))), \
+                patch.object(self.w.reader, "write_field_values") as write, \
+                patch.object(self.w, "_read_profile_balance", return_value=Decimal("50310.25")):
+            self.w._after_close_background_task("P", {"sheet": {}}, "cTrader", "")
+        write.assert_not_called()
+        self.assertEqual(seen[0]["kind"], "error")
+        self.assertIn("場內餘額是空的", seen[0]["error"])
+
+    def test_numbers_shown_as_money(self):
+        for text, number in (("$49,500.00", "49500"), ("-$120.00", "-120"), ("$-120.00", "-120"), ("US$ 500", "500")):
+            self.assertEqual(Decimal(without_commas(text)), Decimal(number))
+            self.assertEqual(gui.decimal_value(text), Decimal(number))
+        for text in ("$0,40", "50,000 元", "$", "約 $500"):
+            self.assertIsNone(gui.decimal_value(text))
+        with self.assertRaisesRegex(ValidationError, "單純的數字"):
+            _decimal("50,000 元", "場內餘額")
 
     def test_a_saved_company_link_keeps_its_settings(self):
         name, data = self.w.profiles.active_name, self.w.store.data
@@ -525,6 +572,11 @@ class AfterTheFillWordsTests(unittest.TestCase):
         shown = summarize_interruption_reason(str(stopped.exception), next_step=True)
         self.assertIn("已經成交（單號 T-internal）", shown)
         self.assertNotIn("再按一次", shown)
+        # (this reason has a wording of its own that says 「無法確認成交」)
+        shown = summarize_interruption_reason("這筆已經成交（單號 7），請到 cTrader 平台核對止損、止盈，不要再按進場。"
+                                              "cTrader 持倉讀取失敗", next_step=True)
+        self.assertIn("已經成交（單號 7）", shown)
+        self.assertNotIn("無法確認成交", shown)
 
     def test_the_missing_side_that_was_sent_and_not_read(self):
         for reason in (self.LOST, "MT5 訂單視窗沒有出現。"):

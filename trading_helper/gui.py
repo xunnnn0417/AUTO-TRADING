@@ -1558,6 +1558,7 @@ class UiSignals(QObject):
     sheet_busy = Signal(str)
     stopped_note = Signal(str)     # a fill stopped by Esc / right click / the phone (快訊)
     parameter_write_retry = Signal()
+    close_cash_refused = Signal()          # LAB's own 餘額 update after a close: nothing was written
     external_price_result = Signal(object)
     ctrader_decimal_suggestion = Signal(object)
     ctrader_learned = Signal(object)
@@ -2087,6 +2088,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.parameter_inputs_reset.connect(self._clear_parameter_inputs)
         self.signals.parameter_write_busy.connect(self._set_parameter_write_busy)
         self.signals.parameter_write_retry.connect(self._retry_parameter_write)
+        self.signals.close_cash_refused.connect(self._close_cash_refused)
         self.signals.external_price_result.connect(self._show_external_price_result)
         self.signals.operation_hint_text.connect(self.set_operation_hint_text)
         self.signals.single_entry_done.connect(self._show_single_entry_done)
@@ -6200,6 +6202,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         self.read_internal_balance("auto")
 
+    def _close_cash_refused(self) -> None:
+        """The sheet was not written (its own words are already on the
+        screen). The next read told 「餘額已更新」 with the old balance."""
+        if getattr(self, "_after_close_notify_at", None) is None:
+            return
+        self._after_close_notify_at = None
+        card = self._close_followup_card()
+        if card is not None:
+            card.update(balance_recovery_pending=True, balance_status="error")
+            self._refresh_after_close_card()
+
     def _close_cash_not_written(self, why: str) -> None:
         # Nothing was written: the next sheet read is not the read back of
         # this update. (It was told as 「餘額已更新」 with the old balance.)
@@ -6222,6 +6235,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         with it, a half-typed one stopped it without a word (the card stayed
         at 更新中), and a balance read by hand meanwhile took the 「~」 away -
         the trade's result was then left out of 每日盈虧 (2026-12-26)."""
+        if self.instruction is not None and self._cash_reference_values()[0] is None:
+            self._close_cash_not_written("試算表的場內餘額是空的，算不出這筆賺賠。請先在試算表填好場內餘額。")
+            return
         try:
             balance, pnl = self._resolve_internal_balance_delta_input("~" + format(value, "f"))
             _checked_number("internal_balance", balance)
@@ -6493,8 +6509,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             sheet = copy.deepcopy(config["sheet"])
             row, old_balance, old_pnl = self._profile_sheet_cash(sheet)
             old_pnl = old_pnl or Decimal("0")
-            if old_balance is not None:
-                result["balance_before_retry"] = str(old_balance)
+            if old_balance is None:
+                # The whole balance was written as today's profit.
+                raise ValidationError("試算表的場內餘額是空的或不是數字，算不出這筆賺賠，沒有自動寫回。"
+                                      "請先在試算表填好場內餘額。")
+            result["balance_before_retry"] = str(old_balance)
             value = None
             for attempt in range(self.SAME_BALANCE_RETRIES + 1):
                 value = Decimal(str(self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
@@ -10844,7 +10863,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     self._balance_read_message += "完成後請再按一次「填入兩邊」。"
                 self._publish_balance_note(origin, self._balance_read_message)
                 card["expected_recovery_balance"] = str(value)
-                expected_pnl = pnl if pnl is not None else (known_pnl or Decimal("0")) + (value - (sheet or Decimal("0")))
+                expected_pnl = pnl if pnl is not None else (known_pnl or Decimal("0")) + (value - (sheet if sheet is not None else before))
                 card["expected_recovery_pnl"] = str(expected_pnl)
                 self._after_close_notify_at = time.monotonic()
                 self._after_close_notify_context = self._trade_settings_context()
@@ -13010,6 +13029,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if getattr(self, "_trade_settings_busy", False):
             QMessageBox.information(self, "正在更新設定", "設定更新完成後，請再調整數值。")
             return
+        self._nothing_written = False
         source_row = self.instruction.source_row if self.instruction else None
         values = self._dedupe_same_sheet_targets(values)
         signature = self._parameter_write_signature(values)
@@ -13089,6 +13109,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             except Exception as exc:
                 # (without a link to a sheet nothing was sent to one)
                 self._nothing_written = isinstance(exc, NothingWritten)
+                if self._nothing_written and not by_hand:
+                    self.signals.close_cash_refused.emit()
                 if (not hasattr(exc, "display_values") and not self._nothing_written
                         and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE)):
                     self.signals.sheet_validation.emit((self._trade_settings_context(),
@@ -13494,7 +13516,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             value = Decimal(text)
             return value, current_pnl or Decimal("0")
         new_balance = Decimal(text[1:].strip())
-        return new_balance, (current_pnl or Decimal("0")) + (new_balance - (old_balance or Decimal("0")))
+        # (over an empty balance cell the whole balance was today's profit)
+        return new_balance, (current_pnl or Decimal("0")) + (
+            new_balance - old_balance if old_balance is not None else Decimal("0"))
 
     def open_rest_close_settings(self) -> None:
         """Preference only; does not schedule or execute any close."""
@@ -14187,8 +14211,6 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 item = self.reader.read(sheet)
                 return item.source_row, item.internal_balance, item.daily_pnl
             except ValidationError as exc:
-                if hasattr(exc, "cash"):   # a product LAB does not trade stands in the sheet
-                    return exc.cash[0], decimal_value(exc.cash[1]), decimal_value(exc.cash[2])
                 if attempt < 2:
                     time.sleep(0.7)        # formulas may still be updating
                     continue

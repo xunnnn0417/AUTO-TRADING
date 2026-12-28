@@ -128,10 +128,12 @@ def not_the_desktop_program(platform: str, pid: int, title: str) -> str:
         return (f"這是瀏覽器裡的網頁，小幫手按不到網頁版的 {platform}。"
                 f"請到券商網站下載電腦版的 {platform}，安裝好、登入後再來一次。")
     # (a logged-in MT4 is titled like MT5 and its program is terminal.exe, as an old MT5's)
-    if "MT5" in platform.upper() and (
-            re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE)
-            or program == "terminal.exe" and program_version(program_path(pid)) == 4):
-        return "這是 MT4，小幫手只能用 MT5。請安裝券商的 MT5，登入後再來一次。"
+    # (and the server of an MT5 may be called 「Broker-MT4」)
+    if "MT5" in platform.upper():
+        named_4 = re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE)
+        version = program_version(program_path(pid)) if named_4 or program == "terminal.exe" else 0
+        if version == 4 or (named_4 and version != 5):
+            return "這是 MT4，小幫手只能用 MT5。請安裝券商的 MT5，登入後再來一次。"
     if program in ("explorer.exe", "notepad.exe") and named:
         return f"點到的不是 {platform}，是別的程式（{program}）。請點 {platform} 的視窗。"
     return ""

@@ -136,9 +136,6 @@ _OTHER_PRODUCT = re.compile(
     rf"|{_CURRENCY}/?{_CURRENCY}(?:[.+#!_-]?[A-Z]{{0,4}})?")
 
 
-_GOLD_WORDS = re.compile(r"黃金|黄金|XAU|GOLD")
-
-
 def other_product_named(text, label="") -> bool:
     """The product cell names something LAB does not trade (US100, Bitcoin,
     歐元, NVDA). It was taken for gold without a word. Under the sheet's own
@@ -146,10 +143,12 @@ def other_product_named(text, label="") -> bool:
     sheet without that label only the names known to be another product are,
     so a note standing there stays gold, as always. Blank is gold."""
     name = _plain(text)
-    if not name or index_from_sheet(text) is not None or _GOLD_WORDS.search(name):
+    if not name or index_from_sheet(text) is not None:
         return False
+    if index_product(name) is not None or _OTHER_PRODUCT.fullmatch(name):
+        return True
     return (re.search(r"標的|商品|标的|品種", str(label or "")) is not None
-            or index_product(name) is not None or bool(_OTHER_PRODUCT.fullmatch(name)))
+            and not (re.search(r"黃金|黄金", name) or gold_position(name) or gold_name(text)))
 
 
 def index_product(symbol) -> IndexProduct | None:

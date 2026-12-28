@@ -51,6 +51,9 @@ def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> st
     raw = str(reason or "").strip()
     if not raw:
         return ""
+    if "已經成交（單號" in raw:       # the position is known: never 「無法確認成交」
+        first = raw.splitlines()[0]
+        return first[:220] + ("\n詳細原因見操作記錄。" if len(raw) > len(first[:220]) else "")
     if "cTrader" in raw and any(marker in raw for marker in (
         "持倉表資料列與原生列數不一致", "持倉讀取失敗", "欄沒有唯一原生讀值",
         "持倉表在讀取中更新",

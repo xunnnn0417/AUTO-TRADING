@@ -21,10 +21,11 @@ class InvalidInternalTakeProfit(ValidationError):
 
 
 def without_commas(text: object) -> str:
-    """The commas between thousands taken out (50,000.00). Any other comma
+    """The commas between thousands taken out (50,000.00), and the $ of a
+    cell shown as money ($50,000.00, -$120.00). Any other comma
     stays, so the text is no number: 「0,40」 of a sheet that writes the decimal
     point as a comma was 40 lots, and a typed 「-6,5」 was -65 points."""
-    text = str(text)
+    text = re.sub(r"^(\s*[-+~]?\s*)(?:US|NT)?\$\s*(?=[-+]?[\d.])", r"\1", str(text))
     if "," in text and re.fullmatch(r"[^\d,.]*[1-9]\d{0,2}(?:,\d{2,3})*,\d{3}(?:\.\d*)?[^\d,.]*", text):
         return text.replace(",", "")
     return text
@@ -52,8 +53,10 @@ def _decimal(
             todo = "試算表那一格的公式壞了，請打開試算表修好，再按「重新讀取」。"
         elif shown.startswith(("載入中", "Loading")):
             todo = "試算表還在計算，等幾秒再按「重新讀取」。"
-        elif "," in shown:
+        elif "," in shown and not re.search(r"\d,\d{3}\D", shown):
             todo = "小數點要用「.」：請打開試算表的「檔案 → 設定」，把「語言代碼」改成「台灣」。"
+        elif shown:
+            todo = "請把那一格改成單純的數字，不要加文字或單位。"
         raise ValidationError(f"{label} 必須是數字{now}。{todo}") from None
     if absolute:
         number = abs(number)
