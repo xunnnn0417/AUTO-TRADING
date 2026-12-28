@@ -278,11 +278,13 @@ class OnePushForOneSideTests(AfterCloseCase):
     LEFT = "場內 cTrader：已平倉，並確認無剩餘持倉。\n場外 MT5：已執行，結果待確認（仍有持倉）。"
 
     def enter(self):
+        gui.time.sleep(0.04)        # the clock of Windows moves every 16 ms: closes before and after are told apart
         self.outside = f"mt5-{len(self.w.close_history.rows())}"
         inside = self.outside.replace("mt5", "in")
         self.w._record_trade_entry(dict(
             profile=self.w.profiles.active_name, internal_dir="BUY", external_dir="SELL", balance_before="50000",
             internal_targets={"ticket": inside}, tickets={"internal": inside, "external": self.outside}))
+        gui.time.sleep(0.04)
 
     def waited_for(self, role="external"):
         return self.w.close_history.left_row(self.w.profiles.active_name, role, self.outside.replace("mt5", "in")
