@@ -245,7 +245,8 @@ def _mt5_trade_tab(controls: list[Control]) -> Candidate | None:
     In Chinese 市場報價 (Market Watch) has the tabs 「交易品種」 and 「交易」 too,
     so with that window open there were three 「交易」 and none was taken
     (使用者 2026-12-28: found on his computer, not on others'). Only in the
-    Toolbox is the next tab 「敞口」 or 「歷史」.
+    Toolbox is the next tab 「敞口」 or 「歷史」. When those are out of sight, a
+    lone 「交易」 counts only without any tab of 市場報價 to be seen.
     """
     def name(control: Control) -> str:
         return re.sub(r"[\s\u200b\d]+$", "", control.name).strip().casefold()
@@ -257,6 +258,9 @@ def _mt5_trade_tab(controls: list[Control]) -> Candidate | None:
                 and abs(other.rect[1] - tab.rect[1]) <= 6
                 and abs(other.rect[0] - tab.rect[2]) <= 8 for other in tabs)
     }
+    if not found and not any(re.match(
+            r"symbols|details|trading|ticks|交易品|詳細|详细|報價|报价", name(tab)) for tab in tabs):
+        found = {tab.rect: tab for tab in tabs if name(tab) in {"trade", "交易"}}
     if len(found) != 1:
         return None
     return Candidate("trade_tab", next(iter(found)), "MT5 工具箱最左邊的「交易」分頁；僅候選，未點擊")
@@ -530,14 +534,16 @@ def match_all(
             else:
                 result.reasons["new_order_button"] = reason
         if "trade_tab" in dict(inventory):
+            # Never the one by name alone: that can be a tab of 市場報價.
+            result.candidates.pop("trade_tab", None)
             tab = _mt5_trade_tab(controls)
             if tab is not None:
                 result.candidates["trade_tab"] = tab
                 result.reasons.pop("trade_tab", None)
-            elif "trade_tab" not in result.candidates:
+            else:
                 result.reasons["trade_tab"] = (
-                    "看不到 MT5 最下面「交易、歷史、日誌」那一排分頁；"
-                    "請在 MT5 按 Ctrl+T 打開工具箱，再尋找一次"
+                    "認不出 MT5 最下面「交易、敞口、歷史」那一排分頁；"
+                    "沒有那一排就在 MT5 按 Ctrl+T，有的話把它拉寬到看得見這三個，再尋找一次"
                 )
         if "ask_price" in dict(inventory) and "ask_price" not in result.candidates:
             current_price=_mt5_current_price_suggestion(controls)
@@ -665,6 +671,10 @@ def inspect_all_targets(
     bounds = (int(r.left), int(r.top), int(r.right), int(r.bottom))
     start = time.monotonic()
     pending = [(root, 0, ())]
+    # A long 市場報價 list used up the whole limit before the tabs were read.
+    # The toolbar button and the tab are never inside a list.
+    skipped = ({"List", "DataGrid", "Table", "Tree"} if platform != "cTrader" and targets
+               and {key for key, _ in targets} <= {"new_order_button", "trade_tab"} else ())
     observed: list[Control] = []
     count = 0
     while pending and count < max_elements and time.monotonic() - start < timeout:
@@ -680,7 +690,7 @@ def inspect_all_targets(
                 (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
                 bool(info.enabled), bool(info.visible), ancestors,
             ))
-            if depth < 9:
+            if depth < 9 and kind not in skipped:
                 parent_identity = (title + " " + automation_id)[:100]
                 children = info.children()
                 pending.extend((child, depth + 1, (parent_identity,) + ancestors[:2]) for child in children)
