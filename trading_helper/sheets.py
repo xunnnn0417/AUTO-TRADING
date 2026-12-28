@@ -10,9 +10,9 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .models import DECIMAL_COMMA_TEXT, DIRECTIONS, TradeInstruction, ValidationError, without_commas
+from .models import DECIMAL_COMMA_TEXT, DIRECTIONS, NothingWritten, TradeInstruction, ValidationError, without_commas
 from .products import (
-    INDEX_CALC_CELLS, INDEX_CALC_TAB, PRODUCT_CELL, apply_sheet_product, index_from_sheet,
+    INDEX_CALC_CELLS, INDEX_CALC_TAB, PRODUCT_CELL, PRODUCT_LABEL_CELL, apply_sheet_product, index_from_sheet,
 )
 
 
@@ -217,7 +217,7 @@ def _a1_notation(row_index: int, column_index: int) -> str:
 def sheet_place(link: str) -> tuple[str, str] | None:
     """(spreadsheet, tab) a link points at. One tab has many links:
     「…/edit#gid=5」, 「…/edit?gid=5#gid=5」, 「…/edit?usp=sharing#gid=5」."""
-    found = re.search(r"docs\.google\.com/spreadsheets/(?:u/\d+/)?d/(?!e/)([\w-]+)", str(link or ""))
+    found = re.search(r"docs\.google\.com/spreadsheets/d/(?!e/)([\w-]+)", plain_sheet_link(link))
     gid = spreadsheet_gid_from_url(str(link or ""))
     return (found.group(1), gid) if found and gid else None
 
@@ -436,7 +436,16 @@ class SheetReader:
                 {**config, "worksheet": INDEX_CALC_TAB, "_worksheet_name_override": True},
                 list(INDEX_CALC_CELLS),
             )
-        mapped = apply_sheet_product(mapped, product_text, calc)
+        try:
+            label, _ = _cell_or_literal(rows, PRODUCT_LABEL_CELL, allow_literal=False)
+        except ValidationError:
+            label = ""
+        try:
+            mapped = apply_sheet_product(mapped, product_text, calc, label=label)
+        except ValidationError as exc:
+            # No trade from it, but the balance after a close is still written.
+            exc.cash = (min(source_rows, default=1), mapped.get("internal_balance", ""), mapped.get("daily_pnl", ""))
+            raise
         return self._instruction_from_values(min(source_rows, default=1), mapped)
 
     def _fetch_rows(self, config: dict[str, Any]) -> list[list[str]]:
@@ -527,7 +536,7 @@ class SheetReader:
                 region = getattr(getattr(worksheet, "spreadsheet", None), "locale", "")
                 if isinstance(region, str) and DECIMAL_COMMA.fullmatch(region.replace("-", "_")):
                     self._workbook_tabs.pop(book_key, None)     # asked again after he changed it
-                    raise ValidationError(DECIMAL_COMMA_TEXT)
+                    raise NothingWritten(DECIMAL_COMMA_TEXT)
                 title = str(getattr(worksheet, "title", "") or "").strip()
                 if target[0] == "gid" and title in OTHER_TABS:
                     # The link was copied with another tab of the book open.
@@ -734,7 +743,7 @@ class SheetReader:
         if shown.upper() in DIRECTIONS or sum(
                 any(word in str(found.get(place, "")) for word in words) for place, words in labels.items()) >= 2:
             return
-        raise ValidationError(
+        raise NothingWritten(
             f"網址指到的「{title}」分頁看起來不是放交易數值的那一頁"
             f"（方向 {cell} {f'是「{shown[:12]}」' if shown else '是空的'}），所以沒有寫入任何數值。"
             f"請打開正確的分頁（通常叫「{MAIN_TAB}」），從瀏覽器網址列複製網址，"

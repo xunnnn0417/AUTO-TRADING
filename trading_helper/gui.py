@@ -130,7 +130,7 @@ from .margin_check import (
     DAY_HIGH_PRICE, MARGIN_SHEET_REFERENCES, LiveQuote, after_entry_message, block_message,
     check_margin, mt5_quote_factory, percent_text, read_ctrader_day_high,
 )
-from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError, without_commas
+from .models import InvalidInternalTakeProfit, NothingWritten, TradeInstruction, ValidationError, without_commas
 from . import fill_progress
 from .automation import REQUIRED_POINTS
 from .sheets import (
@@ -13076,11 +13076,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.signals.parameter_write_busy.emit(True)
 
         def wrapped_task() -> None:
+            self._nothing_written = False
             try:
                 task()
             except Exception as exc:
                 # (without a link to a sheet nothing was sent to one)
-                if not hasattr(exc, "display_values") and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE):
+                self._nothing_written = isinstance(exc, NothingWritten)
+                if (not hasattr(exc, "display_values") and not self._nothing_written
+                        and not str(exc).startswith(MISSING_SPREADSHEET_URL_MESSAGE)):
                     self.signals.sheet_validation.emit((self._trade_settings_context(),
                         "更新結果尚未確認，請重新讀取試算表。"))
                 raise
@@ -13441,7 +13444,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         parts = [raw]
         for separator in separators:
             if separator in raw:
-                parts = raw.split(separator, 1)
+                parts = [without_commas(part.strip()) for part in raw.split(separator, 1)]
                 break
         try:
             points = Decimal(parts[0].replace("%", "").strip()) if parts[0].strip() else None
@@ -14177,6 +14180,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 item = self.reader.read(sheet)
                 return item.source_row, item.internal_balance, item.daily_pnl
             except ValidationError as exc:
+                if hasattr(exc, "cash"):   # a product LAB does not trade stands in the sheet
+                    return exc.cash[0], decimal_value(exc.cash[1]), decimal_value(exc.cash[2])
                 if attempt < 2:
                     time.sleep(0.7)        # formulas may still be updating
                     continue
@@ -19274,7 +19279,10 @@ class SettingsDialog(ThemedDialog):
     def _update_gid_preview(self) -> None:
         url = self.sheet_fields.get("spreadsheet_url")
         pasted = url.text() if url else ""
-        if pasted != plain_sheet_link(pasted):
+        saved = str(self.app.store.data["sheet"].get("spreadsheet_url", ""))
+        # The one already saved stays as it is: what was learned for this
+        # sheet is kept under its link.
+        if pasted != plain_sheet_link(pasted) and pasted.strip() != saved.strip():
             url.setText(plain_sheet_link(pasted))       # comes back here
             return
         gid = spreadsheet_gid_from_url(pasted)
@@ -19307,7 +19315,7 @@ class SettingsDialog(ThemedDialog):
         # Where the key is: beside the one in use, else in 「下載」 (it opened
         # in LAB's own folder, 使用者 2026-12-28).
         from PySide6.QtCore import QStandardPaths, QUrl
-        from PySide6.QtWidgets import QTreeView
+        from PySide6.QtWidgets import QListView, QSplitter, QTreeView
         used = self.sheet_fields["service_account_file"].text().strip()
         picker.setDirectory(str(Path(used).parent) if used and Path(used).is_file()
                             else QStandardPaths.writableLocation(QStandardPaths.DownloadLocation))
@@ -19321,10 +19329,18 @@ class SettingsDialog(ThemedDialog):
         places = [QStandardPaths.writableLocation(place) for place in (
             QStandardPaths.DownloadLocation, QStandardPaths.DesktopLocation, QStandardPaths.DocumentsLocation)]
         picker.setSidebarUrls([QUrl.fromLocalFile(place) for place in places if place])
+        side = picker.findChild(QListView, "sidebar")
+        for row, word in enumerate(("下載", "桌面", "文件")):
+            if side is not None and all(places) and side.model().rowCount() == 3:
+                side.model().setData(side.model().index(row, 0), word)
         files = picker.findChild(QTreeView)
         if files is not None:
             files.sortByColumn(3, Qt.DescendingOrder)       # the key just downloaded is on top
             files.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            files.setColumnHidden(2, True)                  # 「application/json」
+        halves = picker.findChild(QSplitter)
+        if halves is not None:
+            halves.setSizes([130, 670])                     # the places on the left were cut off
         layout.addWidget(picker)
         dialog.setStyleSheet(DIALOG_THEME + FILE_CHOOSER_THEME)
         dialog.install_chrome()

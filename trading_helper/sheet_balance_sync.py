@@ -243,7 +243,8 @@ class SheetBalanceSync(QObject):
             self._start_prefetch()
             a.read_sheet()
         elif self.phase == 'write':
-            self.finish('寫回結果尚未讀回確認，請重新讀取試算表；本次不會重複寫入。')
+            self.finish('沒有寫入餘額：請先把試算表網址換成正確的分頁。' if getattr(a,'_nothing_written',False) is True
+                        else '寫回結果尚未讀回確認，請重新讀取試算表；本次不會重複寫入。')
         elif self.phase == 'ready':
             platform=a.internal_platform.currentText()
             profile=a.profiles.active_name

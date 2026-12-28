@@ -9,6 +9,10 @@ class ValidationError(ValueError):
     pass
 
 
+class NothingWritten(ValidationError):
+    """Refused before anything was sent to the sheet: no result to confirm."""
+
+
 class InvalidInternalTakeProfit(ValidationError):
     def __init__(self, display_values: dict[str, object] | None = None) -> None:
         super().__init__("場內止盈點數必須大於零。\n請確認並修改場內餘額。")

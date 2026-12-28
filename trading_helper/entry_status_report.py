@@ -10,7 +10,7 @@ import re
 
 
 # After an order may have gone out nothing may sound like 「press it again」.
-_MAYBE_SENT = re.compile(r"送單後|已按過送單鍵|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
+_MAYBE_SENT = re.compile(r"送單後|已按過送單鍵|已經成交（單號|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
 def may_have_sent(text: str) -> bool:
     return bool(_MAYBE_SENT.search(str(text or "")))
 
@@ -84,6 +84,7 @@ def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> st
         return "\n".join(message)
 
     reason_marker = "原因："
+    sent = may_have_sent(raw)       # (said in front of 「原因：」, which is dropped here)
     if reason_marker in raw:
         raw = raw.split(reason_marker, 1)[1].strip()
     lines = [line.strip() for line in raw.splitlines() if line.strip()]
@@ -91,6 +92,8 @@ def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> st
     if len(first) > 180:
         first = first[:177].rstrip() + "…"
     advice = what_to_do(raw) if next_step else ""
+    if next_step and sent and not may_have_sent(raw):
+        advice = "先到平台看這筆有沒有成交，看清楚之前不要再按一次進場。"
     if next_step and not advice:
         # 「還沒選金鑰檔…」 was shown without its second line, where to choose it.
         told = next((line for line in lines[1:] if line.startswith("請") and len(line) <= 180), "")

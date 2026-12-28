@@ -80,6 +80,19 @@ def info_from_process(exe: str, cmd: str, platform: str) -> dict[str, Any]:
 def program_name(pid: int) -> str:
     """File name of a running program in lower case, e.g. 「terminal64.exe」
     ("" = it cannot be told; nothing is decided from that). Read only."""
+    return os.path.basename(program_path(pid)).lower()
+
+
+def program_version(path: str) -> int:
+    """The first number of a program file's version (0 = cannot be told)."""
+    try:
+        import win32api
+        return int(win32api.GetFileVersionInfo(path, "\\")["FileVersionMS"]) >> 16
+    except Exception:
+        return 0
+
+
+def program_path(pid: int) -> str:
     if not pid:
         return ""
     try:
@@ -94,7 +107,7 @@ def program_name(pid: int) -> str:
             buffer = ctypes.create_unicode_buffer(520)
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
                 return ""
-            return os.path.basename(buffer.value).lower()
+            return buffer.value
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
@@ -114,7 +127,10 @@ def not_the_desktop_program(platform: str, pid: int, title: str) -> str:
     if program in _BROWSERS and named:
         return (f"這是瀏覽器裡的網頁，小幫手按不到網頁版的 {platform}。"
                 f"請到券商網站下載電腦版的 {platform}，安裝好、登入後再來一次。")
-    if "MT5" in platform.upper() and re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE):
+    # (a logged-in MT4 is titled like MT5 and its program is terminal.exe, as an old MT5's)
+    if "MT5" in platform.upper() and (
+            re.search(r"MetaTrader\s*4|\bMT4\b", str(title or ""), re.IGNORECASE)
+            or program == "terminal.exe" and program_version(program_path(pid)) == 4):
         return "這是 MT4，小幫手只能用 MT5。請安裝券商的 MT5，登入後再來一次。"
     if program in ("explorer.exe", "notepad.exe") and named:
         return f"點到的不是 {platform}，是別的程式（{program}）。請點 {platform} 的視窗。"

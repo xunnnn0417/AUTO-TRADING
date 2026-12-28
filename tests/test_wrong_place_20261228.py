@@ -1,6 +1,7 @@
 """指錯地方、貼錯表（2026-12-28）：平倉按鈕指到清單外、網頁版和 MT4、藏起來的欄位、
 掛單畫面、貼到別的分頁。一律不按、不存、不寫，並且說怎麼做。離線，不碰任何平台。"""
 import os
+import sys
 import tempfile
 import unittest
 from decimal import Decimal
@@ -18,12 +19,13 @@ from trading_helper.auto_entry import AutoEntryJournal, AutoEntryWorkflow, Posit
 from trading_helper.calibration_scan import Candidate, ScanReport, inspect_all_targets
 from trading_helper.demo_broker_port import DemoAccount, DemoUiBrokerPort
 from trading_helper.entry_status_report import summarize_interruption_reason
-from trading_helper.models import ValidationError, _decimal, without_commas
+from trading_helper.models import NothingWritten, ValidationError, _decimal, without_commas
 from trading_helper.products import apply_sheet_product
 from trading_helper.position_calibration import scan_position_grid, select_modify_dialog
 from trading_helper.sheets import SheetReader, no_network_text, open_failure_text, plain_sheet_error, plain_sheet_link
 from trading_helper.windows import AutomationError, WindowInfo
 
+from test_auto_entry_state_machine import FakeBrokerPort, instruction as entry_instruction
 from test_position_calibration_live_structure import Node
 from test_wrong_use_20261225 import WindowCase
 
@@ -367,6 +369,14 @@ class NewUserSettingTests(WindowCase):
             self.assertIn("NAS100", str(caught.exception))
         for name in ("", "GOLD", "gold", "黃金", "XAUUSD", "XAUUSD.r", "商品", "50000", "Lark 一階"):   # as always
             self.assertIs(apply_sheet_product(values, name), values)
+        # Under the sheet's own label every other name is another product.
+        label = "標的(歐元英鎊通用)"
+        for name in ("Bitcoin", "比特币", "白银", "歐元", "NVDA", "銅", "HK50", "一筆備註"):
+            with self.subTest(name), self.assertRaisesRegex(ValidationError, "不認得"):
+                apply_sheet_product(values, name, label=label)
+        for name in ("", "GOLD", "黃金", "黄金", "XAUUSD.r", "黃金 XAUUSD", "Spot Gold"):
+            self.assertIs(apply_sheet_product(values, name, label=label), values)
+        self.assertEqual(apply_sheet_product(values, "US30", label=label)["symbol"], "US30")
         self.assertEqual(apply_sheet_product(values, "NAS100")["symbol"], "NAS100")
 
     def test_a_link_of_a_browser_with_several_accounts(self):
@@ -404,6 +414,67 @@ class NewUserSettingTests(WindowCase):
         self.assertIn("不用綁定", told.call_args.args[2])
         warned.assert_not_called()
 
+    def test_a_refused_write_is_not_called_unconfirmed(self):
+        self.w.store.data["sheet"]["spreadsheet_url"] = "x"
+        for error, refused in ((NothingWritten("沒有寫入任何數值"), True), (ValidationError("別的"), False)):
+            with patch.object(self.w, "_start") as start:
+                self.w._write_trade_parameter_values({"internal_balance": "43210"}, "場內餘額", busy=True)
+            seen = []
+            self.w.signals.sheet_validation.connect(seen.append)
+            with patch.object(self.w.reader, "read_field_values", side_effect=error), \
+                    self.assertRaises(ValidationError):
+                start.call_args.args[1]()
+            self.w.signals.sheet_validation.disconnect(seen.append)
+            self.assertEqual((self.w._nothing_written, bool(seen)), (refused, not refused))
+
+    def test_mt4_is_told_by_its_program_too(self):
+        title = "12345678 - ICMarkets-Demo02 - [EURUSD,H1]"
+        for version, mt4 in ((4, True), (5, False), (0, False)):
+            with patch.object(platform_launch, "program_name", return_value="terminal.exe"), \
+                    patch.object(platform_launch, "program_version", return_value=version):
+                self.assertEqual("這是 MT4" in platform_launch.not_the_desktop_program("MT5", 1, title), mt4)
+        self.assertGreaterEqual(platform_launch.program_version(sys.executable), 3)
+        self.assertEqual(platform_launch.program_name(os.getpid()), Path(sys.executable).name.lower())
+
+    def test_the_balance_is_written_with_another_product_in_the_sheet(self):
+        """A gold position closes after 白銀 was written in the sheet: no new
+        entry from it, but its result is still written."""
+        cells = {"A6": "-120.00", "C4": "多", "C6": "49,500.00", "D1": "標的", "D2": "白銀", "E4": "-5.8",
+                 "E6": "-6.50", "E8": "0.40", "F6": "9.10", "G6": "-9.6", "G8": "0.30", "H6": "6.0"}
+        rows = [[""] * 10 for _ in range(60)]
+        for place, text in cells.items():
+            rows[int(place[1:]) - 1][ord(place[0]) - 65] = text
+        sheet = self.w.store.data["sheet"]
+        sheet.update(mode="service_account", data_layout="cells",
+                     spreadsheet_url="https://docs.google.com/spreadsheets/d/x/edit#gid=1")
+        with patch.object(self.w.reader, "_fetch_rows", return_value=rows):
+            with self.assertRaisesRegex(ValidationError, "不認得"):
+                self.w.reader.read(sheet)
+            _row, balance, pnl = self.w._profile_sheet_cash(sheet)
+        self.assertEqual((balance, pnl), (Decimal("49500"), Decimal("-120")))
+
+    def test_a_saved_company_link_keeps_its_settings(self):
+        name, data = self.w.profiles.active_name, self.w.store.data
+        for link in ("https://docs.google.com/a/school.example/spreadsheets/d/madeup/edit#gid=5",
+                     "https://docs.google.com/spreadsheets/u/1/d/madeup/edit#gid=5"):
+            for pasted in ("", "https://docs.google.com/spreadsheets/d/madeup/edit?gid=5#gid=5"):
+                data = self.w.store.data
+                data["sheet"].update(spreadsheet_url=link, gid="5")
+                gui.set_ctrader_mode_for_profile(data, name, "gooey")
+                dialog = gui.SettingsDialog(self.w)
+                self.addCleanup(dialog.deleteLater)
+                if pasted:
+                    dialog.sheet_fields["spreadsheet_url"].setText(pasted)
+                dialog.save()
+                data = self.w.store.data
+                self.assertEqual(data["sheet"]["spreadsheet_url"], link)
+                self.assertEqual(gui.ctrader_mode_for_profile(data, name), "gooey")
+
+    def test_thousands_in_the_combined_stop_loss(self):
+        self.assertEqual(self.w._parse_expected_sl_combined("-1,234.5 / -1.2"), (Decimal("-1234.5"), Decimal("-1.2")))
+        with self.assertRaisesRegex(AutomationError, "不是逗號"):
+            self.w._parse_expected_sl_combined("-6,5 / -1.2")
+
     def test_without_a_sheet_link_no_unconfirmed_update_is_left(self):
         self.w.store.data["sheet"]["spreadsheet_url"] = ""
         with patch.object(self.w, "_start") as start:
@@ -436,6 +507,33 @@ class OneSideEntryWordsTests(unittest.TestCase):
         self.assertIn("看這筆有沒有成交", said)
         self.assertNotIn("再按一次", said)
         self.assertIn("再按一次", self.stopped(0))      # nothing was pressed: as before
+
+
+class AfterTheFillWordsTests(unittest.TestCase):
+    """The position is open: 「…再按一次」 may not be the last word."""
+    LOST = "cTrader 帳號欄位不唯一，無法安全辨識帳戶。"
+
+    def test_one_side_entry_whose_stop_loss_could_not_be_checked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            port = FakeBrokerPort()
+            flow = AutoEntryWorkflow(port, AutoEntryJournal(Path(folder) / "j.json"), lambda: None, lambda _m: None)
+            with patch.object(port, "verify_internal_protection", side_effect=AutomationError(self.LOST)), \
+                    self.assertRaises(AutomationError) as stopped:
+                flow.run_single(entry_instruction(), "internal", "cTrader", "P", "S")
+            self.assertEqual(flow.journal.entry(flow.last_key)["status"], "confirmed_internal")
+            self.assertEqual(len([e for e in port.events if e[0] == "submit"]), 1)
+        shown = summarize_interruption_reason(str(stopped.exception), next_step=True)
+        self.assertIn("已經成交（單號 T-internal）", shown)
+        self.assertNotIn("再按一次", shown)
+
+    def test_the_missing_side_that_was_sent_and_not_read(self):
+        for reason in (self.LOST, "MT5 訂單視窗沒有出現。"):
+            shown = summarize_interruption_reason(
+                f"單邊重進測試在場內階段中斷；不會再次送單。原因：{reason}", next_step=True)
+            self.assertIn("先到平台看這筆有沒有成交", shown)
+            self.assertNotIn("，再按一次", shown)
+        # Nothing was sent: the usual advice stays.
+        self.assertIn("再按一次", summarize_interruption_reason(self.LOST, next_step=True))
 
 
 class PhoneBrowserTests(unittest.TestCase):
