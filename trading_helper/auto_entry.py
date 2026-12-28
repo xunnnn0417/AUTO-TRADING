@@ -22,7 +22,7 @@ import time
 import uuid
 
 from .windows import AutomationError
-from .products import index_entry_block, index_product
+from .products import gold_code, index_entry_block, index_product
 from . import fill_progress
 from .recovery_policy import validate_terminal_rejection
 from .phase_timing_report import (
@@ -56,9 +56,7 @@ def _same_account_identity(current: DemoAccount, expected: DemoAccount) -> bool:
 def canonical_symbol(raw: str) -> str:
     s=str(raw).strip().upper()
     # Explicit XAUUSD/GOLD alias; retain other symbols exactly.
-    if s=="GOLD" or s=="XAUUSD" or (
-        s.startswith("XAUUSD") and s[6:7] in (".","+","-")
-    ):
+    if gold_code(s):
         return "XAUUSD"
     index=index_product(s)
     if index is not None:

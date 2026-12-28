@@ -82,6 +82,23 @@ class CTraderLotReadbackTests(unittest.TestCase):
             pos,"cTrader","SELL",Decimal("0.01"),self.demo,"GOLD"
         )
 
+    def read(self,*headers):
+        grid=Grid()
+        for head,text in zip(grid.heads,headers):head.text=text
+        self.port._ctrader_grid=lambda *args:grid
+        return self.port._ctrader_positions("cTrader","internal",self.demo)
+
+    def test_any_time_zone_cTrader_is_set_to(self):
+        names=("Symbol","Quantity","Direction","Entry price","SL","TP")
+        usual=self.read(*names,"Created (UTC+0)")
+        for zone in ("UTC+8","UTC-5","UTC+5:30","UTC"):
+            with self.subTest(zone=zone):
+                self.assertEqual(self.read(*names,f"Created ({zone})"),usual)
+
+    def test_a_chinese_cTrader_is_named(self):
+        with self.assertRaisesRegex(AutomationError,"English"):
+            self.read("交易品种","数量","方向","建仓价","止损","止盈","已创建 (UTC+8)")
+
     def test_no_quantity_parse_of_arbitrary_units(self):
         for raw in (
             "0.01 Lots USD", "0.01 EUR", "Lots 0.01",

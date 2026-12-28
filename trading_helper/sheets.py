@@ -19,7 +19,8 @@ from .products import (
 MISSING_SPREADSHEET_URL_MESSAGE = (
     "目前方案尚未填入 Google 試算表網址。\n"
     "請到「編輯」→「試算表設定」→「Google 試算表」貼上網址並儲存，"
-    "再按「重新讀取」。"
+    "再按「重新讀取」。\n"
+    "第一次設定：按裡面的「一步一步教我設定」，照著做就好。"
 )
 
 
@@ -105,6 +106,16 @@ def open_failure_text(exc: BaseException) -> str:
     where = "請到「編輯 → 試算表設定」"
     name = type(exc).__name__
     text = str(exc)
+    # gspread hides Google's words behind a bare PermissionError.
+    said = f"{text} {exc.__cause__ or ''}"
+    if re.search(r"has not been used in project|SERVICE_DISABLED|accessNotConfigured|API .{0,60}is disabled", said):
+        # It said 「沒有權限，請分享」 though the sheet was shared.
+        return (f"Google 試算表的功能（Google Sheets API）還沒打開。{where}按「一步一步教我設定」，"
+                "回到第 2 步按「啟用」，等 1～2 分鐘再按「重新讀取」。")
+    if "invalid_grant" in said:
+        if re.search(r"short-lived|iat|exp\b|timeframe", said):
+            return "這台電腦的時間不對，Google 不接受。請到 Windows 設定的「日期和時間」打開「自動設定時間」，再按「重新讀取」。"
+        return f"這把 Google 金鑰已經不能用（可能在 Google 那邊被刪掉或停用）。{where}按「一步一步教我設定」，重新下載一把金鑰。"
     if isinstance(exc, FileNotFoundError):
         return f"找不到 Google 金鑰檔。{where}重新選擇金鑰檔。"
     if isinstance(exc, OSError) and not hasattr(exc, "response"):
@@ -243,7 +254,7 @@ class SheetReader:
         rows = self._fetch_rows(config)
         self._last_read.rows = (self._rows_key(config), rows)
         if not rows:
-            raise ValidationError("工作表沒有資料。")
+            raise ValidationError("這個分頁是空的。請確認試算表網址指到有資料的分頁（網址結尾的 gid=數字）。")
         if config.get("data_layout", "row") == "cells":
             return self._read_cells(rows, config)
         if len(rows) < 2:

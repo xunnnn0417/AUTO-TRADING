@@ -38,11 +38,58 @@ UIA_FIELD_SETTLE_SECONDS = 3.0
 # cTrader main window: 「cTrader 5.10.22 …」, or 「Lark 考試 - cTrader 5.10.22」
 # when opened with a profile shortcut. The version number keeps dialogs
 # such as 「Modify order or position - cTrader」 out.
-CTRADER_MAIN_TITLE = (r"^(?:cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
-                      r"|.+?\s+-\s+cTrader\s+\d+(?:\.\d+)+)$")
+# A broker's own cTrader puts its name in front: 「IC Markets cTrader 5.12」
+# (GooeyTrade's has its own rule below).
+_CTRADER_BROKER = r"(?:(?!GooeyTrade\b|About\b|關於|关于|Welcome\b)[^\s:|-][^:|-]{0,30}\s)?"
+CTRADER_MAIN_TITLE = (rf"^(?:{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+(?:\s*[-|].*)?"
+                      rf"|.+?\s+-\s+{_CTRADER_BROKER}cTrader\s+\d+(?:\.\d+)+)$")
 GOOEY_MAIN_TITLE = (r"^(?:GooeyTrade(?:\s|$)"
                     r"|.+?\s+-\s+GooeyTrade(?:\s+cTrader)?\s+\d+(?:\.\d+)+$)")
 gdi32 = ctypes.windll.gdi32
+# 「12345678 - Broker-Live 3: Demo Account - Hedge - [XAUUSD,M5]」: the login
+# and the server (which may hold spaces) of an MT5 main window.
+_MT5_TITLE_ACCOUNT = re.compile(r"\b(\d{5,})\s*-\s*([^:\[]*?[^:\[\s])\s*(?=:|\[|\s-\s|$)")
+
+
+def mt5_title_account(title) -> tuple[str, str] | None:
+    found = _MT5_TITLE_ACCOUNT.search(str(title or ""))
+    return (found.group(1), found.group(2)) if found else None
+
+
+def mt5_title_code(title) -> str:
+    """The product code of an MT5 order window (「訂單: XAUUSD+, Gold …」) or
+    a chart (「XAUUSD+,M5」)."""
+    text = re.sub(r"^\s*(?:Order|訂單|订单)\s*[:：]\s*", "", str(title or ""), flags=re.IGNORECASE)
+    return re.split(r"[,，]", text, maxsplit=1)[0].strip()
+
+
+def windows_scale(handle, default: float = 1.0) -> float:
+    """Windows' display scaling where this window is (125 % = 1.25)."""
+    try:
+        dpi = int(user32.GetDpiForWindow(int(handle)))
+    except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
+        dpi = 0
+    return dpi / 96 if dpi > 0 else default
+
+
+def screen_photo(left: int, top: int, width: int, height: int):
+    """(left, top, picture) of that part of the screen, on any monitor.
+    pyautogui only photographs the main one: a platform on another monitor
+    was read from the wrong picture (another program's numbers even)."""
+    import pyautogui
+    main_width, main_height, x, y, all_width, all_height = (
+        user32.GetSystemMetrics(i) for i in (0, 1, 76, 77, 78, 79))
+    inside = left >= 0 and top >= 0 and left + width <= main_width and top + height <= main_height
+    if inside or (all_width, all_height) == (main_width, main_height):
+        left, top = max(0, left), max(0, top)
+        return left, top, pyautogui.screenshot(region=(left, top, width, height))
+    from PIL import ImageGrab
+    left = max(x, min(left, x + all_width - width))
+    top = max(y, min(top, y + all_height - height))
+    return left, top, ImageGrab.grab(
+        bbox=(left, top, left + width, top + height), all_screens=True).convert("RGB")
+
+
 SW_RESTORE = 9
 SW_MAXIMIZE = 3
 GA_ROOT = 2
@@ -1828,6 +1875,18 @@ class WindowController:
                     "MT5 有一個別的商品的訂單視窗關不掉，已停止，沒有下單；請先手動關掉它再試。")
             time.sleep(0.05)
 
+    def close_left_dialog(self, handle: int, timeout: float = 1.5) -> bool:
+        """Close a finished order's window that MT5 left open, like its X.
+        Never raises: the order it belongs to is already filled. MT5 ignores
+        the X while it still works on the order, so it is asked again."""
+        deadline = time.monotonic() + timeout
+        while user32.IsWindow(handle) and user32.IsWindowVisible(handle):
+            if time.monotonic() >= deadline:
+                return False
+            user32.PostMessageW(handle, 0x0010, 0, 0)      # WM_CLOSE
+            time.sleep(0.1)
+        return True
+
     CTRADER_SYMBOL_BUTTON = "SymbolSelectorControlButton_AId"
     CTRADER_SYMBOL_SEARCH = "SymbolSelectorTextBox_AId"
     CTRADER_SYMBOL_RESULT = "LightSymbolName_AId"
@@ -2403,9 +2462,8 @@ class WindowController:
         x, y = self.screen_point(focused, point)
         self._wait_point_clear(focused, x, y)
         self.emergency.guard()
-        image = pyautogui.screenshot(
-            region=(max(0, x - 7), max(0, y - 7), 15, 15)
-        ).convert("L")
+        _, _, image = screen_photo(x - 7, y - 7, 15, 15)
+        image = image.convert("L")
         bright_pixels = sum(pixel >= 150 for pixel in image.getdata())
         if bright_pixels >= 5:
             return False
@@ -2858,7 +2916,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -2866,9 +2923,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, target_x - width // 2)
-        top = max(0, target_y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        left, top, image = screen_photo(target_x - width // 2, target_y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -2961,7 +3016,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -2969,9 +3023,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, x - width // 2)
-        top = max(0, y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -3020,7 +3072,6 @@ class WindowController:
         try:
             import cv2
             import numpy as np
-            import pyautogui
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise AutomationError(
@@ -3028,9 +3079,7 @@ class WindowController:
             ) from exc
 
         self.emergency.guard()
-        left = max(0, x - width // 2)
-        top = max(0, y - height // 2)
-        image = pyautogui.screenshot(region=(left, top, width, height))
+        _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)
         frame = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         frame = cv2.resize(frame, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

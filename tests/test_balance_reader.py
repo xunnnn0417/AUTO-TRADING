@@ -230,6 +230,8 @@ class AfterCloseTests(ApplyBalanceTests):
              patch.object(gui.threading, "Thread", Now), \
              patch.object(gui.time, "sleep"), \
              patch.object(self.w, "switch_profile", side_effect=AssertionError("switched")), \
+             patch("trading_helper.demo_broker_port.DemoUiBrokerPort.snapshot_positions",
+                   side_effect=RuntimeError("no platform in tests")), \
              patch.object(self.w, "_after_close_notice") as notice:
             self.w._live_pnl_closed({"ticket": 1, "outcome": "tp", "profile": "開單方案"})
         return reader, notice

@@ -9,6 +9,8 @@ ACCOUNT_DETAILS_ID = 'CTraderAccountDetailsTextBlock_AId'
 SYMBOL_DESCRIPTION_ID = (
     'Apps_TradeApp_SymbolQuickInfo_SymbolQuickInfoTemplates__TextBlock_Description_AId'
 )
+# What the order panel's quantity is counted in: 「Lots」 (or Units, Ounces …).
+QUANTITY_UNIT_ID = 'Orders_Controls_OrderQuantityView__TextBlock_OrderQuantityView_AId'
 PLACE_ORDER_ID = 'Orders_Create_MarketOrderPlaceButtonControl__Button_NewOrdersWindowPlaceOrder_AId'
 # cTrader 5.12.11 (2026-12-21) renamed the real Place order Button. Each
 # accepted Button id with its exact two native parents (read-only UIA on

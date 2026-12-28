@@ -54,7 +54,7 @@ class CodesAndLineTests(unittest.TestCase):
         self.assertEqual(self.port("JP225").ctrader_symbol_codes("cTrader", "internal", "JPN225"),
                          ["JP225", "JPN225", "NIKKEI225", "NI225"])
         self.assertEqual(self.port().ctrader_symbol_codes("cTrader", "internal", "XAUUSD"),
-                         ["XAUUSD"])
+                         ["XAUUSD", "GOLD"])
 
     def test_result_line(self):
         platforms = {"internal": "cTrader", "external": "MT5"}

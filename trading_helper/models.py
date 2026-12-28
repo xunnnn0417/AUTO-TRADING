@@ -26,7 +26,9 @@ def _decimal(
     try:
         number = Decimal(str(value).replace(",", "").strip())
     except (InvalidOperation, AttributeError):
-        raise ValidationError(f"{label} 必須是數字。") from None
+        shown = str(value if value is not None else "").strip()
+        now = f"（現在是「{shown[:20]}」）" if shown else "（現在是空的）"
+        raise ValidationError(f"{label} 必須是數字{now}。") from None
     if absolute:
         number = abs(number)
     if (number < 0 and not allow_negative) or (number == 0 and not allow_zero):

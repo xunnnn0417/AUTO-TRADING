@@ -103,7 +103,7 @@ def match_controls(platform, requested, controls):
                     matched = (control.kind == 'Button' and re.fullmatch(r'Yes|是|確定|确定', name, re.I)
                                and re.search(r'Close selected positions|Close all positions|關閉.*持倉|关闭.*持仓', context, re.I))
             else:
-                expression = r'批量操作|Bulk (?:Operations|Actions)' if field == 'actions' else r'所有持倉平倉|所有持仓平仓|Close all positions'
+                expression = r'批量操作|(?:Bulk|Group) (?:Operations|Actions)' if field == 'actions' else r'所有持倉平倉|所有持仓平仓|Close all positions'
                 matched = control.kind == 'MenuItem' and re.fullmatch(expression, name, re.I)
             if matched:
                 matches.append(control)
@@ -302,6 +302,11 @@ def find_mt5_menu_item(main, key, pid_for_window, timeout=1.5):
         time.sleep(0.15)
 
 
+NO_BULK_MENU = ('右鍵選單裡找不到唯一的「批量操作」，沒有點擊。'
+                '請在 MT5 按 Ctrl+O，到「交易」分頁勾選「一鍵交易」（One Click Trading）'
+                '並同意條款，再試一次。')
+
+
 def hover_mt5_bulk_actions(main, pid_for_window, click_at):
     """Open the 「批量操作」 submenu so 「所有持倉平倉」 becomes visible.
 
@@ -311,7 +316,7 @@ def hover_mt5_bulk_actions(main, pid_for_window, click_at):
     """
     rect = find_mt5_menu_item(main, KEY_PREFIX + 'actions', pid_for_window)
     if rect is None:
-        raise AutomationError('右鍵選單裡找不到唯一的「批量操作」，沒有點擊。')
+        raise AutomationError(NO_BULK_MENU)
     left, top, right, bottom = rect
     # The first Expand right after the menu appears is sometimes ignored by
     # MT5 (the submenu only opened on the second try). Confirm the submenu

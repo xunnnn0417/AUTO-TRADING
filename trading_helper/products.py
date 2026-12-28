@@ -21,6 +21,8 @@ Index specs are looked up in advance, never typed by the user:
 """
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
@@ -136,6 +138,29 @@ def index_product(symbol) -> IndexProduct | None:
             if name == alias or any(name.startswith(alias + s) for s in _SUFFIXES):
                 return product
     return None
+
+
+# What brokers add to gold's code: XAUUSD+, XAUUSD.r, XAUUSDm, GOLD#. Not c
+# (cent accounts), not months or "fut" (futures).
+_GOLD_LETTERS = r"(?:M|I|R|S|X|Z|B|T|P|E|A|PRO|ECN|RAW|STD|VIP|SPOT|CASH)"
+_GOLD_CODE = re.compile(
+    r"XAUUSD(?![A-Z]).*"
+    rf"|(?:XAU/?USD|GOLD)(?:[.+#!_-]?{_GOLD_LETTERS})?[.+#!_-]?")
+_GOLD_NAME = re.compile(
+    r"(?:spot )?(?:gold|xau)(?: spot)?(?: ?(?:vs\.?|/|-)? ?(?:the )?(?:us ?dollars?|u\.s\. dollar|usd))?(?: spot)?")
+
+
+def gold_code(text) -> bool:
+    """A platform's code for gold in dollars, broker suffixes included.
+    XAUEUR, GOLDSILVER, GOLD_Z6 are not. The money per point is still
+    checked on the platform before anything is typed."""
+    return bool(_GOLD_CODE.fullmatch(str(text or "").strip().upper()))
+
+
+def gold_name(text) -> bool:
+    """A cTrader broker's full name that says gold in dollars and nothing
+    else: 「Gold vs US Dollar」, 「Gold Spot」, 「XAU/USD」."""
+    return bool(_GOLD_NAME.fullmatch(" ".join(str(text or "").casefold().split())))
 
 
 def index_name_matches(product: IndexProduct, text) -> bool:

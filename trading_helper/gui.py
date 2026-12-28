@@ -154,6 +154,8 @@ from .window_chrome import (
 )
 from .windows import (
     CTRADER_MAIN_TITLE,
+    mt5_title_account,
+    windows_scale,
     AutomationError,
     EmergencyController,
     EmergencyStopped,
@@ -1333,6 +1335,50 @@ def capture_over_wrong_program(app, platform: str, active) -> str:
     return ""
 
 
+# MT5 fields a user may point at when the search does not find them. Nothing
+# that sends or changes an order: those keys must be recognised (red Sell,
+# blue Buy, native controls), at the search and again before every click.
+MANUAL_FIELD_HINTS = {
+    "new_order_button": "把游標停在 MT5 上面工具列的「新訂單」上（不會點擊）；按 ESC 或右鍵取消",
+    "trade_tab": "把游標停在 MT5 最下面那排的「交易」上（不會點擊）；按 ESC 或右鍵取消",
+    "bid_price_left": "把游標停在新訂單視窗左邊的大報價數字正中間（不會點擊）；按 ESC 或右鍵取消",
+    "ask_price_right": "把游標停在新訂單視窗右邊的大報價數字正中間（不會點擊）；按 ESC 或右鍵取消",
+}
+_MT5_NAMES = ("MT5", "BYBIT MT5", "原版MT5")
+
+
+def manual_field_problem(key, active, x, y, kind, points, read_price) -> str:
+    """Why the place pointed at cannot be this MT5 field ("" = fine). A wrong
+    one is clicked at the next entry: a 平倉 ✕, or the chart's own Sell/Buy."""
+    title = str(active.title or "")
+    order_window = bool(re.search(r"\border\b|新訂單|訂單|订单|下單", title, re.I))
+    if key in ("bid_price_left", "ask_price_right"):
+        if not order_window:
+            return "游標不在 MT5 的「新訂單」視窗上。請先打開新訂單視窗，類型選「市場執行」。"
+        other = points.get("ask_price_right" if key == "bid_price_left" else "bid_price_left")
+        if (isinstance(other, dict) and other.get("x_px") is not None
+                and other.get("window_width") == active.width):
+            left = x - active.left < int(other["x_px"])
+            if left != (key == "bid_price_left"):
+                return "左右弄反了：Bid 是左邊的數字，Ask 是右邊的數字。"
+        try:
+            read_price()
+        except EmergencyStopped:
+            raise
+        except Exception:
+            return "這個位置讀不到報價數字。請把游標停在大數字的正中間，數字不要被擋住。"
+        return ""
+    if order_window:
+        return "游標停在新訂單視窗上；這一欄在 MT5 的主視窗。"
+    if key == "trade_tab":
+        low = active.bottom - y <= 75 * windows_scale(active.handle) and x < (active.left + active.right) / 2
+        if not low or kind in ("List", "ListItem", "DataItem", "DataGrid", "Table"):
+            return "游標不在 MT5 最下面那排分頁上。請停在那排左邊的「交易」兩個字上（沒有那排就按 Ctrl+T）。"
+    elif kind not in ("Button", "SplitButton", "MenuItem") or y - active.top > active.height * .3:
+        return "游標不在 MT5 上面工具列的按鈕上。請停在「新訂單」按鈕正中間。"
+    return ""
+
+
 BULK_CAPTURE_HINTS = {
     # (is cTrader, field suffix) -> what to hover during the countdown.
     # The countdown shows only the text before the first "；".
@@ -1363,20 +1409,31 @@ def _bound_broker_main(app, platform: str, role: str, *, display_only=False) -> 
     """Use the saved role/account for read-only calibration and inspection."""
     profile = app.store.data["platforms"][platform]
     pattern = profile.get("window_title", {}).get(role, "")
+    # Bindings are saved per 方案; a new or different 方案 starts unbound.
+    side = "場內" if role == "internal" else "場外"
+    name = getattr(getattr(app, "profiles", None), "active_name", "")
+    scope = f"目前方案「{name}」" if name else "目前方案"
+    not_bound = AutomationError(
+        f"{scope}的{side}還沒綁定 {platform} 視窗。"
+        f"請先打開 {platform}，在「編輯」頁按「綁定{side}視窗」，再回來校準。"
+    )
     if not str(pattern or "").strip():
-        # Bindings are saved per 方案; a new or different 方案 starts unbound.
-        side = "場內" if role == "internal" else "場外"
-        name = getattr(getattr(app, "profiles", None), "active_name", "")
-        scope = f"目前方案「{name}」" if name else "目前方案"
-        raise AutomationError(
-            f"{scope}的{side}還沒綁定 {platform} 視窗。"
-            f"請先在「編輯」頁按「綁定{side}視窗」，再回來校準。"
-        )
+        raise not_bound
     if isinstance(app.windows, WindowController):
         account = profile.get("account_number", {}).get(role, "")
         options = {"expected_account": account} if account else {}
         locate = app.windows.find_broker_main_for_display if display_only else app.windows.find_broker_main
-        return locate(pattern, platform=platform, **options)
+        try:
+            return locate(pattern, platform=platform, **options)
+        except EmergencyStopped:
+            raise
+        except AutomationError:
+            # A 方案 that was never bound holds only the platform's name: it
+            # said 「找不到綁定的平台視窗」.
+            bound = getattr(app, "_window_role_is_bound", None)
+            if callable(bound) and bound(platform, role) is False:
+                raise not_bound from None
+            raise
     return app.windows.find(pattern)
 
 
@@ -4602,10 +4659,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             main = self.windows.find_broker_main_for_display(pattern, platform="MT5", **options)
                         else:
                             main = self.windows.find(pattern)
-                        found = re.search(r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)", str(main.title or ""))
+                        found = mt5_title_account(main.title)
                         if not found:
                             continue
-                        account = DemoAccount("MT5", found.group(1), found.group(2).strip(), None, True)
+                        account = DemoAccount("MT5", *found, None, True)
                         self._live_resolved[key] = (terminal_path_for_window(main), account, int(main.handle))
                     except Exception:
                         pass  # not open / not readable: that 方案 just takes no part
@@ -6381,11 +6438,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return read_ctrader_balance(main)
         from .demo_broker_port import DemoAccount
         from .mt5_native_readonly import terminal_path_for_window
-        match = re.search(r"\b(\d{5,})\s*-\s*([^\s:]+)(?::|\s|$)", str(main.title or ""), re.IGNORECASE)
+        match = mt5_title_account(main.title)
         expected = config["platforms"]["MT5"].get("account_number", {}).get("internal", "")
-        if not match or (expected and match.group(1) != str(expected)):
+        if not match or (expected and match[0] != str(expected)):
             raise AutomationError("MT5 場內視窗的帳號和綁定的不一樣，沒有讀取餘額。")
-        account = DemoAccount("MT5", match.group(1), match.group(2).strip(), None, True)
+        account = DemoAccount("MT5", *match, None, True)
         return read_mt5_balance(account, terminal_path=terminal_path_for_window(main))
 
     def _after_close_background_task(self, name, config, platform, other_line, card=None, audit_context=None) -> None:
@@ -9032,7 +9089,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             )
             return
         if self.instruction is None:
-            QMessageBox.warning(self, "填入前檢查", "請先讀取 Google 試算表。")
+            QMessageBox.warning(self, "填入前檢查", "請先讀取 Google 試算表（按「重新讀取」）。")
             return
         if self._random_tpsl_unconfirmed():
             self._ask_random_tpsl_range()
@@ -12653,7 +12710,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return False                  # _start says these two in its own way
         message = ("正在讀取試算表，請等待本次讀取完成後再操作。"
                    if getattr(self, "_sheet_read_pending", False)
-                   else "請先讀取 Google 試算表。" if self.instruction is None else "")
+                   else "請先讀取 Google 試算表（按「重新讀取」）。" if self.instruction is None else "")
         if message:
             QMessageBox.warning(self, "同步前檢查", message)
         return bool(message)
@@ -13785,7 +13842,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def open_sheet_url(self) -> None:
         url = str(self.store.data["sheet"].get("spreadsheet_url", "")).strip()
         if not url:
-            QMessageBox.warning(self, "表格網址", "目前方案沒有設定試算表網址。")
+            QMessageBox.warning(self, "表格網址", "目前方案沒有設定試算表網址。請到「編輯 → 試算表設定」貼上網址並儲存。")
             return
         webbrowser.open(url)
         self.log("已開啟表格網址。")
@@ -14495,6 +14552,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <h2>快速開始</h2>
             <ol>
               <li>選擇方案與場內／場外平台，先<a href="action:settings">設定試算表</a>。</li>
+              <li>MT5／cTrader 是剛裝好的，先照<a href="#fresh_platform">這幾個設定</a>改一次。</li>
               <li><a href="action:bind_internal">綁定場內</a>、<a href="action:bind_external">綁定場外</a>視窗；將交易平台視窗最大化。</li>
               <li>從左到右依序<a href="action:calibrate_ctrader">校準 cTrader</a>、
               <a href="action:calibrate_mt5">校準 MT5</a> 或
@@ -14502,6 +14560,24 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
               MT5 第二階段請先自行開啟新訂單視窗。</li>
               <li>按「重新讀取」核對方向、手數及止盈止損，再按「填入場內／場外／兩邊」。</li>
             </ol>
+            <h2><a name="fresh_platform"></a>剛裝好的平台，先改這幾個設定</h2>
+            <p><b>MT5</b></p>
+            <ol>
+              <li>按 Ctrl+O，到「交易」分頁勾選<b>一鍵交易</b>（One Click Trading）並同意條款；
+              沒開的話，「全部平倉」要用的選單不會出現。</li>
+              <li>打開要交易的商品圖表，按 Ctrl+T 叫出下方工具箱，停在「交易」分頁。</li>
+              <li>校準第二階段前先打開新訂單視窗，類型選<b>市場執行</b>。</li>
+            </ol>
+            <p><b>cTrader</b></p>
+            <ol>
+              <li>左下角 Settings → Application → General，Language 選 <b>English</b>；
+              小幫手認的是英文欄名。</li>
+              <li>同一個 Application 裡的 Assets，交易單位選 <b>Lots</b>。</li>
+              <li>在 Positions 清單的任一個欄名上按右鍵，勾選 Symbol、Quantity、Direction、
+              Entry price、SL、TP、Created。</li>
+              <li>Quick Trade 裡的「Close all positions without warning」不要勾。</li>
+            </ol>
+            <p>兩個平台都先最大化再校準；之後改了螢幕縮放或換螢幕，要重新校準。</p>
             <h2 id="open_platforms">開啟平台：每個帳號一個 cTrader 捷徑</h2>
             <ol>
               <li>在 cTrader 的「設定」裡，把啟動模式改成<b>多個設定檔（Multiple profiles）</b>。</li>
@@ -15602,6 +15678,7 @@ class CalibrationDialog(ThemedDialog):
         self._stage_dots: list[QLabel] = []
         self._field_capture_buttons: dict[str, QPushButton] = {}
         self._field_capture_dots: dict[str, QLabel] = {}
+        self._searched_keys: set[str] = set()       # looked for since this window opened
         self._capture_buttons: list[QPushButton] = []
         self._capture_running = False
         keys_all = tuple(key for key, _ in CALIBRATION_TARGETS[platform])
@@ -15748,7 +15825,7 @@ class CalibrationDialog(ThemedDialog):
                     self._field_capture_buttons[key] = capture
                     self._field_capture_dots[key] = missing_dot
                 else:
-                    card_layout.addWidget(radio)
+                    card_layout.addWidget(self._field_row(page, key, radio))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 0:
                 card_layout.addWidget(QLabel("請顯示 MT5 主視窗。"))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 1:
@@ -15823,6 +15900,12 @@ class CalibrationDialog(ThemedDialog):
             self._stage_dots.append(dot)
         self._refresh_stage_progress()
         self._calibration_tabs.currentChanged.connect(self._select_stage_radio)
+        saved_points = self._saved_points()
+        for idx, stage_keys in enumerate(self._stage_keys):
+            # Open at the first page with something missing (④ missing opened ①).
+            if stage_keys != bulk_keys and completion(saved_points, stage_keys)[0] < len(stage_keys):
+                self._first_open_stage = idx
+                break
         content_layout.addWidget(self._calibration_tabs)
         # Detailed calibration precautions live in Help and tooltips.
         # The top instruction is the only permanent explanatory sentence.
@@ -15890,6 +15973,7 @@ class CalibrationDialog(ThemedDialog):
         self._refresh_position_close_badge()
         self._refresh_field_capture_badges()
         self._refresh_clear_calibration_button()
+        self._calibration_tabs.setCurrentIndex(getattr(self, "_first_open_stage", 0))
         self._calibration_escape = QShortcut(QKeySequence("Esc"), self)
         self._calibration_escape.setContext(Qt.ApplicationShortcut)
         self._calibration_escape.activated.connect(self.cancel_calibration_operation)
@@ -15899,6 +15983,40 @@ class CalibrationDialog(ThemedDialog):
             )
         )
         QTimer.singleShot(0, self, self._fit_calibration_dialog_to_current_stage)
+
+    def _saved_points(self) -> dict:
+        data = getattr(getattr(self.app, "store", None), "data", {}) or {}
+        return data.get("platforms", {}).get(self.platform, {}).get("points", {}) or {}
+
+    def _label(self, key: str) -> str:
+        """The field's name on this page, not its key (「lot_input」)."""
+        return dict(CALIBRATION_TARGETS.get(self.platform, ())).get(key, key)
+
+    def _field_row(self, page: QWidget, key: str, radio: QRadioButton) -> QWidget:
+        """A field, a red dot while it is not saved, and for the ones that may
+        be pointed at 「手動擷取」 once the search did not find it."""
+        row = QWidget(page)
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 2, 0)
+        line.setSpacing(8)
+        line.addWidget(radio, 1)
+        if self.platform in _MT5_NAMES and key in MANUAL_FIELD_HINTS:
+            capture = QPushButton("手動擷取", row)
+            capture.setObjectName(f"captureCalibration_{key}")
+            capture.setToolTip("自動尋找找不到時使用：倒數期間把游標停在這個欄位上；只記位置，不會點擊")
+            capture.clicked.connect(lambda: (radio.setChecked(True), self.capture()))
+            capture.hide()
+            self._capture_buttons.append(capture)
+            self._field_capture_buttons[key] = capture
+            line.addWidget(capture)
+        dot = QLabel(row)
+        dot.setObjectName(f"calibrationMissingDot_{key}")
+        dot.setFixedSize(6, 6)
+        dot.setStyleSheet("background-color:#fa5362;border-radius:3px;")
+        dot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._field_capture_dots[key] = dot
+        line.addWidget(dot)
+        return row
 
     def _fit_calibration_dialog_to_current_stage(self) -> None:
         index = self._calibration_tabs.currentIndex()
@@ -16027,7 +16145,16 @@ class CalibrationDialog(ThemedDialog):
             dot.setVisible(show_dots and not saved)
             # A saved field hides its capture/search button until cleared.
             button = self._field_capture_buttons.get(key)
-            if button is not None:
+            if button is not None and self.platform in _MT5_NAMES and key in MANUAL_FIELD_HINTS:
+                # Search first; by hand only for what it did not find.
+                stage = next((keys for keys in self._stage_keys if key in keys), ())
+                partly = any(points.get(other) for other in stage)
+                shown = not saved and (partly or key in self._searched_keys)
+                if button.isHidden() == shown:
+                    button.setVisible(shown)
+                    # Taller rows: the status line lay over 「自動尋找欄位」.
+                    QTimer.singleShot(0, self, self._fit_calibration_dialog_to_current_stage)
+            elif button is not None:
                 button.setVisible(not saved)
                 if key in bulk_order[1:]:
                     # The 2nd 全關 field is reached through the 1st (MT5 submenu
@@ -16661,8 +16788,13 @@ class CalibrationDialog(ThemedDialog):
                 "自動尋找欄位", f"找不到「{labels}」。" + (f"\n{detail}" if detail else ""))
             return
         self.result.setText(
-            f"掃描完成：{len(report.candidates)}/{len(report.targets)} 個單一候選，均未套用或儲存"
+            f"找到 {len(report.candidates)}/{len(report.targets)} 個欄位，還沒儲存"
         )
+        self._searched_keys.update(
+            key for key, _label in report.targets if key not in report.candidates)
+        self._refresh_field_capture_badges()
+        by_hand = [label for key, label in report.targets if key not in report.candidates
+                   and self.platform in _MT5_NAMES and key in MANUAL_FIELD_HINTS]
         details = ThemedDialog(self)
         details.setWindowTitle(f"{self.platform}｜校準結果：預覽後人工確認儲存")
         details.resize(760, 580)
@@ -16671,6 +16803,12 @@ class CalibrationDialog(ThemedDialog):
             "先一次預覽全部黃色框，再選擇全選並儲存或關閉不儲存。"
         )
         panel.addWidget(heading)
+        if by_hand:
+            hint = QLabel("照下面做完還是找不到：關掉這個視窗，按那一欄右邊的「手動擷取」（"
+                          + "、".join(by_hand) + "）。")
+            hint.setObjectName("calibrationByHandHint")
+            hint.setWordWrap(True)
+            panel.addWidget(hint)
         output = QPlainTextEdit(details)
         output.setReadOnly(True)
         output.setPlainText(report.as_text())
@@ -16786,7 +16924,7 @@ class CalibrationDialog(ThemedDialog):
                 latest = fresh.candidates.get(key)
                 if latest is None or prior is None or latest.rect != prior.rect:
                     raise CalibrationConfirmationError(
-                        f"{key} 的欄位已移動或辨識變更，請重新掃描並預覽"
+                        f"「{self._label(key)}」的位置變了，請重新尋找並預覽"
                     )
             visible = self.app.windows.list_windows()
             if all(is_bulk_close_key(key) for key in stage):
@@ -16801,10 +16939,11 @@ class CalibrationDialog(ThemedDialog):
             state["status"].setText(
                 f"已儲存本次掃描的 {len(points)} 個欄位。"
             )
-            self.result.setText(f"已儲存 {len(points)} 個人工確認的校準位置")
+            still = sum(1 for key in stage if not self._saved_points().get(key))
+            self.result.setText(f"已儲存 {len(points)} 個位置" + (f"；還差 {still} 個，旁邊有紅點" if still else ""))
             self.app.log(
                 f"已人工確認並儲存 {self.platform} {len(points)} 個校準項目："
-                + ", ".join(points)
+                + "、".join(map(self._label, points))
             )
             # Finish only the nested result; keep the calibration page open.
             details.accept()
@@ -17060,6 +17199,9 @@ class CalibrationDialog(ThemedDialog):
             focus_role = None  # no platform selector (e.g. a bare preview parent)
         guided_close_capture = key == "position_close_button" or bool(bulk_role)
         hint = BULK_CAPTURE_HINTS.get((self.platform == "cTrader", key.rsplit("_", 1)[-1])) if bulk_role else None
+        by_hand = self.platform in _MT5_NAMES and key in MANUAL_FIELD_HINTS
+        if by_hand:
+            hint = MANUAL_FIELD_HINTS[key]
         hint = hint or (
             "正在擷取平倉按鈕；移到目標後等待倒數，按 ESC 或右鍵取消"
             if key == "position_close_button" else
@@ -17075,7 +17217,7 @@ class CalibrationDialog(ThemedDialog):
         def task() -> None:
             try:
                 from .mouse_guard import PhysicalMouseGuard
-                countdown = (5, 4, 3, 2, 1) if guided_close_capture else (3, 2, 1)
+                countdown = (5, 4, 3, 2, 1) if guided_close_capture or by_hand else (3, 2, 1)
                 with PhysicalMouseGuard(abort, suppress_physical_mouse=False):
                     bulk_main = None
                     if (not bulk_role and focus_role
@@ -17113,7 +17255,7 @@ class CalibrationDialog(ThemedDialog):
                         if abort.event.wait(1):
                             self.capture_finished.emit({"cancelled": True})
                             return
-                        self.app.log(f"正在校準 {self.platform}「{key}」：{count}")
+                        self.app.log(f"正在校準 {self.platform}「{self._label(key)}」：{count}")
                     if abort.event.is_set():
                         self.capture_finished.emit({"cancelled": True})
                         return
@@ -17149,6 +17291,18 @@ class CalibrationDialog(ThemedDialog):
                         detected_rect = snapshot.rectangle
                     except Exception:
                         detected_rect = None
+                    if by_hand:
+                        scale = windows_scale(active.handle) / 1.25
+                        if key in ("bid_price_left", "ask_price_right"):
+                            detected_rect = None        # the picture around it, not the number
+                            if scale > 1:               # bigger numbers than the usual 150 px
+                                point["bounds_width"] = round(150 * scale)
+                                point["bounds_height"] = round(40 * scale)
+                        problem = manual_field_problem(
+                            key, active, x, y, snapshot.control_type if snapshot is not None else "",
+                            self._saved_points(), lambda: self.app.windows.read_number(active, point))
+                        if problem:
+                            raise AutomationError(problem)
                     if bulk_main is not None:
                         from .calibration_scan import Control
                         from .bulk_close_calibration import match_controls
@@ -17194,7 +17348,7 @@ class CalibrationDialog(ThemedDialog):
                     self.app.store.save()
                     self.app.automation.config = self.app.store.data
                     self.app.log(
-                        f"已儲存 {self.platform}「{key}」的相對位置："
+                        f"已儲存 {self.platform}「{self._label(key)}」的相對位置："
                         f"({point['x']:.3f}, {point['y']:.3f})，"
                         f"精確像素 ({point['x_px']}, {point['y_px']})，"
                         f"螢幕座標 ({x}, {y})。"
@@ -17205,7 +17359,7 @@ class CalibrationDialog(ThemedDialog):
                         sync_target = "MT5 與所有方案"
                     else:
                         sync_target = f"{self.platform} 與所有方案"
-                    self.app.log(f"已同步「{key}」到 {sync_target}。")
+                    self.app.log(f"已同步「{self._label(key)}」到 {sync_target}。")
                     self.capture_finished.emit({
                         "key": key,
                         "preview_rect": preview_rect,
@@ -17708,7 +17862,7 @@ class CalibrationDialog(ThemedDialog):
                 f"{result['error']}\n\n原本的校準位置沒有變更。",
             )
             return
-        self.result.setText(f"已儲存：{key}" if key else "擷取失敗。")
+        self.result.setText(f"已儲存：{self._label(key)}" if key else "擷取失敗。")
         if key and preview_rect:
             self._show_manual_capture_preview(
                 tuple(preview_rect), preview_source, point=preview_point
@@ -18208,7 +18362,7 @@ class RestCloseSettingsDialog(ThemedDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         # Styled fonts are only known once shown: grow so the 方案 list is never cut.
-        self.resize(self.width(), max(self.height(), self.sizeHint().height()))
+        self.fit_screen(max(self.height(), self.sizeHint().height()), scroll_rows=True)
 
     def _data(self) -> dict:
         return getattr(getattr(self.app, "store", None), "data", None) or {}
@@ -18848,6 +19002,10 @@ class SettingsDialog(ThemedDialog):
         self._update_credential_email()
         self._setup_sheet_tab_badge()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.fit_screen(self.height())      # 「儲存」 stays on a low screen
+
     def _sheet_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -19037,6 +19195,8 @@ class SettingsDialog(ThemedDialog):
             if "/spreadsheets/d/e/" in pasted or "/pubhtml" in pasted
             else f"網址指定工作表（GID {gid}）" if gid
             # It said 「使用第一個工作表」; no tab is picked for the user.
+            else "這不是 Google 試算表的網址。請開啟試算表，從瀏覽器網址列複製（docs.google.com/spreadsheets/ 開頭）"
+            if pasted and "/spreadsheets/" not in pasted
             else "網址沒有指定分頁。請點到要用的分頁，從瀏覽器網址列複製網址（結尾有 gid=數字）"
         )
 

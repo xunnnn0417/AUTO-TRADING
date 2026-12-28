@@ -65,9 +65,39 @@ class Control:
     ancestors: tuple[str, ...] = ()
 
 ORDER_KEYS_NOT_SEEN = (
-    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；MT5 下單視窗左邊要選「市場執行」，"
-    "兩個鍵要看得到而且不是灰色，再尋找一次"
+    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；請先打開 MT5 的新訂單視窗，"
+    "類型選「市場執行」，兩個鍵要看得到而且不是灰色，再尋找一次"
 )
+
+# What to do on the platform when a field was not found: the search's own
+# reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
+_CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
+_CT_LIST = "下面要停在「Positions」、至少有一筆持倉，欄名要看得到（在欄名上按右鍵可以勾）："
+_CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
+_MT5_ORDER = "先打開 MT5 的「新訂單」視窗，類型選「市場執行」"
+_MT5_LIST = "MT5 最下面停在「交易」分頁，至少有一筆持倉"
+_MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
+HOW_TO_SHOW = {
+    True: {
+        "account_number": "把 cTrader 視窗最大化，右上角的帳號號碼要看得到",
+        **dict.fromkeys(("lot_input", "sl_checkbox", "sl_input", "tp_checkbox", "tp_input",
+                         "buy_button", "sell_button"), _CT_PANEL),
+        "order_submit_button": _CT_PANEL + "，最下面的「Place order」要看得到",
+        "positions_entry_price": _CT_LIST + "Entry price",
+        "position_order_lot": _CT_LIST + "Quantity",
+        "position_order_row": _CT_LIST + "TP",
+        **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _CT_MODIFY),
+    },
+    False: {
+        **dict.fromkeys(("lot_input", "sl_input", "tp_input"), _MT5_ORDER),
+        **dict.fromkeys(("bid_price_left", "ask_price_right"), _MT5_ORDER + "，兩個大的報價數字要看得到"),
+        **dict.fromkeys(("order_submit_buy", "order_submit_sell"), ORDER_KEYS_NOT_SEEN),
+        **dict.fromkeys(("positions_entry_price", "position_order_lot", "position_order_row"), _MT5_LIST),
+        **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _MT5_MODIFY),
+    },
+}
+_FOR_REPAIR = re.compile(r"UIA|AutomationId|候選|人工|手動校準|OCR|不能|唯一")
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -84,8 +114,35 @@ class ScanReport:
     reasons: dict[str, str] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
 
+    def how_to(self, key: str) -> str:
+        """What the user can do about a field that was not found."""
+        reason = self.reasons.get(key, "")
+        if reason and not _FOR_REPAIR.search(reason):
+            return reason
+        return HOW_TO_SHOW[self.platform == "cTrader"].get(key, "") or reason or "請讓這個欄位出現在畫面上，再尋找一次"
+
+    def plain_text(self) -> str:
+        """Found / not found in the user's words, before the details."""
+        found = [label for key, label in self.targets if key in self.candidates]
+        missing = [(key, label) for key, label in self.targets if key not in self.candidates]
+        lines = [f"找到 {len(found)} 個：" + ("、".join(found) if found else "沒有")]
+        if missing:
+            lines += ["", f"還沒找到 {len(missing)} 個："]
+            steps: dict[str, list[str]] = {}
+            for key, label in missing:
+                steps.setdefault(self.how_to(key), []).append(label)
+            for step, labels in steps.items():
+                lines += ["・" + "、".join(labels), f"　　怎麼做：{step}"]
+        if self.warnings:
+            lines += ["", "注意：" + "；".join(self.warnings)]
+        return "\n".join(lines)
+
     def as_text(self) -> str:
         lines = [
+            self.plain_text(),
+            "",
+            "",
+            "──── 以下是細節，還是找不到時截圖給幫你處理的人看 ────",
             f"{self.platform}｜完整校準項目唯讀掃描（未儲存、未填值、未下單）",
             f"已檢查 UIA 控制項：{self.scanned} 個",
             f"找到單一候選：{len(self.candidates)}/{len(self.targets)}；均尚未人工確認",
@@ -104,7 +161,7 @@ class ScanReport:
                 lines.append(f"{i:02}. {label} [{key}]\n    未確認：{self.reasons.get(key, '目前視窗沒有唯一可辨識的 UIA 目標')}")
         if self.warnings:
             lines.extend(["", "掃描警示：", *[f"- {x}" for x in self.warnings]])
-        lines.extend(["", "單純掃描與預覽不會覆寫既有校準。只有你預覽後勾選並明確確認，才會儲存已選的位置；未找到的項目仍需手動校準。"])
+        lines.extend(["", "單純掃描與預覽不會覆寫既有校準；看過黃色框、按「全選並儲存」才會存。"])
         return "\n".join(lines)
 
 def _inside(rect: tuple[int, int, int, int], bounds: tuple[int, int, int, int]) -> bool:

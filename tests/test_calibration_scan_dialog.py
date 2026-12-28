@@ -380,7 +380,11 @@ class P2CalibrationDialogTests(unittest.TestCase):
                     self.assertEqual(len(dialog._field_capture_dots),8)
                 else:
                     self.assertEqual(set(dialog._field_capture_buttons),
-                                     {key for key, _ in gui.bulk_close_targets(platform)})
+                                     {key for key, _ in gui.bulk_close_targets(platform)}
+                                     | (set(gui.MANUAL_FIELD_HINTS) if platform == "MT5" else set()))
+                    # 別人的電腦上找不到時才出現（2026-12-28）
+                    self.assertTrue(all(dialog._field_capture_buttons[key].isHidden()
+                                        for key in gui.MANUAL_FIELD_HINTS if platform == "MT5"))
                 self.assertFalse(hasattr(dialog,"manual_tools_toggle"))
                 dialog._hover_outline.close()
                 dialog.close()

@@ -300,6 +300,15 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                 except Exception:
                     pass
             if len(headings)==1:labels[key]=headings[0]
+        # Measured at Windows' 125 %; the distances grow and shrink with it.
+        from .windows import windows_scale
+        scale=windows_scale(handle,default=1.25)/1.25
+        less,more=min(scale,1),max(scale,1)
+        for key in ("position_sl_input","position_tp_input"):
+            if key in dict(requested):
+                report.reasons[key]=(
+                    "修改視窗裡的止損／止盈價格欄位置不能確定；"
+                    "請確認上面有 Stop loss 和 Take profit 1 兩個勾選框，或按「手動擷取」")
         if len(labels)==2:
             for key,heading in labels.items():
                 center_x=(heading.left+heading.right)//2
@@ -315,9 +324,9 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                         rect=ctrl.rectangle()
                         x=(rect.left+rect.right)//2
                         if (abs(x-center_x)<abs(x-other_center)
-                            and abs(x-center_x)<=165
-                            and heading.bottom<=rect.top<=heading.bottom+75
-                            and rect.right-rect.left>=35):
+                            and abs(x-center_x)<=165*more
+                            and heading.bottom<=rect.top<=heading.bottom+75*more
+                            and rect.right-rect.left>=35*less):
                             candidates.append(rect)
                     except Exception:
                         pass
@@ -325,7 +334,7 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                 # Below header: 1st Edit -> Pips; 2nd Edit -> Price;
                 # ambiguous pairs are left for manual coordinate capture.
                 if (2<=len(candidates)<=3
-                    and 19<=candidates[1].top-candidates[0].top<=40):
+                    and 19*less<=candidates[1].top-candidates[0].top<=40*more):
                     rect=candidates[1]
                     report.candidates[key]=Candidate(
                         key,(rect.left,rect.top,rect.right,rect.bottom),
