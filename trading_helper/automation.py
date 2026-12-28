@@ -1748,7 +1748,8 @@ class PlatformAutomation:
         missing = [name for name in required if name not in points]
         if missing:
             raise AutomationError(
-                f"{external_platform} missing calibration points: {', '.join(missing)}"
+                f"場外 {external_platform} 的「③ 持倉列表」或「④ 修改視窗」還沒校準完，沒有同步。"
+                f"請到「編輯」按「校準 {external_platform}」把紅點的欄位補上。"
             )
 
         modify_window = None

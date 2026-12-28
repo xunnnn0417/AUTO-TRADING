@@ -185,6 +185,14 @@ def _a1_notation(row_index: int, column_index: int) -> str:
     return f"{letters}{row_index + 1}"
 
 
+def sheet_place(link: str) -> tuple[str, str] | None:
+    """(spreadsheet, tab) a link points at. One tab has many links:
+    「…/edit#gid=5」, 「…/edit?gid=5#gid=5」, 「…/edit?usp=sharing#gid=5」."""
+    found = re.search(r"docs\.google\.com/spreadsheets/(?:u/\d+/)?d/(?!e/)([\w-]+)", str(link or ""))
+    gid = spreadsheet_gid_from_url(str(link or ""))
+    return (found.group(1), gid) if found and gid else None
+
+
 def spreadsheet_gid_from_url(url: str) -> str:
     """Read the selected worksheet ID from a Google Sheets URL, if present."""
     try:

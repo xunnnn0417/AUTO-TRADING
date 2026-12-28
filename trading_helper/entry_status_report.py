@@ -9,8 +9,41 @@ from __future__ import annotations
 import re
 
 
-def summarize_interruption_reason(reason: str) -> str:
-    """Keep action receipts short while retaining the useful order reference."""
+# After an order may have gone out nothing may sound like 「press it again」.
+_MAYBE_SENT = re.compile(r"送單後|再次送單|不能推定|自動補單|可能已(?:成交|送出)|無法確認成交|確認唯一成交")
+_WHAT_TO_DO = tuple((re.compile(pattern), advice) for pattern, advice in (
+    (r"MT5.*(?:訂單視窗|訂單對話框|下單視窗|送單鍵)",
+     "在 MT5 把開著的訂單視窗都關掉，再按一次。如果 Sell、Buy 是灰色的，代表休市、"
+     "用投資者密碼登入，或這個帳戶不能交易這個商品。"),
+    (r"cTrader.*帳號|平台帳號無法", "把 cTrader 視窗最大化，右上角的帳號號碼要看得到，再按一次。"),
+    (r"cTrader.*(?:方向|勾選框|Place order|控制項|下單面板|下單視窗|開單商品)",
+     "看 cTrader 右邊的下單面板：要打開、停在「Market」分頁，止損和止盈都勾起來；看不到面板就把視窗最大化。"
+     "弄好再按一次。"),
+    (r"持倉.*(?:唯一|不只一筆)|唯一.*持倉|Positions|Trade (?:分頁|清單)",
+     "打開平台下面的持倉清單（cTrader 停在「Positions」、MT5 停在「交易」分頁）。"
+     "同一個商品有兩筆以上時，程式分不出要動哪一筆，要自己在平台上處理。"),
+    (r"讀回|重讀|ValuePattern|輸入欄位|可讀欄位|校準尺寸|校準點|calibration points",
+     "平台的視窗大小或版面可能變了：把它最大化，再按一次。還是一樣，就到「編輯」重新校準。"),
+))
+
+
+def what_to_do(text: str) -> str:
+    """The next step for a stopped operation whose reason does not say one.
+    The reasons are written for whoever repairs it (「找不到唯一方向按鈕」)."""
+    from .windows import MT5_OPEN_CHART
+    if re.search(r"MT5.*沒有.*的圖表", text):
+        return MT5_OPEN_CHART
+    if _MAYBE_SENT.search(text):
+        return "" if re.search(r"核對|平台", text) else "先到平台看這筆有沒有成交，看清楚之前不要再按一次進場。"
+    if "請" in text:
+        return ""
+    return next((advice for pattern, advice in _WHAT_TO_DO if pattern.search(text)), "")
+
+
+def summarize_interruption_reason(reason: str, *, next_step: bool = False) -> str:
+    """Keep action receipts short while retaining the useful order reference.
+    next_step: also what to do - only where nothing was sent (a receipt of an
+    entry that stopped half way must not say 「再按一次」)."""
     raw = str(reason or "").strip()
     if not raw:
         return ""
@@ -53,9 +86,11 @@ def summarize_interruption_reason(reason: str) -> str:
     first = lines[0] if lines else raw
     if len(first) > 180:
         first = first[:177].rstrip() + "…"
+    advice = what_to_do(raw) if next_step else ""
+    advice = f"\n\n怎麼做：{advice}" if advice else ""
     if len(lines) > 1 or len(raw) > len(first):
-        return f"{first}\n詳細原因見操作記錄。"
-    return first
+        return f"{first}\n詳細原因見操作記錄。{advice}"
+    return first + advice
 
 
 def entry_spread(entry: dict) -> str:

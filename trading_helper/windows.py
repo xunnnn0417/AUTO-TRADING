@@ -534,6 +534,20 @@ class EmergencyStopped(AutomationError):
     pass
 
 
+# Said wherever a chart is missing: who never used MT5 does not know the list.
+MT5_OPEN_CHART = ("在 MT5 按 Ctrl+M 叫出「市場報價」（商品清單），用滑鼠把商品拖到中間的圖表區放開就會打開；"
+                  "清單裡找不到，就在清單上按右鍵選「顯示全部」（Show All）。")
+
+
+def _part_missing(exc: Exception) -> str:
+    """The package brings every part itself: one is gone, or Windows N has no
+    media parts (cv2 needs them). It said 「請先執行 install.bat」, which the
+    package does not have."""
+    return (f"小幫手的檔案不完整，缺少「{getattr(exc, 'name', None) or exc}」。"
+            "請重新下載完整包、解壓縮後再開，設定和校準都會留著。"
+            "Windows 是 N 版的話，先到「設定 → 系統 → 選用功能」加裝「媒體功能套件」，再重新開機。")
+
+
 def _extract_decimal_candidates(texts: list[str]) -> list[Decimal]:
     ranked: list[tuple[int, Decimal]] = []
     for text in texts:
@@ -1041,6 +1055,10 @@ class WindowController:
                 "請確認真正主視窗可見並重新綁定；不操作。"
             )
         chosen = matches[0]
+        if not inspection:
+            from .platform_launch import as_admin_text, opened_as_admin
+            if opened_as_admin(self._window_pid(chosen.handle)):
+                raise AutomationError(as_admin_text(platform))
         if session is not None:
             pid = self._window_pid(chosen.handle)
             if not pid:
@@ -1742,9 +1760,7 @@ class WindowController:
             import pyautogui
             import pyperclip
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 pyautogui，請先執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
         pyautogui.PAUSE = 0.08
         pyautogui.FAILSAFE = True
         focused = self.focus(window)
@@ -2304,7 +2320,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError("尚未安裝 pyautogui，請先執行 install.bat。") from exc
+            raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
@@ -2332,7 +2348,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError("尚未安裝 pyautogui，請先執行 install.bat。") from exc
+            raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
@@ -2499,7 +2515,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError("尚未安裝 pyautogui，請先執行 install.bat。") from exc
+            raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
@@ -2675,9 +2691,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 pyautogui，請先執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
         self.focus(window)
         self.emergency.guard()
         if tuple(key.lower() for key in keys) == ("alt", "shift", "right"):
@@ -2708,9 +2722,7 @@ class WindowController:
             import pyautogui
             import pyperclip
         except ImportError as exc:
-            raise AutomationError(
-                "撠摰? pyautogui嚗??銵?install.bat??"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
         self.focus(window)
         self.emergency.guard()
         pyperclip.copy(str(text))
@@ -2722,9 +2734,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError(
-                "撠摰? pyautogui嚗??銵?install.bat??"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
         self.focus(window)
         self.emergency.guard()
         pyautogui.press(key)
@@ -2866,6 +2876,22 @@ class WindowController:
             "請把校準點放在成交價數字或懸浮觸發位置後重試。"
         )
 
+    def see_quote(self, window: WindowInfo, point: dict[str, float]) -> None:
+        """Is a price there? Only for pointing at the place: 「42650」 (US30,
+        日經) has no decimals and counts too. Raises when there is none."""
+        try:
+            self.read_number(window, point)
+            return
+        except EmergencyStopped:
+            raise
+        except AutomationError:
+            x, y = self.screen_point(window, point)
+            width = max(150, int(point.get("bounds_width", 0) or 0) - 4)
+            for text in self._read_text_candidates_ocr(x, y, width=width, height=70):
+                if re.search(r"(?<![\d.,])(?:\d{1,3}(?:[ ,]\d{3})+|\d{4,7})(?![\d.,])", text):
+                    return
+            raise
+
     def read_number_candidates(
         self, window: WindowInfo, point: dict[str, float]
     ) -> list[Decimal]:
@@ -2961,9 +2987,7 @@ class WindowController:
             import numpy as np
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 OCR 套件，請重新執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
 
         self.emergency.guard()
         left, top, image = screen_photo(target_x - width // 2, target_y - height // 2, width, height)
@@ -3011,9 +3035,7 @@ class WindowController:
         try:
             import pyautogui
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 pyautogui，請先執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
@@ -3061,9 +3083,7 @@ class WindowController:
             import numpy as np
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 OCR 套件，請重新執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
 
         self.emergency.guard()
         _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)
@@ -3117,9 +3137,7 @@ class WindowController:
             import numpy as np
             from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
-            raise AutomationError(
-                "尚未安裝 OCR 套件，請重新執行 install.bat。"
-            ) from exc
+            raise AutomationError(_part_missing(exc)) from exc
 
         self.emergency.guard()
         _, _, image = screen_photo(x - width // 2, y - height // 2, width, height)

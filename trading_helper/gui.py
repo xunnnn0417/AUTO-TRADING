@@ -134,7 +134,7 @@ from .models import InvalidInternalTakeProfit, TradeInstruction, ValidationError
 from . import fill_progress
 from .automation import REQUIRED_POINTS
 from .sheets import (
-    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, spreadsheet_gid_from_url,
+    MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, sheet_place, spreadsheet_gid_from_url,
 )
 from .trading_day import trading_day_key
 from .compact_controls import SmallDisclosureButton
@@ -1322,6 +1322,8 @@ def capture_over_wrong_program(app, platform: str, active) -> str:
         return ("游標停在對沖小幫手上，沒有儲存。"
                 f"請把游標移到 {platform} 的欄位上，再等倒數結束。")
     if platform in {"GooeyTrade", "cTrader", "MT5", "BYBIT MT5", "原版MT5"}:
+        if platform_launch.opened_as_admin(under):
+            return platform_launch.as_admin_text(platform)
         if any(name in title.lower() for name in _platform_title_names(platform)):
             return ""
         allowed = _platform_process_ids(app, platform)
@@ -1348,6 +1350,12 @@ MANUAL_FIELD_HINTS = {
 _MT5_NAMES = ("MT5", "BYBIT MT5", "原版MT5")
 
 
+def _wrapped(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setWordWrap(True)
+    return label
+
+
 def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> str:
     """Why the place pointed at cannot be this MT5 field ("" = fine). A wrong
     one is clicked at the next entry: MT5's ✕, or the chart's own Sell/Buy."""
@@ -1355,7 +1363,7 @@ def manual_field_problem(key, active, x, y, kind, name, points, read_price) -> s
     order_window = bool(re.search(r"\border\b|新訂單|訂單|订单|下單", title, re.I))
     if key in ("bid_price_left", "ask_price_right"):
         if not order_window:
-            return "游標不在 MT5 的「新訂單」視窗上。請先打開新訂單視窗，類型選「市場執行」。"
+            return "游標不在 MT5 的「新訂單」視窗上。請先在 MT5 按 F9 打開它，類型選「市場執行」。"
         if kind in ("Edit", "ComboBox"):
             return "這是輸入欄，不是報價。請停在下面兩個大的報價數字上。"
         other = points.get("ask_price_right" if key == "bid_price_left" else "bid_price_left")
@@ -4053,7 +4061,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             box = QMessageBox(self)
             box.setWindowTitle("填入沒有完成")
             box.setIcon(QMessageBox.Critical)
-            box.setText(summarize_interruption_reason(message)
+            box.setText(summarize_interruption_reason(message, next_step=True)
                         + "\n\n還沒有送出任何單。要再填入兩邊一次嗎？")
             again = box.addButton("再填入兩邊", QMessageBox.AcceptRole)
             box.addButton("關閉", QMessageBox.RejectRole)
@@ -4066,7 +4074,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # From 側邊快捷 it is filled again the side-panel way.
                 QTimer.singleShot(0, self, self.fill_both_from_side_panel if side else self.fill_both)
         else:
-            QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message))
+            QMessageBox.critical(self, "操作未完成", summarize_interruption_reason(message, next_step=True))
 
     def _show_duplicate_entry_decision(self, data: dict) -> None:
         """GUI-thread-only question, never an implicit send/retry."""
@@ -8050,7 +8058,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if not missing:
             return ""
         return (f"{'、'.join(missing)} MT5 還沒有 {label} 的圖表，"
-                "進場前請先在 MT5 開一個（任何週期都可以）")
+                "進場前請先在 MT5 開一個（任何週期都可以）。"
+                "按 Ctrl+M 叫出商品清單，把它拖到圖表區放開就會打開")
 
     def _finish_trade_settings_write(self) -> None:
         self._trade_settings_busy = False
@@ -13633,6 +13642,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             + ("請點 MT5 的主視窗（標題開頭是帳號號碼；還沒登入要先登入）。" if platform == "MT5"
                                else "請點 cTrader 的主視窗，不是它的下單或修改小視窗。")
                         )
+                    if platform_launch.opened_as_admin(target_pid):
+                        raise AutomationError(platform_launch.as_admin_text(platform)
+                                              + "原綁定不變，重新打開後再綁定一次。")
                     program = (platform_launch.program_name(target_pid)
                                if "MT5" in platform.upper() else "")
                     if program and not program.startswith("terminal"):
@@ -14571,7 +14583,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <ol>
               <li>按 Ctrl+O，到「交易」分頁勾選<b>一鍵交易</b>（One Click Trading）並同意條款；
               沒開的話，「全部平倉」要用的選單不會出現。</li>
-              <li>打開要交易的商品圖表，按 Ctrl+T 叫出下方工具箱，停在「交易」分頁。</li>
+              <li>左邊沒有商品清單的話，按 <b>Ctrl+M</b> 叫出「市場報價」。找到要交易的商品
+              （黃金通常叫 XAUUSD 或 GOLD，後面可能多幾個字母；找不到就在清單上按右鍵選「顯示全部」），
+              用滑鼠把它<b>拖到中間的圖表區</b>放開，就會打開它的圖表。</li>
+              <li>按 <b>Ctrl+T</b> 叫出下方工具箱，停在「交易」分頁；按 <b>F9</b> 會打開新訂單視窗。</li>
               <li>校準第二階段前先打開新訂單視窗，類型選<b>市場執行</b>。</li>
             </ol>
             <p><b>cTrader</b></p>
@@ -14583,7 +14598,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
               Entry price、SL、TP、Created。</li>
               <li>Quick Trade 裡的「Close all positions without warning」不要勾。</li>
             </ol>
-            <p>兩個平台都先最大化再校準；之後改了螢幕縮放或換螢幕，要重新校準。</p>
+            <p>校準時畫面上是哪個商品都可以，不一定要黃金；真的要填入時，才會核對商品對不對。</p>
+            <p>兩個平台都先最大化再校準；之後改了螢幕縮放或換螢幕，要重新校準。
+            打開平台時不要用「以系統管理員身分執行」，不然小幫手按不到它。</p>
             <h2 id="open_platforms">開啟平台：每個帳號一個 cTrader 捷徑</h2>
             <ol>
               <li>在 cTrader 的「設定」裡，把啟動模式改成<b>多個設定檔（Multiple profiles）</b>。</li>
@@ -14782,9 +14799,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         persisted = self.profiles.load_profile(self.profiles.active_name)
         saved_pattern = persisted["platforms"][platform]["window_title"][role]
         if saved_pattern != pattern:
-            raise RuntimeError(
-                "Window binding was not saved to the active profile."
-            )
+            raise RuntimeError("綁定沒有存進目前的方案，請再綁定一次；還是一樣就重新打開小幫手。")
         self.store.data = persisted
         self.store.save()
         self.automation.config = self.store.data
@@ -15833,25 +15848,30 @@ class CalibrationDialog(ThemedDialog):
                 else:
                     card_layout.addWidget(self._field_row(page, key, radio))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 0:
-                card_layout.addWidget(QLabel("請顯示 MT5 主視窗。"))
+                card_layout.addWidget(_wrapped(
+                    "把 MT5 放到最大。上面要有「新訂單」那排工具列，"
+                    "下面要有「交易」那排分頁（沒有就按 Ctrl+T）。"))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 1:
-                card_layout.addWidget(QLabel(
-                    "先開啟 MT5「新訂單」視窗。"
+                card_layout.addWidget(_wrapped(
+                    "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」。哪個商品都可以。"
                 ))
                 card_layout.addWidget(QLabel(
                     "Bid／Ask 須分開框住完整數字。"
                 ))
             if platform == "cTrader" and stage_index == 0:
                 ctrader_hint = QLabel(
-                    "請保持止盈／止損欄展開，避免下單按鈕移位。"
+                    "把 cTrader 放到最大，右邊的下單面板停在「Market」。"
+                    "止盈／止損要勾起來、保持展開，避免下單按鈕移位。哪個商品都可以。"
                 )
                 ctrader_hint.setWordWrap(True)
                 ctrader_hint.setObjectName("ctraderOrderPanelCalibrationHint")
                 card_layout.addWidget(ctrader_hint)
             if set(stage_keys)==set(POSITION_GRID_KEYS):
                 row_name="TP" if platform=="cTrader" else "SL"
-                card_layout.addWidget(QLabel(
-                    f"先顯示持倉列表；雙擊 {row_name} 欄可開啟修改視窗。"
+                where = ("cTrader 下面停在「Positions」" if platform == "cTrader"
+                         else "MT5 下面停在「交易」分頁（沒有就按 Ctrl+T）")
+                card_layout.addWidget(_wrapped(
+                    f"{where}，要剛好一筆持倉；雙擊它的 {row_name} 會打開修改視窗。"
                 ))
                 close_help = QLabel(
                     "找不到時，手動擷取持倉列最右側平倉按鈕，再以黃框核對；不會點擊或平倉。"
@@ -15861,8 +15881,9 @@ class CalibrationDialog(ThemedDialog):
                 close_help.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 card_layout.addWidget(close_help)
             elif set(stage_keys)==set(POSITION_EDIT_KEYS):
-                card_layout.addWidget(QLabel(
-                    "請先手動開啟持倉修改視窗，再尋找欄位。"
+                card_layout.addWidget(_wrapped(
+                    f"先在平台上雙擊那筆持倉的 {'TP' if platform == 'cTrader' else 'SL'}，"
+                    "修改視窗打開後再按尋找。"
                 ))
             if stage_keys == bulk_keys and bulk_keys:
                 # The close-all scope is a trading preference; it lives in the
@@ -16677,6 +16698,8 @@ class CalibrationDialog(ThemedDialog):
             handle = int(target.handle)
             if not process_id_for_window(handle):
                 raise ValueError("無法確認交易平台主視窗")
+            if platform_launch.opened_as_admin(process_id_for_window(handle)):
+                raise ValueError(platform_launch.as_admin_text(self.platform))
         except Exception as exc:
             QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
             return
@@ -16693,10 +16716,10 @@ class CalibrationDialog(ThemedDialog):
             )
             if other is None:
                 QMessageBox.warning(
-                    self, "尚未辨識已開啟的持倉修改視窗",
-                    "請先在平台持倉列表雙擊目標的 "
+                    self, "還沒打開修改視窗",
+                    f"請先在 {self.platform} 下面的持倉清單，用滑鼠雙擊那筆持倉的 "
                     + ("TP" if self.platform=="cTrader" else "SL")
-                    + " 欄，開啟修改視窗後再掃描。"
+                    + "，跳出修改視窗後不要關，再回來按「自動尋找欄位」。"
                 )
                 return
             target=other
@@ -16714,9 +16737,10 @@ class CalibrationDialog(ThemedDialog):
             ]
             if len(order_dialogs) != 1:
                 QMessageBox.warning(
-                    self, "MT5 新訂單視窗尚未找到",
-                    "請先在 MT5 主視窗點「新訂單」，保持下單視窗開啟，"
-                    "再回到第二階段重新尋找。"
+                    self, "還沒打開 MT5 的新訂單視窗" if not order_dialogs else "MT5 開了好幾個訂單視窗",
+                    "請先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」，"
+                    "不要關掉它，再回來按「自動尋找欄位」。" if not order_dialogs else
+                    "請在 MT5 只留一個「新訂單」視窗，其他的都關掉，再回來按「自動尋找欄位」。"
                 )
                 return
             target = order_dialogs[0]
@@ -17308,7 +17332,7 @@ class CalibrationDialog(ThemedDialog):
                         problem = manual_field_problem(
                             key, active, x, y, snapshot.control_type if snapshot is not None else "",
                             snapshot.name if snapshot is not None else "",
-                            self._saved_points(), lambda: self.app.windows.read_number(active, point))
+                            self._saved_points(), lambda: self.app.windows.see_quote(active, point))
                         if problem:
                             raise AutomationError(problem)
                     if bulk_main is not None:
@@ -19168,7 +19192,7 @@ class SettingsDialog(ThemedDialog):
         form.addRow("止盈／止損點數輸入", self.ctrader_mode_combo)
         help_label = QLabel(
             "只有此方案及目前試算表網址會使用此設定。\n"
-            "更改方案名稱或試算表網址後，視為新方案並恢復原本方式。\n"
+            "更改方案名稱，或換成另一份試算表（另一個分頁）後，視為新方案並恢復原本方式。\n"
             "原本方式若連續兩次輸入小數只留下整數，程式會停止並詢問"
             "是否切換；不會自行更換，也不會自動下單。\n"
             "綁定的是券商版 cTrader（例如 GooeyTrade cTrader）時，"
@@ -19180,11 +19204,7 @@ class SettingsDialog(ThemedDialog):
     def _profiles_with_this_sheet(self, url: str) -> list[str]:
         """Other 方案 (not 「測試」, which is made to share one) whose link is
         the same book and the same tab as this one."""
-        def place(link):
-            found = re.search(r"docs\.google\.com/spreadsheets/d/([\w-]+)", str(link or ""))
-            gid = spreadsheet_gid_from_url(str(link or ""))
-            return (found.group(1), gid) if found and gid else None
-        here, store = place(url), self.app.profiles
+        here, store = sheet_place(url), self.app.profiles
         if here is None or is_test_profile(store.active_name):
             return []
         same = []
@@ -19195,7 +19215,7 @@ class SettingsDialog(ThemedDialog):
                 other = store.load_profile(name).get("sheet", {}).get("spreadsheet_url", "")
             except Exception:
                 continue
-            if place(other) == here:
+            if sheet_place(other) == here:
                 same.append(name)
         return same
 
@@ -19341,6 +19361,12 @@ class SettingsDialog(ThemedDialog):
             # only failed later, in English (2026-12-25). One that was already
             # there is left alone, so the other settings can still be saved.
             typed_url = self.sheet_fields["spreadsheet_url"].text().strip()
+            if typed_url != old_url and sheet_place(typed_url) and sheet_place(typed_url) == sheet_place(old_url):
+                # The same tab, copied from the browser again: not a new
+                # sheet, so what belongs to this one stays (the points
+                # setting below went back to the default without a word).
+                typed_url = old_url
+                self.sheet_fields["spreadsheet_url"].setText(old_url)
             if typed_url and typed_url != old_url and not re.search(
                     r"docs\.google\.com/spreadsheets/d/[\w-]+", typed_url):
                 QMessageBox.warning(

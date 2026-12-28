@@ -65,8 +65,9 @@ class Control:
     ancestors: tuple[str, ...] = ()
 
 ORDER_KEYS_NOT_SEEN = (
-    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；請先打開 MT5 的新訂單視窗，"
+    "認不出紅色 Sell、藍色 Buy 兩個送單鍵；請先在 MT5 按 F9 打開新訂單視窗，"
     "類型選「市場執行」，兩個鍵要看得到而且不是灰色，再尋找一次"
+    "（灰色代表休市，或用投資者密碼登入，換個開盤中的商品也可以）"
 )
 
 # What to do on the platform when a field was not found: the search's own
@@ -74,8 +75,8 @@ ORDER_KEYS_NOT_SEEN = (
 _CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
 _CT_LIST = "下面要停在「Positions」、剛好只有一筆持倉（兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
 _CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
-_MT5_ORDER = "先打開 MT5 的「新訂單」視窗，類型選「市場執行」"
-_MT5_LIST = "MT5 最下面停在「交易」分頁，剛好只有一筆持倉（兩筆以上認不出來）"
+_MT5_ORDER = "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」"
+_MT5_LIST = "MT5 最下面停在「交易」分頁（沒有就按 Ctrl+T），剛好只有一筆持倉（兩筆以上認不出來）"
 _MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
 _CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
 HOW_TO_SHOW = {
@@ -101,6 +102,9 @@ HOW_TO_SHOW = {
         **dict.fromkeys(("position_sl_input", "position_tp_input", "position_modify_confirm"), _MT5_MODIFY),
     },
 }
+# Any product's price: 4100.32, EURUSD 1.08452, US30 42650 or 42,650.
+_QUOTE = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:[ ,]\d{3})+|\d{1,7})(?:[.,]\d{1,6})(?!\d)"
+                    r"|(?<![\d.,])(?:\d{1,3}(?:[ ,]\d{3})+|\d{4,7})(?![\d.,])")
 _FOR_REPAIR = re.compile(r"UIA|AutomationId|候選|人工|手動校準|OCR|不能|唯一")
 
 
@@ -420,7 +424,7 @@ def _mt5_current_price_suggestion(controls: list[Control]) -> Candidate | None:
             continue
         text = (c.name + " " + c.automation_id).strip()
         if (re.search(r"\b(?:ask|current\s*price|market\s*price)\b|目前價格|當前價格|当前价格",text,re.I)
-                and re.search(r"(?<!\d)\d{2,7}[.,]\d{1,6}(?!\d)",c.name)):
+                and _QUOTE.search(c.name)):
             labels.append(c)
     if len(labels) != 1:
         return None
@@ -445,9 +449,7 @@ def _mt5_bid_ask_suggestion(
         if control.kind not in {"Text", "Static"} or _is_position(control):
             continue
         identity = (control.name + " " + control.automation_id).strip()
-        if role.search(identity) and re.search(
-            r"(?<!\d)\d{2,7}[.,]\d{1,6}(?!\d)", control.name
-        ):
+        if role.search(identity) and _QUOTE.search(control.name):
             labels.append(control)
     if len(labels) != 1:
         return None

@@ -100,6 +100,49 @@ def program_name(pid: int) -> str:
         return ""
 
 
+def opened_as_admin(pid: int) -> bool:
+    """Windows lets no ordinary program press or read a program that was
+    opened as administrator: every click is dropped without a word. True only
+    when that is certain (and this program is not one itself). Read only."""
+    if not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return False
+        kernel32, advapi32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("advapi32")
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        advapi32.OpenProcessToken.argtypes = (
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+        advapi32.GetTokenInformation.argtypes = (
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+        process = kernel32.OpenProcess(0x1000, False, int(pid))     # QUERY_LIMITED_INFORMATION
+        if not process:
+            return False
+        token = wintypes.HANDLE()
+        try:
+            if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):     # TOKEN_QUERY
+                return False
+            elevated, size = wintypes.DWORD(), wintypes.DWORD()
+            return bool(advapi32.GetTokenInformation(
+                token, 20, ctypes.byref(elevated), 4, ctypes.byref(size)) and elevated.value)   # TokenElevation
+        finally:
+            if token:
+                kernel32.CloseHandle(token)
+            kernel32.CloseHandle(process)
+    except Exception:
+        return False
+
+
+def as_admin_text(platform: str) -> str:
+    return (f"這個 {platform} 是用「系統管理員」身分開的，Windows 不讓小幫手讀它、按它。"
+            f"請把 {platform} 關掉，直接點兩下它的圖示重新打開（不要用右鍵的「以系統管理員身分執行」）。"
+            "如果每次都這樣：在圖示上按右鍵 → 內容 → 相容性，取消「以系統管理員身分執行此程式」。")
+
+
 def launch_info_for_pid(pid: int, platform: str) -> dict[str, Any] | None:
     """How the process behind a bound window was started (None if unknown)."""
     if not pid:
