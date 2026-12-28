@@ -277,8 +277,9 @@ def set_ctrader_mode_for_profile(
 
 
 # code: what cTrader's product search found; contract: the platform's own
-# money per point per lot, checked on it ("10@<bound account>").
-CTRADER_LEARNED_KINDS = ("pip", "name", "code", "contract")
+# money per point per lot, checked on it ("10@<bound account>"); held: the code
+# its position is shown under.
+CTRADER_LEARNED_KINDS = ("pip", "name", "code", "contract", "held")
 
 
 def ctrader_learned_key(

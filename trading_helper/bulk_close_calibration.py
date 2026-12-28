@@ -285,7 +285,8 @@ def open_mt5_context(windows, main, row_point):
     """Open the saved SL-cell context menu only, never a menu action."""
     if not isinstance(row_point, dict) or not row_point:
         raise AutomationError('請先校準持倉列表 SL 欄，再校準批量平倉。')
-    windows.right_click(main, row_point)
+    now = getattr(windows, 'row_point_now', None)
+    windows.right_click(main, now(main, row_point) if now is not None else row_point)
 
 
 _LAST_MENU_ITEMS: list[str] = []

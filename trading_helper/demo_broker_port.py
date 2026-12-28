@@ -12,10 +12,14 @@ import hashlib
 import os
 import re
 import time
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
 from .auto_entry import DemoAccount, Position, same_symbol
-from .products import INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code
+from .products import (
+    INDEX_PRODUCTS, gold_code, gold_name, index_name_matches, index_product, ordinary_code,
+    position_symbol, remember_position_code,
+)
 from .test_mode import effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
 from .windows import (
@@ -136,6 +140,11 @@ class DemoUiBrokerPort:
         # same broker window's possibly shared title binding.
         # Ticket values can overlap across two separate brokers.
         self._ticket_role: dict[tuple[str, str], str] = {}
+        # (platform, role): the product whose full name the order panel showed
+        # at the last check - the one right before Send.
+        self._named: dict[tuple[str, str], str] = {}
+        # ticket -> the position's code as cTrader writes it.
+        self._shown_codes: dict[str, str] = {}
         self._pending_modify_windows: dict[tuple[str, str], object] = {}
         # role: the MT5 order window the last order was sent from.
         self._sent_order_windows: dict[str, object] = {}
@@ -323,6 +332,7 @@ class DemoUiBrokerPort:
         """Which product this cTrader window's order panel showed at its last
         check ("" = another one): the fill skips the extra check before
         typing while nothing changed; the check at Send stays."""
+        self._named[(platform,role)]=symbol
         seen=getattr(self.automation,"product_seen",None)
         if isinstance(seen,dict):
             seen[(platform,role)]=(getattr(win,"handle",None),symbol)
@@ -335,19 +345,26 @@ class DemoUiBrokerPort:
         accepted=(
             ("XAUUSD",) if verification_symbol in ("GOLD","XAUUSD")
             else ("XAGUSD",) if verification_symbol in ("SILVER","XAGUSD")
-            else index.aliases if index is not None
+            else index.codes if index is not None
             else (verification_symbol,)
         )
         # Index codes end in digits: NAS100 must not match NAS1000.
         tail=r"(?![A-Z0-9])" if index is not None else r"(?![A-Z])"
         patterns=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in accepted]
         gold=gold_code(verification_symbol)
-        sure=lambda text: any(p.search(str(text or "").upper()) for p in patterns)
+        # An index by its code only: a fund's or a future's description says
+        # 「SPDR S&P500 ETF」, 「NAS100 future」 too.
+        read=mt5_title_code if index is not None else (lambda text: text)
+        sure=lambda text: any(p.search(str(read(text) or "").upper()) for p in patterns)
         matches=lambda text: sure(text) or (gold and mt5_title_is_gold(text))
         # With charts of several, XAUUSD+ is taken before XAUUSDm, and one
         # called GOLD (at some brokers a mining share) last.
+        # An index's less usual codes (NDX100) only when no usual one is there.
+        usual=[re.compile(r"(?<![A-Z])"+re.escape(s)+tail) for s in index.aliases] if index is not None else None
         matches.rank=lambda text: (
-            0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
+            0 if usual is not None and any(p.search(mt5_title_code(text).upper()) for p in usual)
+            else 2 if usual is not None
+            else 0 if sure(text) and (not gold or gold_code(mt5_title_code(text)))
             else 1 if mt5_title_code(text).upper().startswith("XAUUSD") else 2)
         matches.ordinary=lambda code: ordinary_code(code,verification_symbol)
         return matches
@@ -374,15 +391,16 @@ class DemoUiBrokerPort:
 
     def ctrader_symbol_codes(self, platform, role, symbol):
         """What to type in cTrader's product search, in order: the code this
-        方案 picked before, then the usual codes (IC: JP225, Lark: JPN225)."""
+        方案 picked before, the one its position was shown under (chosen by
+        hand: NDX), then the usual codes (IC: JP225, Lark: JPN225)."""
         index=index_product(symbol)
         usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
-               else index.aliases if index is not None else (symbol,))
+               else (*index.aliases,*index.more[:4]) if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
-        learned=reader("code",platform,role,symbol) if reader is not None else ""
+        learned=[reader(kind,platform,role,symbol) for kind in ("code","held")] if reader is not None else []
         codes=[]
-        for code in (learned,*usual):
+        for code in (*learned,*usual):
             code=str(code or "").strip().upper()
             if code and code not in codes:
                 codes.append(code)
@@ -1015,6 +1033,14 @@ class DemoUiBrokerPort:
         headers=self._ctrader_columns(grid)
         required=self.CTRADER_COLUMNS
         found=[]
+        shown=self._shown_codes={**getattr(self,"_shown_codes",{})}
+        places=self._ctrader_row_places={
+            key:place for key,place in getattr(self,"_ctrader_row_places",{}).items() if key[0]!=role}
+        try:
+            seen=grid.rectangle()
+            left,edge,right=int(seen.left),int(seen.bottom),int(seen.right)
+        except Exception:                   # only the places are not known then
+            left=right=edge=-1
         for row in rows:
             rr=row.rectangle()
             children=row.descendants()
@@ -1055,8 +1081,15 @@ class DemoUiBrokerPort:
                 (account.account_id+"|"+values["symbol"]+"|"+
                  values["direction"]+"|"+created).encode("utf-8")
             ).hexdigest()[:20]
+            h=headers["tp"]
+            place=(max(rr.left,h.left,left),rr.top,min(rr.right,h.right,right),rr.bottom)
+            # The whole line, and its TP cell not scrolled out sideways: past
+            # the list's edge lies the order panel.
+            if rr.top>=h.bottom-2 and rr.bottom<=edge+2 and place[2]-place[0]>=20:
+                places[(role,ticket)]=place
+            shown[ticket]=values["symbol"]
             found.append(Position(
-                ticket,account.account_id,platform,values["symbol"],
+                ticket,account.account_id,platform,position_symbol(values["symbol"]),
                 self._side(values["direction"]),
                 self._ctrader_quantity_lots(values["quantity"]),
                 self._decimal(values["entry price"]),
@@ -1227,13 +1260,15 @@ class DemoUiBrokerPort:
         index=index_product(expected_symbol)
         accepted=aliases.get(
             expected_symbol,
-            set(index.aliases) if index is not None else {expected_symbol},
+            set(index.codes) if index is not None else {expected_symbol},
         )
 
         def same_symbol(actual):
             actual=str(actual or "").strip().upper()
             if gold_code(expected_symbol) and gold_code(actual):
                 return True
+            if index is not None:
+                return index_product(actual) is index
             return any(
                 actual==candidate or any(
                     actual.startswith(candidate+suffix)
@@ -1835,6 +1870,24 @@ class DemoUiBrokerPort:
             )
         return self.snapshot_positions(platform, role)
 
+    def as_ordered(self,platform,role,position,direction,volume):
+        """The one position that is new after LAB's own order. cTrader shows it
+        under a code only; when LAB does not know that code, the full name
+        checked right before Send says what it is, and the code is learned."""
+        wanted=self._named.get((platform,role),"")
+        if ("MT5" in platform.upper() or not wanted
+                or position.direction!=direction or position.volume!=volume):
+            return position
+        # As cTrader writes it: known from another 方案, it is kept for this one too.
+        code=self._shown_codes.get(position.ticket,position.symbol)
+        if same_symbol(code,wanted) or not remember_position_code(code,wanted):
+            return position
+        reader=getattr(self.automation,"learned_ctrader",None)
+        if reader is not None and reader("held",platform,role,wanted)!=code:
+            self.automation.learn_ctrader("held",platform,role,wanted,code)
+            self.log(f"cTrader 把這個商品的持倉寫成「{code}」，已記住。")
+        return replace(position,symbol=position_symbol(code))
+
     def confirm_new_position(self,platform,role,baseline,direction,volume,account_id):
         previous={p.ticket for p in baseline}
         deadline=time.monotonic()+15
@@ -1864,6 +1917,7 @@ class DemoUiBrokerPort:
                     self.remember_verified_position_role(
                         platform,role,newer[0]
                     )
+                    newer=[self.as_ordered(platform,role,newer[0],direction,volume)]
                     if role=="internal" and "MT5" not in platform.upper():
                         # cTrader 場內 only: its fill read is the same full
                         # read as the check's (MT5's allows pending orders).
@@ -1956,9 +2010,17 @@ class DemoUiBrokerPort:
             with timed_phase("改單切交易分頁",platform=pos.platform,role=role):
                 self.automation.windows.click(win,points["trade_tab"])
                 getattr(self.automation.windows,"wait",time.sleep)(0.2)
+        row_point=points["position_order_row"]
+        if isinstance(self.automation.windows,WindowController):
+            # The list may have been dragged since the calibration.
+            place=getattr(self,"_ctrader_row_places",{}).get((role,pos.ticket))
+            if place is not None or "MT5" in pos.platform.upper():
+                row_point=self.automation.windows.row_point_now(win,row_point,rect=place)
+            if row_point is not points["position_order_row"]:
+                self.log(f"{pos.platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
         with timed_phase("開啟改單視窗",platform=pos.platform,role=role):
             self.automation.windows.double_click(
-                win,points["position_order_row"]
+                win,row_point
             )
             if isinstance(self.automation.windows, WindowController):
                 modify=self.automation.windows.wait_for_broker_modify(

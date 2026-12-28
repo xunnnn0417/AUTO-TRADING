@@ -4,7 +4,8 @@ Synthetic native grid only; no broker mouse/keyboard access.
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from trading_helper import products
 from trading_helper.demo_broker_port import DemoUiBrokerPort
 from trading_helper.auto_entry import DemoAccount, AutoEntryWorkflow
 from trading_helper.windows import AutomationError
@@ -81,6 +82,34 @@ class CTraderLotReadbackTests(unittest.TestCase):
         AutoEntryWorkflow._validate_position(
             pos,"cTrader","SELL",Decimal("0.01"),self.demo,"GOLD"
         )
+
+    def places(self,row,grid=(0,0,1400,300),symbol="GOLD"):
+        made=Grid((symbol,*Grid.values[1:]))
+        made.row.r=Node("DataItem","",row).r
+        made.cells=[Node("Text",c.text,(c.r.left,row[1]+10,c.r.right,row[1]+32)) for c in made.cells]
+        made.r=Node("DataGrid","",grid).r if grid else None
+        self.port._ctrader_grid=lambda *args:made
+        found=self.port._ctrader_positions("cTrader","internal",self.demo)
+        return found[0].symbol,list(self.port._ctrader_row_places.values())
+
+    def test_the_line_s_place_is_kept_only_when_all_of_it_is_seen(self):
+        self.assertEqual(self.places((0,60,1400,110)),("GOLD",[(950,60,1129,110)]))
+        self.assertEqual(self.places((0,10,1400,60))[1],[])             # under the column names
+        self.assertEqual(self.places((0,280,1400,330))[1],[])           # cut off at the bottom
+        self.assertEqual(self.places((0,60,1400,110),grid=None),("GOLD",[]))    # never stops the reading
+        # Scrolled out sideways: past the list's edge lies the order panel.
+        self.assertEqual(self.places((0,60,1400,110),grid=(0,0,1050,300))[1],[(950,60,1050,110)])
+        self.assertEqual(self.places((0,60,1400,110),grid=(0,0,960,300))[1],[])
+        self.assertEqual(self.places((0,60,1400,110),grid=(1120,0,1400,300))[1],[])
+        self.port._ctrader_row_places={("external","9"):(1,2,3,4),("internal","8"):(5,6,7,8)}
+        self.places((0,280,1400,330))
+        self.assertEqual(self.port._ctrader_row_places,{("external","9"):(1,2,3,4)})
+
+    def test_an_index_under_a_learned_code_is_known(self):
+        self.assertEqual(self.places((0,60,1400,110),symbol="NDX")[0],"NDX")
+        with patch.dict(products._HELD_CODES,{"NDX":"NAS100"}):
+            self.assertEqual(self.places((0,60,1400,110),symbol="NDX")[0],"NAS100")
+        self.assertEqual(self.places((0,60,1400,110),symbol="US100.cash")[0],"US100.cash")
 
     def read(self,*headers):
         grid=Grid()

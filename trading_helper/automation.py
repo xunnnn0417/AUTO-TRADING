@@ -16,7 +16,7 @@ from .products import (
     contract_record, platform_contract, foreign_money_reading, index_currency_block,
     index_product,
     learned_contract, lot_for_contract, same_contract, sheet_contract,
-    usd_per_point,
+    usd_per_point, pickable_index_code, load_position_codes,
 )
 from .test_mode import active_test_symbol_override, effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
@@ -173,6 +173,15 @@ class PlatformAutomation:
         # at the last check): gold is not checked twice while unchanged.
         self.product_seen: dict[tuple[str, str], tuple] = {}
 
+    @property
+    def config(self) -> dict[str, Any]:
+        return self._config
+
+    @config.setter
+    def config(self, config: dict[str, Any]) -> None:
+        self._config = config           # another 方案, too: its cTrader codes
+        load_position_codes(config)
+
     def _learned_key(self, kind, platform, role, symbol):
         return (kind, ctrader_learned_key(
             self.profile_name,
@@ -315,28 +324,47 @@ class PlatformAutomation:
             pass
         label = product_name(target)
         self.log(f"{role_text} cTrader 下單面板不是 {label}，自動切換商品。")
-        failed = AutomationError(
-            f"{role_text} cTrader 自動切換商品沒有成功（搜尋不到 {label}，或切完商品名稱不對）；"
-            f"請在 cTrader 右邊下單面板手動選 {label}。沒看到下單面板的話，先把它打開、停在「Market」分頁。")
-        picked = self.windows.ctrader_pick_symbol(
-            window, port.ctrader_symbol_codes(platform, role, target),
-            near=_symbol_name_box(controls))
-        if not picked:
-            raise failed
-        deadline = time.monotonic() + 2.0
-        while True:   # the panel redraws its name a moment after the pick
-            try:
-                port._verify_instrument(
-                    platform, role, window, _controls=port._fresh_form_controls(window))
+        codes, index = port.ctrader_symbol_codes(platform, role, target), index_product(target)
+        tried, others = "、".join(codes), []
+        while codes:
+            picked = self.windows.ctrader_pick_symbol(
+                window, codes, near=_symbol_name_box(controls),
+                like=(lambda code: pickable_index_code(code, index)) if index is not None else None)
+            # Nothing picked: a slow cTrader may have taken the last click late.
+            controls, other = self._ctrader_panel_after_pick(port, platform, role, window)
+            if not other:
+                if picked:
+                    self.learn_ctrader("code", platform, role, target, picked)
+                self.log(f"{role_text} cTrader 已切到 {picked or label}，商品名稱核對成功。")
+                self.switched_products[(platform, role)] = picked or label
+                return "switched"
+            if not picked:
                 break
+            # This broker lists something else under that code: the next one.
+            others += [other] if other not in others else []
+            codes = codes[codes.index(picked) + 1:]
+        why = (f"找到的是{'、'.join(others)}，LAB 不確定是不是 {label}" if others
+               else f"用 {tried} 都搜尋不到")
+        raise AutomationError(
+            f"{role_text} cTrader 自動切換商品沒有成功（{why}）；"
+            f"請在 cTrader 右邊下單面板手動選 {label}，再按一次。沒看到下單面板的話，先把它打開、"
+            "停在「Market」分頁。自己選好了還是跳這個，請截圖給做這個程式的人。")
+
+    def _ctrader_panel_after_pick(self, port, platform, role, window):
+        """(the panel's fields, "" or 「the name」 of what is there instead).
+        The panel redraws its name a moment after the pick."""
+        from .demo_broker_port import WrongProductError
+        deadline = time.monotonic() + 2.0
+        while True:
+            controls = port._fresh_form_controls(window)
+            try:
+                port._verify_instrument(platform, role, window, _controls=controls)
+                return controls, ""
             except WrongProductError as exc:
                 if time.monotonic() >= deadline:
-                    raise failed from exc
+                    shown = re.search("「[^」]+」", str(exc))
+                    return controls, shown.group() if shown else "別的商品"
                 time.sleep(0.25)
-        self.learn_ctrader("code", platform, role, target, picked)
-        self.log(f"{role_text} cTrader 已切到 {picked}，商品名稱核對成功。")
-        self.switched_products[(platform, role)] = picked
-        return "switched"
 
     def fill(
         self,
@@ -1751,6 +1779,31 @@ class PlatformAutomation:
         if left is not None:
             left(message)
 
+    def _ctrader_row_now(self, platform, role, instruction, window, point):
+        """Where the one position of this product, side and lots is in
+        cTrader's list now (read only); None when there is not exactly one or
+        it is not in sight."""
+        from .auto_entry import same_symbol
+        from .demo_broker_port import DemoUiBrokerPort
+        side = instruction.external if role == "external" else instruction.internal
+        direction = getattr(instruction, f"{role}_direction")
+        port = DemoUiBrokerPort(self, self.log)
+        try:
+            found = [p for p in port.snapshot_positions(platform, role, _window=window)
+                     if same_symbol(p.symbol, effective_test_symbol(instruction.symbol))
+                     and str(p.direction).upper() == str(direction).upper()
+                     and _decimal_close(p.volume, side.lot, Decimal("0.001"))]
+        except EmergencyStopped:
+            raise
+        except Exception as exc:
+            self.log(f"{platform} 持倉清單沒有讀到：{exc}")
+            return None
+        place = port._ctrader_row_places.get((role, found[0].ticket)) if len(found) == 1 else None
+        now = self.windows.row_point_now(window, point, rect=place, otherwise=False) if place else None
+        if now is not None:
+            self.log(f"{platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
+        return now
+
     def _modify_external_sl_tp(
         self, instruction: TradeInstruction, external_platform: str, entry_price: Decimal,
     ) -> dict[str, str] | None:
@@ -1851,6 +1904,8 @@ class PlatformAutomation:
                     points["position_order_lot_next"],
                     matched_row,
                 )
+                if isinstance(self.windows, WindowController):
+                    position_point = self.windows.row_point_now(bound_window, position_point, matched_row)
                 self.log(
                     f"MT5 唯讀持倉已唯一核對：單號 {matched_position.ticket}，"
                     f"{matched_position.symbol} {matched_position.direction} "
@@ -1877,12 +1932,15 @@ class PlatformAutomation:
                 except AutomationError:
                     detected_lot = None
 
-                if not (
-                    detected_lot is not None
-                    and _decimal_close(
-                        detected_lot, instruction.external.lot, Decimal("0.001")
-                    )
-                ):
+                position_point = points["position_order_row"]
+                same_lot = detected_lot is not None and _decimal_close(
+                    detected_lot, instruction.external.lot, Decimal("0.001"))
+                if not same_lot and isinstance(self.windows, WindowController):
+                    # The list may have been dragged since the calibration.
+                    position_point = self._ctrader_row_now(
+                        external_platform, "external", instruction, bound_window, position_point)
+                    same_lot = position_point is not None
+                if not same_lot:
                     self.log(
                         f"{external_platform} 第一筆場外訂單手數不符合，"
                         "未開啟修改視窗；"
@@ -1897,7 +1955,6 @@ class PlatformAutomation:
                         if detected_lot is None
                         else _plain(detected_lot),
                     }
-                position_point = points["position_order_row"]
                 self.log(
                     f"{external_platform} 場外持倉核對符合，"
                     "正在開啟持倉修改視窗。"
@@ -2802,6 +2859,11 @@ def _mt5_symbol_candidates(title, symbol) -> list[str]:
         # GOLD#, XAUUSD!, XAU/USD: the whole code as the title writes it.
         code = mt5_title_code(title)
         if gold_code(code) and code not in found:
+            found.insert(0, code)
+    elif index is not None:
+        # #US30, .US500: that one, not the US30 listed beside it.
+        code = (mt5_title_code(title).split() or [""])[0]
+        if code[:1] in ("#", ".") and index_product(code) is index:
             found.insert(0, code)
     return found
 

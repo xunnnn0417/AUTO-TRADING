@@ -406,6 +406,9 @@ class Mt5SpecTests(unittest.TestCase):
         self.assertEqual(_mt5_symbol_candidates("XAUUSD+, Gold", "GOLD"), ["XAUUSD+"])
         self.assertEqual(_mt5_symbol_candidates("XAGUSD, Silver", "GOLD"), [])
         self.assertEqual(_mt5_symbol_candidates("NAS1000", "NAS100"), [])
+        # #US30 is that product, not the US30 a broker lists beside it.
+        self.assertEqual(_mt5_symbol_candidates("Order: #US30, Dow", "US30")[0], "#US30")
+        self.assertEqual(_mt5_symbol_candidates("Order: NAS100.r, US Tech 100", "NAS100"), ["NAS100.r"])
 
     def check(self, *, problem_spec=None, error=None):
         logs = []
