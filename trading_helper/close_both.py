@@ -215,7 +215,8 @@ def ready_mt5(controller, main, points, read_positions, clear) -> str:
     close_left_mt5_windows(controller, main)
     window = controller.focus(main)
     click_mt5_trade_tab(controller, window, points)
-    window, x, y = controller.calibrated_place(window, points["position_order_row"])
+    window, x, y = controller.calibrated_place(
+        window, getattr(controller, "row_point_now", lambda _window, point: point)(window, points["position_order_row"]))
     clear(window, x, y)
     return ""
 

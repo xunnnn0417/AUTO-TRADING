@@ -378,7 +378,7 @@ class DemoUiBrokerPort:
         index=index_product(symbol)
         usual=(("XAUUSD","GOLD") if symbol in ("GOLD","XAUUSD")
                else ("XAGUSD",) if symbol in ("SILVER","XAGUSD")
-               else index.aliases if index is not None else (symbol,))
+               else (*index.aliases[:5],*index.search) if index is not None else (symbol,))
         reader=getattr(self.automation,"learned_ctrader",None)
         learned=reader("code",platform,role,symbol) if reader is not None else ""
         codes=[]
@@ -1055,6 +1055,8 @@ class DemoUiBrokerPort:
                 (account.account_id+"|"+values["symbol"]+"|"+
                  values["direction"]+"|"+created).encode("utf-8")
             ).hexdigest()[:20]
+            h=headers["tp"]
+            self._ctrader_row_places={(role,ticket):(max(rr.left,h.left),rr.top,min(rr.right,h.right),rr.bottom)}
             found.append(Position(
                 ticket,account.account_id,platform,values["symbol"],
                 self._side(values["direction"]),
@@ -1956,9 +1958,17 @@ class DemoUiBrokerPort:
             with timed_phase("改單切交易分頁",platform=pos.platform,role=role):
                 self.automation.windows.click(win,points["trade_tab"])
                 getattr(self.automation.windows,"wait",time.sleep)(0.2)
+        row_point=points["position_order_row"]
+        if isinstance(self.automation.windows,WindowController):
+            # The list may have been dragged since the calibration.
+            place=getattr(self,"_ctrader_row_places",{}).get((role,pos.ticket))
+            if place is not None or "MT5" in pos.platform.upper():
+                row_point=self.automation.windows.row_point_now(win,row_point,rect=place)
+            if row_point is not points["position_order_row"]:
+                self.log(f"{pos.platform} 持倉那一列的位置跟校準時不一樣，改用現在的位置。")
         with timed_phase("開啟改單視窗",platform=pos.platform,role=role):
             self.automation.windows.double_click(
-                win,points["position_order_row"]
+                win,row_point
             )
             if isinstance(self.automation.windows, WindowController):
                 modify=self.automation.windows.wait_for_broker_modify(

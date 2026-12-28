@@ -67,18 +67,22 @@ class Control:
 ORDER_KEYS_NOT_SEEN = (
     "認不出紅色 Sell、藍色 Buy 兩個送單鍵；請先在 MT5 按 F9 打開新訂單視窗，"
     "類型選「市場執行」，兩個鍵要看得到而且不是灰色，再尋找一次"
-    "（灰色代表休市，或用投資者密碼登入，換個開盤中的商品也可以）"
+    "（灰色代表休市，或用投資者密碼登入，換個開盤中的商品也可以；"
+    "上面沒有報價數字代表 MT5 沒連線，先看它右下角的連線狀態）"
 )
 
 # What to do on the platform when a field was not found: the search's own
 # reasons are written for whoever repairs it (「唯一可辨識的 UIA 目標」).
-_CT_PANEL = "右邊的下單面板要打開、停在「Market」分頁，止損和止盈都要勾起來、展開"
+CT_ENGLISH = "cTrader 要用英文介面（左下角 Settings → Application → General，Language 選 English）"
+CT_OPEN_PANEL = "沒有那個面板就按 Ctrl+S"
+_CT_PANEL = f"右邊的下單面板要打開（{CT_OPEN_PANEL}）、停在「Market」分頁，止損和止盈都要勾起來、展開"
 _CT_GREY = "（按鈕是灰的代表休市或唯讀帳號，換一個開盤中的商品再尋找）"
 _CT_LIST = "下面要停在「Positions」（沒有持倉也可以，兩筆以上認不出來），欄名要看得到（在欄名上按右鍵可以勾）："
-_CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來"
+_CT_MODIFY = "先雙擊持倉的 TP 打開修改視窗，裡面的 Stop loss 和 Take profit 1 都要勾起來。都勾了還是找不到：" + CT_ENGLISH
 _MT5_ORDER = "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」"
 _MT5_LIST = "MT5 最下面停在「交易」分頁（沒有就按 Ctrl+T）；沒有持倉也可以，兩筆以上或有掛單就認不出來"
-_MT5_MODIFY = "先雙擊持倉的 SL 打開修改視窗，再尋找一次"
+_MT5_MODIFY = ("先雙擊持倉「止損（S/L）」那一格打開修改視窗，再尋找一次；"
+               "視窗裡的「類型」要是「修改持倉」（Modify Position），不是就關掉，雙擊的位置要在那一格上")
 _CLOSE_KEY = "按這一欄的「手動擷取欄位」，再把游標停在持倉那一列最右邊的平倉按鈕上（不會點擊、不會平倉）"
 MT5_LANGUAGE = "MT5 的語言要用中文或英文（檢視 View → Languages）"
 HOW_TO_SHOW = {
@@ -804,7 +808,7 @@ def inspect_all_targets(
                 capture_origin = bounds[:2]
             if capture_origin is None:
                 report.warnings += (
-                    "MT5 截圖範圍與視窗尺寸不符，無法安全對齊黃框；請改手動校準。",
+                    "MT5 截圖範圍與視窗尺寸不符，這次不能儲存。把「新訂單」視窗關掉，按 F9 重開，再尋找一次。",
                 )
             else:
                 candidates = detect_order_dialog_regions(screenshot)
@@ -845,7 +849,7 @@ def inspect_all_targets(
             if report.candidates.pop(key, None) is not None:
                 report.reasons[key] = report.how_to("order_submit_buy")
     if pending:
-        report.warnings = ("UIA 掃描達到時間或控制項上限；結果可能不完整",)
+        report.warnings = ("畫面上的東西太多，沒有讀完，這次不能儲存。關掉用不到的圖表，再尋找一次",)
     if scan_related and platform in {"MT5", "BYBIT MT5", "原版MT5", "cTrader"}:
         related_keys = {
             "order_submit_buy", "order_submit_sell", "order_submit_button",

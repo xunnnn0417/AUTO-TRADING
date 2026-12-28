@@ -498,7 +498,7 @@ class DisplayTests(unittest.TestCase):
     def test_price_gap_sampler_codes(self):
         self.assertEqual(price_gap._sampled_symbol("GOLD"), "GOLD")
         self.assertEqual(price_gap._sampled_symbol("XAUUSD"), "XAUUSD")
-        self.assertEqual(price_gap._sampled_symbol("NAS100"), "NAS100|USTEC|US100")
+        self.assertEqual(price_gap._sampled_symbol("NAS100").split("|")[:4], ["NAS100", "USTEC", "US100", "NDX100"])
         line = next(x for x in price_gap.SAMPLER.splitlines() if x.startswith("keys ="))
         for base, keys in (("GOLD", ("XAUUSD", "GOLD")), ("XAUUSD", ("XAUUSD", "GOLD")),
                            ("NAS100|USTEC|US100", ("NAS100", "USTEC", "US100")),

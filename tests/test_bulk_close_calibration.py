@@ -79,6 +79,7 @@ class BulkCalibrationTests(unittest.TestCase):
     def test_preparation_only_opens_context_menu_at_saved_sl(self):
         windows = Mock()
         point = dict(x=0.5, y=0.5)
+        windows.row_point_now.side_effect = lambda _main, saved: saved      # the list did not move
         open_mt5_context(windows, 'bound-main', point)
         windows.right_click.assert_called_once_with('bound-main', point)
         windows.click.assert_not_called()

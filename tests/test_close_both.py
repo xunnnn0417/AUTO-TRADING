@@ -348,6 +348,45 @@ class CloseBothConfirmationTests(unittest.TestCase):
         self.assertEqual(dialog._shown_minutes(), 15)
         self.assertEqual(self.w.store.data["ui"]["rest_close_minutes"], 15)
 
+    def test_a_time_after_that_nights_early_rest_is_refused(self):
+        """12-24 the market rests at 02:45: 「03:00」 used to become 180 minutes
+        (the usual 06:00) and that night everything was closed at 23:45."""
+        taipei = timezone(timedelta(hours=8))
+        now = datetime(2026, 12, 24, 22, 0, tzinfo=taipei)
+        rests = gui.rest_starts_for({}, now)
+        self.assertIn(datetime(2026, 12, 25, 2, 45, tzinfo=taipei), rests)
+        for text in ("03:00", "05:40", "05：40", "02:45"):
+            self.assertIsNone(gui.rest_close_minutes_from_text(text, now, rests), text)
+            self.assertIn("12/25 是 02:45 休市", gui.rest_close_too_late(text, now, rests))
+        for text, minutes in (("02:07", 38), ("20", 20), ("180", 180), ("23:45", 180)):
+            self.assertEqual(gui.rest_close_minutes_from_text(text, now, rests), minutes, text)
+            self.assertEqual(gui.rest_close_too_late(text, now, rests), "")
+        # A usual night is as before, only the refusal says why.
+        now = datetime(2026, 12, 28, 22, 0, tzinfo=taipei)
+        rests = gui.rest_starts_for({}, now)
+        for text, minutes in (("05:40", 20), ("02:00", 240), ("01:59", None), ("06:30", None)):
+            self.assertEqual(gui.rest_close_minutes_from_text(text, now, rests), minutes, text)
+        self.assertIn("12/29 是 06:00 休市，填 06:30 會來不及", gui.rest_close_too_late("06:30", now, rests))
+
+    def test_the_settings_window_says_it_and_keeps_the_old_time(self):
+        self.w.store.data["ui"]["rest_close_minutes"] = 20
+        early = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=3)
+        late = f"{(early + timedelta(minutes=30)).astimezone(timezone(timedelta(hours=8))):%H:%M}"
+        with patch.object(self.w, "save_config") as saved, patch.object(gui, "rest_starts_for", return_value=[early]):
+            dialog = gui.RestCloseSettingsDialog(self.w)
+            self.addCleanup(dialog.close)
+            dialog.show()
+            dialog.minutes_picker.actions_by_value[None].trigger()
+            for box, save in ((dialog.custom_input, dialog._save_custom_text), (dialog.time_input, dialog._save_custom_time)):
+                dialog.custom_error.hide()
+                box.setText(late)
+                save()
+                self.assertFalse(dialog.custom_error.isHidden())
+                self.assertIn(f"填 {late} 會來不及平倉，沒有套用", dialog.custom_error.text())
+                self.assertIsNone(dialog.draft_minutes)
+            saved.assert_not_called()
+        self.assertEqual(self.w.store.data["ui"]["rest_close_minutes"], 20)
+
     def test_custom_minutes_and_time_follow_each_other(self):
         self.w.store.data["ui"]["rest_close_minutes"] = 20
         when = datetime(2026, 12, 1, 5, 40, tzinfo=timezone(timedelta(hours=8)))

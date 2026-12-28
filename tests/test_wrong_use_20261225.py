@@ -1741,7 +1741,7 @@ class AfterBothSidesAreInTests(unittest.TestCase):
 class PlainWordsTests(unittest.TestCase):
     def test_a_window_error_with_its_side_in_front_is_not_left_in_english(self):
         said = gui.plain_task_error(AutomationError("場外 MT5：No visible window matched: abc"))
-        self.assertEqual(said, "場外 MT5：找不到綁定的平台視窗，請先打開平台；視窗或帳號換過，就到「編輯」重新綁定。")
+        self.assertEqual(said, "場外 MT5：找不到綁定的平台視窗，請先打開平台；視窗、帳號或平台的語言換過，就到「編輯」重新綁定。")
 
     def test_the_two_window_errors_are_not_shown_in_english(self):
         said = gui.plain_task_error(AutomationError("No visible window matched: ^\\s*424242\\s*[-–]"))

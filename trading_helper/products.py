@@ -63,49 +63,64 @@ class IndexProduct:
     # platform JP225: ¥1, whole lots). The sheet's B43 says which one this
     # 方案 trades; the order panel's $ row still has to match it.
     other_contracts: tuple[Decimal, ...] = ()
+    # What LAB types in cTrader's product search after the codes above: every
+    # broker writes them in its own way (US100.cash, NDX100, NSDQ100).
+    search: tuple[str, ...] = ()
 
 
 INDEX_PRODUCTS: dict[str, IndexProduct] = {
     "NAS100": IndexProduct(
         "NAS100", "那斯達克 100", "US Nasdaq 100", Decimal("1"), 1,
-        Decimal("1"), ("NAS100", "USTEC", "US100"),
+        Decimal("1"), ("NAS100", "USTEC", "US100", "NDX100", "NASDAQ100",
+                       "NSDQ100", "USTECH100", "USTECH", "USA100"),
         ("NAS100", "那斯達克", "那斯達克100", "納斯達克", "納斯達克100"),
-        ("nasdaq", "us tech 100", "ustec", "nas100", "us100"),
+        ("nasdaq", "tech 100", "ustec", "nas100", "us100", "us 100", "nas 100",
+         "usa 100", "ndx", "nsdq", "tech100"),
+        search=("NDX", "NASDAQ", "NSDQ"),
     ),
     "US30": IndexProduct(
         "US30", "道瓊 30", "US Dow Jones 30", Decimal("1"), 1,
-        Decimal("1"), ("US30", "DJ30", "WS30"),
+        Decimal("1"), ("US30", "DJ30", "WS30", "DJI30", "DOW30", "USA30"),
         ("US30", "道瓊", "道瓊30", "道瓊工業"),
-        ("dow jones", "wall street 30", "us30", "dj30", "ws30"),
+        ("dow jones", "wall street", "us30", "dj30", "ws30", "us 30", "dow 30",
+         "usa 30", "dow30", "dji30"),
+        search=("DJI", "DOW"),
     ),
     # Full GooeyTrade names of the indices below are not known yet: they are
     # confirmed by keywords the first time an order panel shows them.
     "SPX500": IndexProduct(
         "SPX500", "標普 500", "", Decimal("1"), 1,
-        Decimal("1"), ("SPX500", "US500", "SP500", "USSPX500"),
+        Decimal("1"), ("SPX500", "US500", "SP500", "USSPX500", "USA500", "S&P500"),
         ("SPX500", "US500", "標普", "標普500"),
-        ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500"),
+        ("s&p 500", "s&p500", "spx", "us 500", "us500", "sp500", "sp 500", "usa 500"),
+        search=("SPX", "S&P"),
     ),
     # Lark (GooeyTrade) GER40 €1, JPN225 ¥100 per point per lot; Bybit MT5
     # GER40 €1 (0.1 lots, max 1,500), Nikkei225 ¥1 (whole lots, max 20,000).
     "GER40": IndexProduct(
         "GER40", "德指 40", "German DAX 40", Decimal("1"), 1,
-        Decimal("1"), ("GER40", "DE40", "DAX40", "GER30", "DE30"),
+        Decimal("1"), ("GER40", "DE40", "DAX40", "GER30", "DE30", "DEU40", "GERMANY40"),
         ("GER40", "DE40", "德指", "德國40", "DAX"),
-        ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30"),
-        "EUR",
+        ("dax", "germany 40", "germany 30", "ger40", "de40", "ger30", "german 40",
+         "ger 40", "de 40", "germany40", "deu40"),
+        "EUR", search=("DAX", "GERMANY"),
     ),
     "JPN225": IndexProduct(
         "JPN225", "日經 225", "Japan Nikkei 225", Decimal("1"), 1,
-        Decimal("100"), ("JPN225", "JP225", "NIKKEI225", "NI225"),
+        Decimal("100"), ("JPN225", "JP225", "NIKKEI225", "NI225", "JAPAN225", "NK225"),
         ("JPN225", "JP225", "日經", "日經225"),
-        ("nikkei", "japan 225", "jpn225", "jp225"),
-        "JPY", Decimal("1"), (Decimal("1"),),
+        ("nikkei", "japan 225", "jpn225", "jp225", "japan225", "jpn 225", "jp 225"),
+        "JPY", Decimal("1"), (Decimal("1"),), search=("NIKKEI", "JAPAN"),
     ),
 }
 
-# A different (smaller) contract under a similar name is never auto-confirmed.
+# A different (smaller) contract under a similar name is never auto-confirmed,
+# nor is a future, a fund, a bond or the company 「Nasdaq Inc」.
 _NAME_EXCLUDE = ("mini", "micro")
+_NAME_OTHER = re.compile(
+    r"\b(?:futures?|fut|inc|corp|plc|ltd|etf|shares?|stocks?|trust|funds?|bonds?|treasury|years?|yrs?"
+    r"|yields?|volatility|vix|equal|inverse|leveraged|ultra\w*|[2-5]x)\b"
+    r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[ -]?'?\d{2,4}\b")
 _CURRENCY_TEXT = {"EUR": "歐元", "JPY": "日圓"}
 
 _SUFFIXES = (".", "+", "-", "_")
@@ -236,11 +251,14 @@ def index_name_matches(product: IndexProduct, text) -> bool:
     """A broker's full instrument name plainly names THIS index (and no
     other index in the table). Used once per 方案 to confirm an unknown name."""
     name = " ".join(str(text or "").casefold().split())
-    if not name or any(word in name for word in _NAME_EXCLUDE):
+    if not name or any(word in name for word in _NAME_EXCLUDE) or _NAME_OTHER.search(name):
         return False
 
     def names(item: IndexProduct) -> bool:
-        return any(word in name for word in item.keywords)
+        # 「US 100」 is not in 「US 1000」 or 「Plus 100」.
+        return any(re.search(
+            (r"(?<![a-z])" + re.escape(word) + r"(?!\d)") if word[-1].isdigit() else re.escape(word),
+            name) for word in item.keywords)
 
     return names(product) and not any(
         names(other) for other in INDEX_PRODUCTS.values()

@@ -2138,9 +2138,10 @@ class WindowController:
                 return buttons[0]
         return None
 
-    def ctrader_pick_symbol(self, window: WindowInfo, codes: list[str], near=None) -> str:
+    def ctrader_pick_symbol(self, window: WindowInfo, codes: list[str], near=None, like=None) -> str:
         """Order panel's product menu -> search box -> the result named like
-        one of `codes` (tried in order). Returns the code picked, "" when
+        one of `codes` (tried in order), else the first one that is like()
+        the product (US100.cash), else the first. Returns the code typed, "" when
         nothing could be picked. Only the panel changes; the caller checks
         the product's full name before anything is typed - that decides."""
         import pyautogui
@@ -2186,7 +2187,7 @@ class WindowController:
                 pass
 
         try:
-            picked = self._ctrader_pick_from_menu(focused, codes, x, y, search_box)
+            picked = self._ctrader_pick_from_menu(focused, codes, x, y, search_box, like)
         except BaseException:
             close_menu()            # stopped half way: never leave it open
             raise
@@ -2194,7 +2195,7 @@ class WindowController:
             close_menu()
         return picked
 
-    def _ctrader_pick_from_menu(self, focused, codes, x, y, search_box) -> str:
+    def _ctrader_pick_from_menu(self, focused, codes, x, y, search_box, like=None) -> str:
         import pyautogui
         box = None
         for code in codes:
@@ -2236,6 +2237,8 @@ class WindowController:
                 # and does not when nothing is (IC: GER40).
                 rows = self._menu_has_rows(menu, box_rect)
                 if rows and time.monotonic() >= settle:
+                    if like is not None:
+                        exact = next((item for item in results if like(item.window_text())), None)
                     break
             if exact is not None:
                 exact.click_input()
@@ -2247,6 +2250,9 @@ class WindowController:
             else:
                 continue            # nothing listed for this code: the next one
             time.sleep(0.6)
+            closed_by = time.monotonic() + 1.5
+            while search_box(0) is not None and time.monotonic() < closed_by:
+                time.sleep(0.15)       # a slow computer
             if search_box(0) is None:  # the menu closed: a product was chosen
                 return code
         return ""
@@ -2355,6 +2361,32 @@ class WindowController:
                     "已停止，這一下沒有點。請把它關掉或移開再試。"
                 )
             time.sleep(0.1)
+
+    def row_point_now(self, window: WindowInfo, point: dict[str, float], row: int = 0, rect=None) -> dict[str, float]:
+        """The calibrated place in the position list, moved to where that cell
+        is now: the list was dragged higher, or a column moved. The very same
+        point when it still is on that line at the cell (or the one beside it:
+        SL and TP open the same window), or the list cannot be read.
+        rect: the cell, when it was read already (cTrader); else MT5's."""
+        try:
+            import win32gui
+            from .position_calibration import mt5_row_rect
+            if win32gui.IsIconic(window.handle):
+                return point
+            left, top, right, bottom = rect or mt5_row_rect(window.handle, row)
+            origin = win32gui.GetWindowRect(window.handle)
+            x, y = origin[0] + int(point["x_px"]), origin[1] + int(point["y_px"])
+            beside = right - left
+            if left - beside <= x < right + beside and top <= y < bottom:
+                return point
+            if not (origin[0] <= left < right <= origin[2] and origin[1] <= top < bottom <= origin[3]):
+                return point
+            x, y = (left + right) // 2 - origin[0], (top + bottom) // 2 - origin[1]
+            return dict(point, x_px=x, y_px=y, x=x / max(1, origin[2] - origin[0]), y=y / max(1, origin[3] - origin[1]))
+        except EmergencyStopped:
+            raise
+        except Exception:
+            return point
 
     def calibrated_place(self, window: WindowInfo, point: dict[str, float]):
         """(focused window, x, y) of a calibrated point, checked like a click

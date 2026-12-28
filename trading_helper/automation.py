@@ -16,7 +16,7 @@ from .products import (
     contract_record, platform_contract, foreign_money_reading, index_currency_block,
     index_product,
     learned_contract, lot_for_contract, same_contract, sheet_contract,
-    usd_per_point,
+    usd_per_point, ordinary_code,
 )
 from .test_mode import active_test_symbol_override, effective_test_symbol
 from .phase_timing_report import timed_call, timed_phase
@@ -315,28 +315,47 @@ class PlatformAutomation:
             pass
         label = product_name(target)
         self.log(f"{role_text} cTrader 下單面板不是 {label}，自動切換商品。")
-        failed = AutomationError(
-            f"{role_text} cTrader 自動切換商品沒有成功（搜尋不到 {label}，或切完商品名稱不對）；"
-            f"請在 cTrader 右邊下單面板手動選 {label}。沒看到下單面板的話，先把它打開、停在「Market」分頁。")
-        picked = self.windows.ctrader_pick_symbol(
-            window, port.ctrader_symbol_codes(platform, role, target),
-            near=_symbol_name_box(controls))
-        if not picked:
-            raise failed
-        deadline = time.monotonic() + 2.0
-        while True:   # the panel redraws its name a moment after the pick
-            try:
-                port._verify_instrument(
-                    platform, role, window, _controls=port._fresh_form_controls(window))
+        codes = port.ctrader_symbol_codes(platform, role, target)
+        tried, others = "、".join(codes), []
+        while codes:
+            picked = self.windows.ctrader_pick_symbol(
+                window, codes, near=_symbol_name_box(controls),
+                like=lambda code: ordinary_code(code, target))
+            # Nothing picked: a slow cTrader may have taken the last click late.
+            controls, other = self._ctrader_panel_after_pick(port, platform, role, window)
+            if not other:
+                if picked:
+                    self.learn_ctrader("code", platform, role, target, picked)
+                self.log(f"{role_text} cTrader 已切到 {picked or label}，商品名稱核對成功。")
+                self.switched_products[(platform, role)] = picked or label
+                return "switched"
+            if not picked:
                 break
+            # This broker lists something else under that code: the next one.
+            others += [other] if other not in others else []
+            codes = codes[codes.index(picked) + 1:]
+        why = (f"找到的是{'、'.join(others)}，LAB 不確定是不是 {label}" if others
+               else f"用 {tried} 都搜尋不到")
+        raise AutomationError(
+            f"{role_text} cTrader 自動切換商品沒有成功（{why}）；"
+            f"請在 cTrader 右邊下單面板手動選 {label}，再按一次。沒看到下單面板的話，先把它打開、"
+            "停在「Market」分頁。自己選好了還是跳這個，請截圖給做這個程式的人。")
+
+    def _ctrader_panel_after_pick(self, port, platform, role, window):
+        """(the panel's fields, "" or 「the name」 of what is there instead).
+        The panel redraws its name a moment after the pick."""
+        from .demo_broker_port import WrongProductError
+        deadline = time.monotonic() + 2.0
+        while True:
+            controls = port._fresh_form_controls(window)
+            try:
+                port._verify_instrument(platform, role, window, _controls=controls)
+                return controls, ""
             except WrongProductError as exc:
                 if time.monotonic() >= deadline:
-                    raise failed from exc
+                    shown = re.search("「[^」]+」", str(exc))
+                    return controls, shown.group() if shown else "別的商品"
                 time.sleep(0.25)
-        self.learn_ctrader("code", platform, role, target, picked)
-        self.log(f"{role_text} cTrader 已切到 {picked}，商品名稱核對成功。")
-        self.switched_products[(platform, role)] = picked
-        return "switched"
 
     def fill(
         self,
@@ -1851,6 +1870,8 @@ class PlatformAutomation:
                     points["position_order_lot_next"],
                     matched_row,
                 )
+                if isinstance(self.windows, WindowController):
+                    position_point = self.windows.row_point_now(bound_window, position_point, matched_row)
                 self.log(
                     f"MT5 唯讀持倉已唯一核對：單號 {matched_position.ticket}，"
                     f"{matched_position.symbol} {matched_position.direction} "

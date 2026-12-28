@@ -51,9 +51,9 @@ class CodesAndLineTests(unittest.TestCase):
 
     def test_codes_try_the_learned_one_first(self):
         self.assertEqual(self.port("JPN225").ctrader_symbol_codes("cTrader", "internal", "JPN225"),
-                         ["JPN225", "JP225", "NIKKEI225", "NI225"])
+                         ["JPN225", "JP225", "NIKKEI225", "NI225", "JAPAN225", "NIKKEI", "JAPAN"])
         self.assertEqual(self.port("JP225").ctrader_symbol_codes("cTrader", "internal", "JPN225"),
-                         ["JP225", "JPN225", "NIKKEI225", "NI225"])
+                         ["JP225", "JPN225", "NIKKEI225", "NI225", "JAPAN225", "NIKKEI", "JAPAN"])
         self.assertEqual(self.port().ctrader_symbol_codes("cTrader", "internal", "XAUUSD"),
                          ["XAUUSD", "GOLD"])
 
@@ -150,7 +150,7 @@ class CtraderSwitchTests(unittest.TestCase):
         self.picked = []
         self.learned = []
         windows = SimpleNamespace(
-            ctrader_pick_symbol=lambda window, codes, near=None: (
+            ctrader_pick_symbol=lambda window, codes, near=None, like=None: (
                 self.picked.append(codes) or self.pick_result))
         self.automation = PlatformAutomation.__new__(PlatformAutomation)
         self.automation.windows = windows
@@ -185,9 +185,11 @@ class CtraderSwitchTests(unittest.TestCase):
         self.assertEqual(self.automation.switched_products, {("cTrader", "internal"): "JP225"})
 
     def test_nothing_found_stops_with_what_to_do(self):
-        FakePort.wrong_checks = 1
+        FakePort.wrong_checks = 99
         self.pick_result = ""
-        with self.assertRaises(AutomationError) as caught:
+        clock = iter(range(100))
+        with patch.object(automation_module.time, "monotonic", lambda: next(clock)), \
+                self.assertRaises(AutomationError) as caught:
             self.ready()
         self.assertTrue(str(caught.exception).startswith("場內 cTrader 自動切換商品沒有成功"))
         self.assertIn("手動選 日經 225", str(caught.exception))

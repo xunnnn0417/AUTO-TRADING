@@ -101,7 +101,7 @@ from .waiting_text import set_waiting_label
 from . import crash_log
 from . import random_targets
 from .field_detection import inspect_uia_window
-from .calibration_scan import MT5_LANGUAGE, Candidate as ScanCandidate, ScanReport, inspect_all_targets
+from .calibration_scan import CT_ENGLISH, CT_OPEN_PANEL, MT5_LANGUAGE, Candidate as ScanCandidate, ScanReport, inspect_all_targets
 from .bulk_close_calibration import (
     targets as bulk_close_targets, is_bulk_key as is_bulk_close_key,
     inspect_bulk_targets, open_mt5_context, platform_windows as bulk_platform_windows,
@@ -227,7 +227,7 @@ MT5_TARGETS = [
     ("position_modify_confirm", "套用持倉 SL／TP"),
     ("position_sl_input", "持倉止損價格"),
     ("position_tp_input", "持倉止盈價格"),
-    ("position_order_lot", "場外持倉手數"),
+    ("position_order_lot", "已進場持倉手數"),
     ("position_order_row", "持倉列表 SL 欄"),
 ]
 CALIBRATION_TARGETS = {
@@ -1185,7 +1185,7 @@ def plain_task_error(exc) -> str:
     for the original text, and the record keeps it)."""
     text = plain_sheet_error(exc)
     for english, plain in (
-            ("No visible window matched", "找不到綁定的平台視窗，請先打開平台；視窗或帳號換過，就到「編輯」重新綁定。"),
+            ("No visible window matched", "找不到綁定的平台視窗，請先打開平台；視窗、帳號或平台的語言換過，就到「編輯」重新綁定。"),
             ("綁定帳號對應 0 個主視窗", "開著的都不是綁定的那個帳號。請在平台換回綁定的帳號；要換成現在這個，就到「編輯」重新綁定。"),
             ("Window title pattern is empty", "還沒綁定平台視窗，請到「編輯」按「綁定場內視窗」或「綁定場外視窗」。"),
             ("Invalid window title pattern", "綁定的視窗名稱規則有誤，請到「編輯」重新綁定視窗。")):
@@ -13758,7 +13758,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         raise AutomationError(
                             f"點到的不是 {platform} 的主視窗（「{shown}」），原綁定不變。"
                             + ("請點 MT5 的主視窗（標題開頭是帳號號碼；還沒登入要先登入）。" if platform == "MT5"
-                               else "請點 cTrader 的主視窗，不是它的下單或修改小視窗。")
+                               else "請點 cTrader 的主視窗，不是它的下單或修改小視窗；還沒登入要先登入。")
                         )
                     if platform_launch.opened_as_admin(target_pid):
                         raise AutomationError(platform_launch.as_admin_text(platform)
@@ -14691,7 +14691,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <ol>
               <li>選擇方案與場內／場外平台，先<a href="action:settings">設定試算表</a>。</li>
               <li>MT5／cTrader 是剛裝好的，先照<a href="#fresh_platform">這幾個設定</a>改一次。</li>
-              <li><a href="action:bind_internal">綁定場內</a>、<a href="action:bind_external">綁定場外</a>視窗；將交易平台視窗最大化。</li>
+              <li><a href="action:bind_internal">綁定場內</a>、<a href="action:bind_external">綁定場外</a>視窗；將交易平台視窗最大化。
+              校準建議用模擬帳戶：先綁定模擬帳戶、校準完，再換回原本的帳號重新綁定一次，位置會留著。</li>
               <li>從左到右依序<a href="action:calibrate_ctrader">校準 cTrader</a>、
               <a href="action:calibrate_mt5">校準 MT5</a> 或
               <a href="action:calibrate_tv">校準 TradingView</a>。
@@ -14749,7 +14750,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             <p>若還沒有方便測試的持倉，可前往
             <b>IC Markets 官方網站</b>申請模擬帳戶，分別選擇
             <b>cTrader</b> 與 <b>MetaTrader 5 (MT5)</b>，
-            在對應桌面平台登入後，再逐階段校準。
+            在對應桌面平台登入、回小幫手<b>綁定這個模擬帳戶</b>後，再逐階段校準。
             校準持倉列表不用有持倉；校準修改視窗時，請先自行開啟已有的
             <b>Demo 持倉</b>與它的修改視窗。
             不需要為了校準使用 Live 帳戶。校準掃描本身不會下單。</p>
@@ -15762,6 +15763,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.main_window_closed.emit()
 
 
+def _calibration_error(exc) -> str:
+    """plain_task_error() for the calibration window: 「編輯」 is behind it."""
+    return plain_task_error(exc).replace("就到「編輯」重新綁定", "按「關閉」回到「編輯」頁重新綁定")
+
+
 class CalibrationDialog(ThemedDialog):
     capture_finished = Signal(object)
     inspection_finished = Signal(object)
@@ -15802,7 +15808,9 @@ class CalibrationDialog(ThemedDialog):
             # Calibration clicks real platform controls (right-click menus,
             # the close-all button for its confirmation); a demo account makes
             # every step harmless.
-            demo_note = QLabel("⚠ 請先切到模擬帳戶再校準：校準會實際點擊平台上的按鈕和選單。")
+            demo_note = QLabel(
+                "⚠ 校準會實際點擊平台上的按鈕和選單，建議用模擬帳戶：先登入模擬帳戶、到「編輯」頁綁定它，再來校準。"
+                "換回原本的帳號後重新綁定一次就好，位置不用重做。")
             demo_note.setObjectName("calibrationDemoAccountNote")
             demo_note.setWordWrap(True)
             demo_note.setStyleSheet("color:#f0b36a;")
@@ -15973,26 +15981,26 @@ class CalibrationDialog(ThemedDialog):
                     "下面要有「交易」那排分頁（沒有就按 Ctrl+T）。"))
             if platform in {"MT5", "BYBIT MT5", "原版MT5"} and stage_index == 1:
                 card_layout.addWidget(_wrapped(
-                    "先在 MT5 按 F9 打開「新訂單」視窗，類型選「市場執行」。哪個商品都可以。"
+                    "先點一下 MT5，按 F9 打開「新訂單」（New Order）視窗，類型選「市場執行」（Market Execution）。"
+                    "哪個商品都可以。這個校準視窗擋到就拖開。"
                 ))
-                card_layout.addWidget(QLabel(
-                    "Bid／Ask 須分開框住完整數字。"
+                card_layout.addWidget(_wrapped(
+                    "預覽時，左右兩個大的報價數字要各有一個黃框。"
                 ))
             if platform == "cTrader" and stage_index == 0:
                 ctrader_hint = QLabel(
-                    "把 cTrader 放到最大，右邊的下單面板停在「Market」。"
+                    f"{CT_ENGLISH}。"
+                    f"把 cTrader 放到最大，右邊的下單面板停在「Market」（{CT_OPEN_PANEL}）。"
                     "止盈／止損要勾起來、保持展開，避免下單按鈕移位。哪個商品都可以。"
                 )
                 ctrader_hint.setWordWrap(True)
                 ctrader_hint.setObjectName("ctraderOrderPanelCalibrationHint")
                 card_layout.addWidget(ctrader_hint)
             if set(stage_keys)==set(POSITION_GRID_KEYS):
-                row_name="TP" if platform=="cTrader" else "SL"
                 where = ("cTrader 下面停在「Positions」" if platform == "cTrader"
                          else "MT5 下面停在「交易」分頁（沒有就按 Ctrl+T）")
                 card_layout.addWidget(_wrapped(
-                    f"{where}。沒有持倉也可以找，最多一筆；"
-                    f"有持倉時雙擊它的 {row_name} 會打開修改視窗。"
+                    f"{where}。沒有持倉也可以找，最多一筆。"
                 ))
                 if "position_close_button" in stage_keys:
                     close_help = QLabel(
@@ -16005,14 +16013,17 @@ class CalibrationDialog(ThemedDialog):
             elif set(stage_keys)==set(POSITION_EDIT_KEYS):
                 card_layout.addWidget(_wrapped(
                     "這一頁要先有一筆持倉："
-                    f"在平台上雙擊它的 {'TP' if platform == 'cTrader' else 'SL'}，"
+                    f"在平台上雙擊它的{' TP' if platform == 'cTrader' else '止損（S/L）'}，"
                     "修改視窗打開後再按尋找。"
+                    + ("裡面的 Stop loss、Take profit 1 都要勾起來。" if platform == "cTrader" else "")
                 ))
             if stage_keys == bulk_keys and bulk_keys:
                 # The close-all scope is a trading preference; it lives in the
                 # main automation row's gear settings, not in calibration.
-                hint = QLabel('每一欄按「自動尋找」；確認視窗的 Yes 要先開好平倉確認視窗。只記位置，不會平倉。'
+                hint = QLabel('先找「全部平倉」，再找 Yes。找 Yes 要用模擬帳戶、有一筆持倉：確認視窗程式會自己叫出來，'
+                              '只記位置，不會按 Yes。'
                               if platform == 'cTrader' else
+                              '要先做完 ③，MT5 的「一鍵交易」也要開著（Ctrl+O →「交易」分頁）。'
                               '每一欄按「自動尋找」：會在 SL 欄按右鍵並點開「批量操作」，不會點平倉。')
                 hint.setObjectName('bulkCloseCalibrationHint')
                 hint.setWordWrap(True)
@@ -16837,7 +16848,7 @@ class CalibrationDialog(ThemedDialog):
             if platform_launch.opened_as_admin(process_id_for_window(handle)):
                 raise ValueError(platform_launch.as_admin_text(self.platform))
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
+            QMessageBox.warning(self, "自動尋找欄位", _calibration_error(exc))
             return
         stage = set(self._stage_keys[self._calibration_tabs.currentIndex()])
         is_position_grid = stage == set(POSITION_GRID_KEYS)
@@ -16990,8 +17001,10 @@ class CalibrationDialog(ThemedDialog):
         details.resize(760, 580)
         panel = QVBoxLayout(details)
         heading = QLabel(
-            "先一次預覽全部黃色框，再選擇全選並儲存或關閉不儲存。"
+            "按 ① 看黃框有沒有框在對的欄位（可以多按幾次），對了再按 ② 儲存；框錯就關掉，重新找一次。"
+            if report.candidates else "這次沒有找到。照下面做完，關掉這個視窗，再按一次「自動尋找欄位」。"
         )
+        heading.setWordWrap(True)
         panel.addWidget(heading)
         if by_hand:
             hint = QLabel("照下面做完還是找不到：關掉這個視窗，按那一欄右邊的「手動擷取」（"
@@ -17005,7 +17018,8 @@ class CalibrationDialog(ThemedDialog):
         panel.addWidget(output)
         details.resize(780, 700)
         details.setProperty("fitHeight", 700)       # ①② stay on a low screen
-        status = QLabel("尚未預覽；預覽成功後才能儲存。")
+        status = QLabel("還沒預覽；先按 ① 才能儲存。")
+        status.setVisible(bool(report.candidates))
         panel.addWidget(status)
         preview_all_button = None
         if report.candidates:
@@ -17015,10 +17029,6 @@ class CalibrationDialog(ThemedDialog):
                 lambda: self.preview_all_inventory_candidates(details, report)
             )
             panel.addWidget(preview_all_button)
-        else:
-            panel.addWidget(QLabel(
-                "目前沒有可預覽或儲存的候選。請顯示目標欄位後重新掃描。"
-            ))
         commands = QHBoxLayout()
         save_button = QPushButton("② 全選並儲存", details)
         save_button.setEnabled(False)
@@ -17254,7 +17264,8 @@ class CalibrationDialog(ThemedDialog):
             else:
                 state["previewed"] = False
                 state["status"].setText(
-                    "預覽尚未成功完成，請重新預覽；尚無法儲存。"
+                    "這次不能儲存，原因看上面的「注意」。" if state["report"].warnings
+                    else "黃框沒有顯示成功，請再按一次 ①。"
                 )
             self._update_inventory_save_button(state)
         if self._candidate_preview_error:
@@ -17274,7 +17285,7 @@ class CalibrationDialog(ThemedDialog):
             if not target_pid:
                 raise ValueError("無法確認目標視窗所屬程序")
         except Exception as exc:
-            QMessageBox.warning(self, "游標檢查", plain_task_error(exc))
+            QMessageBox.warning(self, "游標檢查", _calibration_error(exc))
             return
         self._hover_running = True
         self.result.setText("倒數 4 秒；請把滑鼠移到交易平台的目標欄位內並停住。")
@@ -17643,7 +17654,7 @@ class CalibrationDialog(ThemedDialog):
             if open_confirmation and not (isinstance(button_point, dict) and button_point):
                 raise AutomationError("請先完成「全部平倉按鈕」那一欄。")
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
+            QMessageBox.warning(self, "自動尋找欄位", _calibration_error(exc))
             return
         if open_confirmation:
             box = QMessageBox(self)
@@ -17717,7 +17728,7 @@ class CalibrationDialog(ThemedDialog):
         if account.casefold() != "demo":
             raise AutomationError(
                 f"帳戶類型讀到「{account or '讀不到'}」，不是 Demo，沒有按「全部平倉」。"
-                "請切到模擬帳戶，或自己開好平倉確認視窗後再試。")
+                f"請換成模擬帳戶、有一筆持倉再試。已經是模擬帳戶還這樣：{CT_ENGLISH}。")
         found = find_ctrader_confirmation(window, self.app.windows.list_windows(), process_id_for_window)
         if found is None:
             controller.click(window, button_point)  # opens the confirmation (demo)
@@ -17729,8 +17740,9 @@ class CalibrationDialog(ThemedDialog):
                                                   process_id_for_window)
         if found is None:
             return {}, ("按下「全部平倉」後沒有出現確認視窗。需要至少一筆模擬持倉；"
-                        "也請到 cTrader 確認持倉狀態。如果持倉已經直接平掉了，"
-                        "代表 cTrader 關掉了平倉確認，請到它的 Settings 打開再試。"), None, None
+                        "也請到 cTrader 確認持倉狀態。如果持倉已經直接平掉了，代表平倉確認被關掉："
+                        "到 cTrader 的 Settings → Quick Trade，「Close all positions without warning」不要勾。"
+                        f"確認視窗明明有開：先按取消關掉它，{CT_ENGLISH}。"), None, None
         report = ScanReport(self.platform, (("bulk_close_confirm", "平倉確認視窗的 Yes"),))
         report.candidates["bulk_close_confirm"] = ScanCandidate("bulk_close_confirm", found["yes"], "")
         points = candidate_calibration_points(
@@ -17775,7 +17787,7 @@ class CalibrationDialog(ThemedDialog):
                 raise AutomationError("請先校準「③ 持倉列表」的 SL 欄，再自動尋找全關欄位。")
             main = _bound_broker_main(self.app, self.platform, self._bulk_window_role(), display_only=True)
         except Exception as exc:
-            QMessageBox.warning(self, "自動尋找欄位", plain_task_error(exc))
+            QMessageBox.warning(self, "自動尋找欄位", _calibration_error(exc))
             return
         self._inventory_running = True
         set_waiting_label(self.result, "正在開啟 MT5 右鍵選單並尋找全關欄位；不會點平倉……")
@@ -17886,7 +17898,7 @@ class CalibrationDialog(ThemedDialog):
             self.result.setText("已取消自動尋找；沒有儲存。")
             return
         if result.get("error"):
-            result["error"] = plain_task_error(result["error"])
+            result["error"] = _calibration_error(result["error"])
             self.result.setText(f"自動尋找失敗：{result['error']}")
             self._dismiss_preview_confirmation()
             self._restore_calibration_operation()
@@ -17906,7 +17918,8 @@ class CalibrationDialog(ThemedDialog):
             self._restore_calibration_operation()
             self._offer_manual_capture(
                 "自動尋找欄位",
-                where + "找不到「" + "、".join(result.get("missing") or []) + "」。"
+                where + "找不到「" + "、".join(
+                    str(name).split("：", 1)[-1] for name in result.get("missing") or []) + "」。"
                 + (f"\n{reason}" if reason else "")
                 + ("\n選單裡讀到的項目：" + "、".join(seen) if seen else ""),
             )
@@ -17969,7 +17982,7 @@ class CalibrationDialog(ThemedDialog):
         found = find_ctrader_confirmation(main, self.app.windows.list_windows(), process_id_for_window)
         if found is None:
             if ctrader_account_type(main) != "Demo":
-                raise AutomationError("不是模擬帳戶，不會自動按「全部平倉」；請自己開好確認視窗再查看。")
+                raise AutomationError("不是模擬帳戶，不會按「全部平倉」叫出確認視窗，所以看不到 Yes 的位置。其他位置照常可以看。")
             self.app.windows.click(main, points.get("bulk_close_button"))
             deadline = time.monotonic() + 3
             while found is None and time.monotonic() < deadline:
@@ -18359,24 +18372,51 @@ def rest_close_notice(data, now) -> str:
             "時間以 CME 慣例推算，跟平台不同請在「自訂」改。")
 
 
+def _rest_close_clock(text):
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", str(text or "").strip().replace("：", ":"))
+    return (int(match.group(1)), int(match.group(2))) \
+        if match and int(match.group(1)) < 24 and int(match.group(2)) < 60 else None
+
+
+def rest_close_too_late(text, now, rest_starts) -> str:
+    """What to say when the typed time is after the NEXT rest has begun
+    (05:40 on a night that closes at 02:45: it used to count for the day
+    after, and closed at a quite different time that night); else ""."""
+    clock = _rest_close_clock(text)
+    rest = min((t for t in rest_starts if t > now), default=None)
+    if clock is None or rest is None:
+        return ""
+    local = rest.astimezone(timezone(timedelta(hours=8)))
+    late = local.replace(hour=clock[0], minute=clock[1]) - local
+    if not timedelta(0) <= late <= timedelta(minutes=REST_CLOSE_CUSTOM_RANGE[1]):
+        return ""
+    return (f"{local:%m/%d} 是 {local:%H:%M} 休市，填 {clock[0]:02d}:{clock[1]:02d} 會來不及平倉，沒有套用。\n"
+            f"請填 {local:%H:%M} 以前的時間，或直接填休市前幾分鐘。")
+
+
 def rest_close_minutes_from_text(text, now, rest_starts=None):
     """「20」 -> 20 minutes; 「05:40」 -> minutes from 05:40 to the next rest
-    start (Taipei). None when it is not 1–240 minutes before a rest start."""
+    start (Taipei). None when it is not 1–240 minutes before a rest start, or
+    after the next one (rest_close_too_late)."""
     raw = str(text or "").strip().replace("：", ":")
     low, high = REST_CLOSE_CUSTOM_RANGE
     if raw.isascii() and raw.isdigit():
         value = int(raw)
         return value if low <= value <= high else None
-    match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
-    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+    typed = _rest_close_clock(raw)
+    if typed is None:
         return None
     taipei = timezone(timedelta(hours=8))
     if rest_starts is None:
         from .rest_reminders import rest_occurrences
         rest_starts = rest_occurrences({"enabled": True, "minutes": [60]}, now)
+    if rest_close_too_late(raw, now, rest_starts):
+        return None
     for start in sorted(t for t in rest_starts if t > now):
         local = start.astimezone(taipei)
-        clock = local.replace(hour=int(match.group(1)), minute=int(match.group(2)))
+        clock = local.replace(hour=typed[0], minute=typed[1])
+        if clock > local:                      # 23:45 before a rest at 02:45
+            clock -= timedelta(days=1)
         minutes = int((local - clock).total_seconds() // 60)
         if low <= minutes <= high:
             return minutes
@@ -18890,10 +18930,12 @@ class RestCloseSettingsDialog(ThemedDialog):
         if self.custom_input.isHidden():
             return
         now = datetime.now(timezone.utc)
-        minutes = rest_close_minutes_from_text(self.custom_input.text(), now, rest_starts_for(self._data(), now))
+        starts = rest_starts_for(self._data(), now)
+        minutes = rest_close_minutes_from_text(self.custom_input.text(), now, starts)
         if minutes is None:
             low, high = REST_CLOSE_CUSTOM_RANGE
-            self.custom_error.setText(f"請填 {low}–{high} 分鐘，或休市前 4 小時內的時間（例如 05:40）；尚未套用。")
+            self.custom_error.setText(rest_close_too_late(self.custom_input.text(), now, starts)
+                                      or f"請填 {low}–{high} 分鐘，或休市前 4 小時內的時間（例如 05:40）；尚未套用。")
             self.custom_error.show()
             return
         self.custom_error.hide()
@@ -18904,10 +18946,12 @@ class RestCloseSettingsDialog(ThemedDialog):
             return
         text = self.time_input.text().strip()
         now = datetime.now(timezone.utc)
-        minutes = rest_close_minutes_from_text(text, now, rest_starts_for(self._data(), now)) \
+        starts = rest_starts_for(self._data(), now)
+        minutes = rest_close_minutes_from_text(text, now, starts) \
             if (":" in text or "：" in text) else None
         if minutes is None:
-            self.custom_error.setText("請填休市前 4 小時內的時間（例如 05:40）；尚未套用。")
+            self.custom_error.setText(rest_close_too_late(text, now, starts)
+                                      or "請填休市前 4 小時內的時間（例如 05:40）；尚未套用。")
             self.custom_error.show()
             return
         self.custom_error.hide()

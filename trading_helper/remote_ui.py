@@ -990,12 +990,13 @@ class RemoteController(QObject):
                 names = [n for n, c in editor.profile_checks.items() if c.isChecked()]
                 if set(names) != set(request['profiles']):
                     raise ValueError('勾選方案已改變，請查看最新設定後再操作。')
-                from .gui import rest_starts_for
+                from .gui import rest_close_too_late, rest_starts_for
                 now = datetime.now(timezone.utc)
-                minutes = rest_close_minutes_from_text(request['time'], now,
-                                                       rest_starts_for(self.app.store.data, now))
+                starts = rest_starts_for(self.app.store.data, now)
+                minutes = rest_close_minutes_from_text(request['time'], now, starts)
                 if minutes is None:
-                    raise ValueError('請填 1–240 分鐘，或休市前 4 小時內的時間。')
+                    raise ValueError(rest_close_too_late(request['time'], now, starts)
+                                     or '請填 1–240 分鐘，或休市前 4 小時內的時間。')
                 editor.draft_minutes = minutes
                 editor._update_apply_button()
                 if op == 'apply':
