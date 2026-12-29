@@ -1280,12 +1280,56 @@ class WindowController:
                 else:
                     return self._refresh(window.handle)
         # Tell a locked / sleeping screen apart from an ordinary refusal.
-        locked = not self._interactive_desktop()
+        if not self._interactive_desktop():
+            raise AutomationError("電腦目前是鎖定或休眠畫面，無法把平台切到前景，已停止。")
+        front = int(user32.GetForegroundWindow() or 0)
+        front = self.window_program(front) if front else ""
+        if self._front_through_own_window(window.handle):
+            note_window_touch(f"「{front}」在最前面不讓切換，借小幫手的小視窗切過去了（{window.handle}）")
+            return self._refresh(window.handle)
+        note_window_touch(f"「{front}」在最前面不讓切換，平台切不過去（{window.handle}）")
         raise AutomationError(
-            "電腦目前是鎖定或休眠畫面，無法把平台切到前景，已停止。"
-            if locked else
             "平台視窗重試後仍無法取得焦點，已停止。請先將平台切到前景再試。"
         )
+
+    def _front_through_own_window(self, handle: int) -> bool:
+        """The last way to the front. With a program run as administrator in
+        front (also one without a window to see, like the PC maker's own
+        helpers) Windows refuses both ways above, and 休市平倉 tried 29 times
+        in vain (2026-12-29). A window that is being un-minimized still gets
+        the front: LAB does that with a tiny one of its own, outside the
+        screen, and may then pass the front on. The platform is only asked to
+        come forward, as before. No key, no click."""
+        front = int(user32.GetForegroundWindow() or 0)
+        if front and _window_pid_of(front) == _window_pid_of(handle):
+            return False        # its own order or confirm box is open
+
+        def in_front(wanted, seconds) -> bool:
+            deadline = time.monotonic() + seconds
+            while int(user32.GetForegroundWindow() or 0) != wanted:
+                self.emergency.guard()
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.015)
+            return True
+
+        with timed_phase('平台借小幫手切換'):
+            self.emergency.guard()
+            own = int(user32.CreateWindowExW(
+                WS_EX_TOOLWINDOW, "Static", None, WS_POPUP | 0x10000000,    # WS_VISIBLE
+                -32000, -32000, 1, 1, None, None, None, None) or 0)
+            if not own:
+                return False
+            try:
+                user32.ShowWindow(own, 7)       # SW_SHOWMINNOACTIVE
+                user32.ShowWindow(own, SW_RESTORE)
+                user32.SetForegroundWindow(own)
+                if not in_front(own, 0.22):
+                    return False
+                user32.SetForegroundWindow(handle)
+                return in_front(handle, 0.5)
+            finally:
+                user32.DestroyWindow(own)
 
     @staticmethod
     def _foreground_with_attached_input(handle) -> None:
