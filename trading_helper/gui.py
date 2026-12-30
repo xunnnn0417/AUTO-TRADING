@@ -146,8 +146,8 @@ from .ui_theme import (
 from .delayed_help import DelayedHoverHelp
 from .calibration_status import completion
 from .progress_ruler import (
-    AccountRuler, SHEET_RULER_REFERENCES, SHEET_NORMAL_TRADE_REFERENCES, calculate_ruler_from_sheet,
-    decimal_value, money,
+    AccountRuler, SHEET_RULER_REFERENCES, SHEET_NORMAL_TRADE_REFERENCES, account_size_note,
+    calculate_ruler_from_sheet, decimal_value, is_size_note, money,
 )
 from .window_chrome import (
     ClearButtonLineEdit, CompactTitleBar, FramelessNativeMixin,
@@ -905,6 +905,20 @@ class _FloatingToast(QLabel):
 # Per 方案: the 場內 SL/TP points LAB last set (at entry or by 同步) and the
 # position they are on.
 ENTERED_INTERNAL_KEY = "entered_internal_targets"
+
+
+def _take_gap_unknown(app) -> bool:
+    """The 場外 SL / TP just set are without the two brokers' price gap (an
+    index only). Told once, with that result."""
+    automation = getattr(app, "automation", None)
+    if getattr(automation, "index_gap_unknown", False) is not True:
+        return False
+    automation.index_gap_unknown = False
+    from .products import index_product
+    return index_product(getattr(getattr(app, "instruction", None), "symbol", "")) is not None
+
+
+GAP_UNKNOWN_TOAST_MS = 8000       # he has to look at the platform after it
 ENTRY_DONE_TOAST_MS = 3000  # 進場完成快訊（電腦＋手機）：只瞄第一行點差
 
 
@@ -2082,6 +2096,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.ctrader_learned.connect(self._store_ctrader_learned)
         self.signals.margin_reminder.connect(self._show_margin_reminder)
         self.automation.learned_callback = self.signals.ctrader_learned.emit
+        self.automation.kept_index_offset = AutoEntryJournal(
+            APP_DIR / "demo_auto_entry_journal.json").kept_index_offset
         self._build()
         # Style only our test helper widgets; all existing business callbacks remain intact.
         self.setStyleSheet(MAIN_THEME)
@@ -4081,7 +4097,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.log(message)
         if message.startswith("交易數值需調整："):
             reason = message.removeprefix("交易數值需調整：").split("\n", 1)[0]
-            QMessageBox.warning(self, *self._trade_value_message(reason))
+            title, text = self._trade_value_message(reason)
+            if is_size_note(reason):
+                # Until the sheet is changed every read finds it: one window
+                # a day (as 今日獲利目標已達成), then a 快訊.
+                shown = self.__dict__.setdefault("_daily_end_shown", set())
+                key = (self.profiles.active_name, self._trading_day_now(), reason)
+                if key in shown:
+                    self._flash_with_phone(text, 5000)
+                    return
+                shown.add(key)
+            QMessageBox.warning(self, title, text)
         elif message == str(InvalidInternalTakeProfit()):
             QMessageBox.warning(self, "請調整交易數值", message)
         elif getattr(self, "_refill_offer", False):
@@ -4387,6 +4413,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             data["platform"], data["role"], data["symbol"], data["value"],
         )
         self.save_config()
+        if data["kind"] == "contract" and not data["value"]:
+            self._refresh_random_tpsl()      # forgotten: the sheet's own lots again
 
     def _show_ctrader_decimal_suggestion(self, data: dict[str, str]) -> None:
         """GUI-thread-only user consent to switch THIS exact scheme."""
@@ -6558,8 +6586,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 ruler_values[tab_name] = self.reader.read_a1_values(
                     {**sheet, "worksheet": tab_name, "_worksheet_name_override": True}, list(cells))
             state, _reason = calculate_ruler_from_sheet(ruler_values, balance=value, daily_pnl=pnl)
-            result.update(kind="done", value=str(value), pnl=str(pnl), state=state,
-                          warnings="；".join(str(v).strip() for v in warnings.values() if str(v).strip()))
+            told = "；".join(str(v).strip() for v in warnings.values() if str(v).strip())
+            told = self._size_instead(told, ruler_values.get("運算區", {}).get("B2"), value, pnl)
+            result.update(kind="done", value=str(value), pnl=str(pnl), state=state, warnings=told)
         except Exception as exc:
             result.update(kind="error", error=plain_sheet_error(exc)[:300])
         if card is not None:
@@ -6641,7 +6670,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         card = self._close_followup_card(name) or self._after_close_cards().get(name)
         if card is not None:
             card["balance_verified"] = True
-            if (not self._daily_end_kind(result.get("warnings", ""))
+            told = result.get("warnings", "")
+            if (not self._daily_end_kind(told) and not is_size_note(told)
                     and self._queue_next_sl(card, lambda: self._after_close_background_done(result))):
                 return
         try:
@@ -7035,6 +7065,13 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _queue_auto_entry_result(self, report: dict) -> None:
         """Qt thread: wait for operation_minimized, then show the receipt."""
+        if _take_gap_unknown(self):
+            # In place, before remote_ui reads it: computer, phone and push alike.
+            report["message"] = (str(report.get("message") or "").rstrip("\n") + "\n" + self.GAP_UNKNOWN).lstrip("\n")
+            report["gap_unknown"] = True
+            if isinstance(report.get("push"), dict):
+                report["push"] = dict(report["push"], body="\n".join(
+                    part for part in (report["push"].get("body"), self.GAP_UNKNOWN) if part))
         self._remember_successful_expected_sl(report)
         QTimer.singleShot(
             450, self, lambda payload=dict(report): self._show_auto_entry_result(payload)
@@ -7258,8 +7295,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             text = str(report['title']) + "\n" + str(report.get('message') or '已完成。')
             self._auto_entry_receipt = None
             # 只是瞄一眼第一行的點差，不用停太久（使用者 2026-12-07）。
-            flash_toast(self, text, ENTRY_DONE_TOAST_MS, floating=True)
-            self._publish_balance_note("phone", text, duration=ENTRY_DONE_TOAST_MS)
+            shown = GAP_UNKNOWN_TOAST_MS if report.get("gap_unknown") else ENTRY_DONE_TOAST_MS
+            flash_toast(self, text, shown, floating=True)
+            self._publish_balance_note("phone", text, duration=shown)
             return
         # An independent window remains visible when the main LAB window
         # is automatically minimized after fill-both.
@@ -7868,7 +7906,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             except InvalidInternalTakeProfit as exc:
                 outcome = "failed"
                 reason = getattr(exc, "sheet_reason", "")
-                self.signals.status.emit("請確認每日獲利/虧損" if self._pnl_warning(reason) else "請修改場內餘額")
+                self.signals.status.emit("請確認每日獲利/虧損" if self._pnl_warning(reason)
+                                         else "請確認場內倉位" if is_size_note(reason) else "請修改場內餘額")
                 self.log("試算表已讀取，交易數值需調整。")
                 # The sheet's own reason (A20) when it has one; else the generic note.
                 if not getattr(exc, "_stale_sheet_read", False):
@@ -8066,7 +8105,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             except InvalidInternalTakeProfit:
                 raise
             except Exception as exc:
-                if self._daily_end_kind(getattr(exc, "sheet_reason", "")):
+                told = getattr(exc, "sheet_reason", "")
+                if self._daily_end_kind(told) or is_size_note(told):
                     raise
                 self.instruction = None
                 from .sheets import no_edit_permission_text
@@ -8227,6 +8267,28 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 raise
         self._start("讀取中", task, hide_during=False, pause_live=False)
 
+    def _day_end_or_size(self, config: dict, reason: str) -> str:
+        """(Task thread) 「已達到獲利目標」／「今日已達到每日最大虧損」 on a sheet
+        set to another account size is not about today: what to change there
+        instead. Anything else stays as the sheet says it."""
+        if not self._daily_end_kind(reason):
+            return reason
+        try:
+            cells = self.reader.read_a1_values(config, ["A6", "B2", "C6"])
+        except Exception:
+            return reason
+        return self._size_instead(reason, cells.get("B2"), cells.get("C6"), cells.get("A6"))
+
+    @staticmethod
+    def _size_instead(reason: str, size, balance, pnl) -> str:
+        kind = TradingHelperApp._daily_end_kind(reason)
+        note = account_size_note(size, balance, kind=kind, pnl=pnl) if kind else ""
+        if not note:
+            return reason
+        # (E12 may say something of its own: that stays)
+        return "；".join([note] + [part for part in reason.split("；")
+                                   if part.strip() and not TradingHelperApp._daily_end_kind(part)])
+
     def _read_sheet_task(self, retries: int = 0, *, include_trade_settings: bool = False,
                          settings_context=None, settings_config=None, recheck=None) -> None:
         # recheck: the 方案 context whose 餘額／今日盈虧 are checked after this
@@ -8259,17 +8321,19 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                             notes = self.reader.read_a1_values(settings_config, ["A20", "E12"])
                             sheet_reason = "；".join(str(notes.get(c, "")).strip()
                                                     for c in ("A20", "E12") if str(notes.get(c, "")).strip())
+                            sheet_reason = self._day_end_or_size(settings_config, sheet_reason)
                             reason = sheet_reason or reason
                         except Exception:
                             sheet_reason = ""
                         hint = getattr(self.reader, "other_tab_hint", None)
                         hint = hint(settings_config) if callable(hint) else ""
-                        if not isinstance(hint, str) or self._daily_end_kind(sheet_reason):
+                        told = bool(self._daily_end_kind(sheet_reason)) or is_size_note(sheet_reason)
+                        if not isinstance(hint, str) or told:
                             hint = ""
                         if reason and hint:
                             reason = reason.rstrip("。") + hint
                         exc.sheet_reason = sheet_reason
-                        if self._daily_end_kind(sheet_reason):
+                        if told:
                             exc.args = ("交易數值需調整：" + sheet_reason,)
                         elif hint and not isinstance(exc, InvalidInternalTakeProfit):
                             # The first thing he sees: it was only said at
@@ -8296,6 +8360,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.signals.sheet_note.emit(note_values.get("A12", ""))
             warnings = [str(note_values.get(cell, "")).strip() for cell in ("A20", "E12")]
             reason = "；".join(message for message in warnings if message)
+            reason = self._day_end_or_size(settings_config, reason)
             self.signals.sheet_validation.emit((settings_context, reason))
             if reason and not self._daily_end_kind(reason):
                 message = "交易數值需調整："+reason+"\n數值已保留，請調整並更新後再操作。"
@@ -8513,8 +8578,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._send_after_close_summary()
         elif kind and not switching:
             def tell_day_end():
+                if self._new_account_question_due():
+                    # Worked out from the other account's 初始餘額: asked first.
+                    self._new_account_pending["tell"] = (kind, tell_day_end)
+                    return
                 shown = self.__dict__.setdefault("_daily_end_shown", set())
-                key = (profile_name, self._trading_day_now(), kind)
+                key = (profile_name, self._trading_day_now(), kind, self._internal_account())
                 if key not in shown:          # every sheet read checks: tell once
                     shown.add(key)
                     self._after_close_notice(*self._daily_end_copy(profile_name, kind))
@@ -8793,11 +8862,22 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         balance = item.internal_balance if item is not None else decimal_value(preview.get("internal_balance"))
         if balance is None or not balance.is_finite():
             return ""
+        if floor <= balance <= goal:
+            return ""
+        other_size = account_size_note(limits.get("B2"), balance)
+        if other_size:
+            return other_size
         if balance > goal:
             return f"場內餘額高於帳號獲利目標 {money(goal)}。"
-        if balance < floor:
-            return f"場內餘額低於最大虧損線 {money(floor)}。"
-        return ""
+        return f"場內餘額低於最大虧損線 {money(floor)}。"
+
+    @staticmethod
+    def _balance_fix_text(detail: str) -> str:
+        """The reason and what to do about it: the balance is to be changed,
+        except when it is right and the sheet is set to another size."""
+        if is_size_note(detail):
+            return detail.rstrip("。") + "。"
+        return detail + "請確認並修改場內餘額，更新成功後再操作。"
 
     def _refresh_balance_warning(self, *_args: object) -> None:
         reason = self._balance_range_warning()
@@ -8812,7 +8892,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # A sheet note about 每日獲利/虧損 puts the "!" on that field instead.
         on_pnl = active and self._pnl_warning(detail)
         self.balance_warning_badge.setVisible(active and not on_pnl)
-        self.balance_warning_badge.setToolTip(detail+"請確認並修改場內餘額，更新成功後再操作。")
+        self.balance_warning_badge.setToolTip(TradingHelperApp._balance_fix_text(detail))
         pnl_badge = getattr(self, "pnl_warning_badge", None)
         if pnl_badge is not None:
             pnl_badge.setVisible(bool(on_pnl))
@@ -8834,6 +8914,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         kind = cls._daily_end_kind(reason)
         if kind:
             return cls._daily_end_copy("", kind)
+        if is_size_note(reason):
+            return "請確認試算表的場內倉位", reason + "。"
         if cls._pnl_warning(reason):
             return ("請確認每日獲利/虧損",
                     reason + "。\n請確認平台實際數值後修改並更新，再操作。")
@@ -8847,8 +8929,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if sheet_warning is not None and sheet_warning[0] == self._trade_settings_context():
             QMessageBox.warning(self, *self._trade_value_message(sheet_warning[1]))
             return
-        QMessageBox.warning(self, "請修改場內餘額",
-            self._balance_range_warning_detail()+"請確認並修改場內餘額，更新成功後再操作。")
+        detail = self._balance_range_warning_detail()
+        QMessageBox.warning(self, "請確認試算表的場內倉位" if is_size_note(detail) else "請修改場內餘額",
+                            TradingHelperApp._balance_fix_text(detail))
 
     def _clear_verified_input_warnings(self, item: TradeInstruction) -> None:
         """Only a successful sheet read, matching the current draft, releases a latch."""
@@ -10832,12 +10915,29 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, "讀取場內餘額", self._balance_read_message)
             return
         value = Decimal(result["value"]).quantize(Decimal("0.01"))
-        before_start = self._day_start_record()
+        before_start, account_changed = self._day_start_record(), False
         if origin in ("main", "side", "phone", "sync"):
+            account_changed = self._use_known_day_start()
+            stood = self._sheet_internal_balance()
             self._maybe_record_day_start(value, fill_pnl=False, notify=False)
+            if self._sheet_internal_balance() != stood:
+                # A close was written while its question was open: the balance
+                # read before is old and must not be written over it.
+                text = "回答時場內餘額有變動，這次讀到的舊餘額沒有套用，請重新讀取。"
+                self._balance_read_message = text
+                if origin == "sync":
+                    self._sheet_balance_sync_manager.finish(text)
+                    return
+                self._cancel_balance_reentry()
+                self.log(text)
+                self._publish_balance_note(origin, text, duration=5000)
+                return
+            if self._day_start_of_other():
+                self._ask_new_account_later(value)      # written as before until answered
         record = self._day_start_record()
         tilde, minus, _body = self._split_balance_prefix(self.parameter_inputs["internal_balance"].text())
-        calculate = record is not None and (pnl_pending or (before_start is None and not (tilde or minus)))
+        calculate = record is not None and (pnl_pending or account_changed
+                                            or (before_start is None and not (tilde or minus)))
         sheet = self._sheet_internal_balance()
         same_balance = sheet is not None and abs(sheet - value) < Decimal("0.01")
         pnl = (value - record[0]).quantize(Decimal("0.01")) if calculate else None
@@ -10994,12 +11094,178 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         except (KeyError, InvalidOperation, ValueError):
             return None
 
+    def _internal_account(self, config=None) -> str:
+        """The account 場內 is bound to, 「cTrader 1234567」 ("" = not known)."""
+        try:
+            if config is None:
+                config, platform = self.store.data, self.internal_platform.currentText()
+            else:
+                platform = str((config.get("ui") or {}).get("internal_platform", "") or "")
+            saved = (config.get("platforms") or {}).get(platform) or {}
+            number = str((saved.get("account_number") or {}).get("internal", "") or "").strip()
+            if not number and "MT5" in platform.upper():
+                match = re.match(r"\s*(\d+)", str((saved.get("window_title") or {}).get("internal", "") or ""))
+                number = match.group(1) if match else ""
+            return f"{platform} {number}" if number else ""
+        except Exception:
+            return ""
+
+    # ---- 同一個方案換了帳號 (2026-12-30): today's 初始餘額 is the account's
+    # before. LAB never decides by itself that a new account starts at its
+    # balance of now - it may have lost today already, and 每日最大虧損 would
+    # let the next trade through. The balance is written and checked as
+    # always; then it asks, once per change of account.
+    def _day_start_of_other(self) -> bool:
+        """Today's 初始餘額 was recorded for another account than the one 場內
+        is bound to now. (A record without an account and the 「測試」 方案
+        count as before.)"""
+        if is_test_profile(self.profiles.active_name):
+            return False
+        record = self.store.data.get("ui", {}).get("day_start_balance")
+        if self._day_start_record() is None or not isinstance(record.get("account"), str) or not record["account"]:
+            return False
+        return self._internal_account() not in ("", record["account"])
+
+    def _known_day_start(self, account: str):
+        """The 初始餘額 already recorded today for this account - before this
+        方案 changed to another one, or in another 方案. None = none, or not
+        the same everywhere."""
+        records, active = [], self.profiles.active_name
+        for name in self.profiles.names():
+            if name != active and is_test_profile(name):
+                continue
+            try:
+                ui = (self.store.data if name == active else self.profiles.load_profile(name)).get("ui") or {}
+            except Exception:
+                continue
+            others = ui.get("day_start_others")
+            records += [ui.get("day_start_balance"), *(others if isinstance(others, list) else ())]
+        today = self._trading_day_now()
+        found = {decimal_value(one.get("value")) for one in records
+                 if isinstance(one, dict) and one.get("day") == today and one.get("account") == account}
+        return found.pop() if len(found) == 1 else None
+
+    def _use_known_day_start(self) -> bool:
+        """場內餘額 was read for another account than today's 初始餘額 is of:
+        use the one it has already. False = it stays as it is, and is asked
+        about once this read is over (see _offer_new_account_start)."""
+        if not self._day_start_of_other():
+            return False
+        known = self._known_day_start(self._internal_account())
+        if known is None:
+            return False
+        self._record_day_start(self.profiles.active_name, known)
+        self._flash_with_phone(f"場內換了帳號，今天初始餘額改用這個帳號今天記過的 {known:,.2f}", 4000)
+        return True
+
+    def _new_account_key(self):
+        return self.profiles.active_name, self._internal_account(), self._trading_day_now()
+
+    def _new_account_question_due(self) -> bool:
+        pending = getattr(self, "_new_account_pending", None)
+        return pending is not None and pending["key"] == self._new_account_key() and self._day_start_of_other()
+
+    def _ask_new_account_later(self, value) -> None:
+        """Ask when nothing is running any more: a question in the middle of
+        the read kept 平倉 and 休市平倉 waiting for its answer."""
+        key = self._new_account_key()
+        if key in self.__dict__.setdefault("_new_account_asked", set()):
+            return
+        waiting = getattr(self, "_new_account_pending", None) is not None
+        self._new_account_pending = {"key": key, "value": value, "until": time.monotonic() + 180}
+        if not waiting:
+            QTimer.singleShot(300, self, self._offer_new_account_start)
+
+    def _cash_busy(self) -> bool:
+        """Something is being read, written, entered or closed right now."""
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        return bool(not self.can_update() or self._trade_settings_busy or self._close_followup_live()
+                    or self._fill_task_lock.locked() or (manager is not None and manager.busy)
+                    or any(getattr(self, name, None) for name in (
+                        "_sheet_read_pending", "_balance_read_running", "_balance_reentry_pending",
+                        "_margin_wait_token")))
+
+    def _offer_new_account_start(self) -> None:
+        pending = getattr(self, "_new_account_pending", None)
+        if pending is None:
+            return
+        due, late = self._new_account_question_due(), time.monotonic() > pending["until"]
+        if not due or late:
+            self._new_account_pending = None
+            if due:
+                self._tell_day_end_left(pending)
+            return
+        value, cash = pending["value"], self._cash_reference_values()
+        shown = cash[0]
+        # (LAB leaves the balance in its box when a sheet at its goal is
+        # read: the number that stands on the sheet waits for nothing)
+        draft = any(text and (there is None or decimal_value(text) != there) for text, there in (
+            (self.parameter_inputs[key].text().strip(), there)
+            for key, there in zip(("internal_balance", "daily_pnl"), cash)))
+        if draft:       # a read by hand: its check is to be pressed first
+            pending["until"] = time.monotonic() + 180
+        if (draft or self._cash_busy() or QApplication.activeModalWidget() is not None
+                or shown is None or abs(Decimal(str(shown)) - value) >= Decimal("0.01")):
+            QTimer.singleShot(300, self, self._offer_new_account_start)
+            return
+        self._new_account_pending = None
+        self._new_account_asked.add(pending["key"])
+        if self._ask_new_account_day_start(value, self._day_start_record()[0]):
+            self._set_new_account_start(pending["key"], value)
+            return
+        text = ("今日盈虧目前還是用前一個帳號的初始餘額算的。\n"
+                "請到設定把「今天初始餘額」改成這個帳號今天開始時的餘額，再重新讀取。")
+        self.log(text.replace("\n", ""))
+        self._flash_with_phone(text, 6000)
+        if pending["key"] == self._new_account_key():
+            self._tell_day_end_left(pending)
+
+    def _tell_day_end_left(self, pending) -> None:
+        """今日達標／虧滿 waited for the answer: told now if it still stands."""
+        kind, tell = pending.get("tell", ("", None))
+        if kind and self._daily_end_kind(self._balance_range_warning_detail()) == kind:
+            tell()
+
+    def _set_new_account_start(self, key, value) -> None:
+        """「還沒」: value was its 初始餘額 of today. A close while the question
+        was open counts from it (never written over with the old balance)."""
+        if key != self._new_account_key() or not self._day_start_of_other():
+            self._new_account_asked.discard(key)         # another 方案 or account now: ask again there
+            return
+        if self._cash_busy():
+            QTimer.singleShot(300, self, lambda: self._set_new_account_start(key, value))
+            return
+        self._record_day_start(self.profiles.active_name, value)
+        balance, pnl = self._cash_reference_values()
+        today = None if balance is None else (Decimal(str(balance)) - value).quantize(Decimal("0.01"))
+        if today is not None and pnl != today:
+            self._update_cash_by_itself({"daily_pnl": today})
+
+    def _ask_new_account_day_start(self, value, before) -> bool:
+        """True = nothing closed on this account today: it starts at value."""
+        box = QMessageBox(self)
+        box.setWindowTitle("今天的初始餘額")
+        box.setProperty("phoneDialog", True)
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"場內換成另一個帳號了，目前場內餘額：{value:,.2f}\n"
+                    f"今天的初始餘額 {before:,.2f} 是前一個帳號的。\n"
+                    "這個帳號今天平倉過了嗎？")
+        traded = box.addButton("平倉過了，我自己設定初始餘額", QMessageBox.RejectRole)
+        fresh = box.addButton(f"還沒，以 {value:,.2f} 為起點，今日盈虧 0.00", QMessageBox.AcceptRole)
+        box.setDefaultButton(traded)
+        box.exec()
+        return box.clickedButton() is fresh
+
     def _day_start_tooltip(self) -> str:
         if getattr(self, "_day_start_button_state", "idle") == "ready":
             return "按一下更新寫回試算表"
         record = self._day_start_record()
         if record is None:
             return "今天還沒有初始餘額：休市後第一次讀取場內餘額時會問你"
+        if self._day_start_of_other():
+            return ("今天的初始餘額還是前一個帳號的：請到設定改成這個帳號的"
+                    if self._new_account_key() in getattr(self, "_new_account_asked", ())
+                    else "場內換了帳號，今天的初始餘額還是前一個帳號的：按一下讀取，會問你")
         value, at = record
         return (f"今天初始餘額 {value:,.2f}（{at} 記錄）\n"
                 "按一下：目前餘額 − 初始餘額，填入每日獲利/虧損")
@@ -11172,13 +11438,24 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _record_day_start(self, name: str, value) -> None:
         record = {"day": self._trading_day_now(), "value": str(value),
                   "at": datetime.now().strftime("%m/%d %H:%M")}
+
+        def keep(ui, account):
+            # The accounts before keep theirs of today (bound back: used again).
+            record["account"] = account
+            others = ui.get("day_start_others")
+            others = [one for one in (*(others if isinstance(others, list) else ()), ui.get("day_start_balance"))
+                      if isinstance(one, dict) and one.get("day") == record["day"]
+                      and isinstance(one.get("account"), str) and one["account"] not in ("", account)]
+            ui["day_start_balance"] = record
+            ui["day_start_others"] = list({one["account"]: one for one in others}.values())[-10:]
+
         if name == self.profiles.active_name:
-            self.store.data.setdefault("ui", {})["day_start_balance"] = record
+            keep(self.store.data.setdefault("ui", {}), self._internal_account())
             self.store.save()
             self.profiles.save_profile(name, self.store.data)
         else:
             config = self.profiles.load_profile(name)
-            config.setdefault("ui", {})["day_start_balance"] = record
+            keep(config.setdefault("ui", {}), self._internal_account(config))
             self.profiles.update_other_profile(name, config)
         if name == self.profiles.active_name:
             self._set_balance_button_state(getattr(self, "_balance_button_state", "idle"))
@@ -11901,9 +12178,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # An index: the two brokers' price gap at this fill (gold: None).
         from .products import index_quote_offset
         offset = index_quote_offset(item.symbol, gap["gap"] if gap else None, pos.entry_price)
-        if offset is not None:
-            self.automation.__dict__.setdefault("index_offsets", {})[
-                str(item.symbol).upper()] = (offset, time.time())
+        if offset is not None and (role == "internal" or mt5_terminal):
+            # Kept as 場外 - 場內. Entering 場外, the MT5 is 場內's: the other
+            # way round, and only when it is this 方案's own 場內.
+            self.automation.__dict__.setdefault("index_offsets", {})[str(item.symbol).upper()] = (
+                offset if role == "internal" else -offset, time.time(), profile)
         result = dict(role=role, platform=platform,
                       _repeat_expected_sl=dict(profile=profile,sheet_url=sheet_url,context=self._expected_sl_repeat_signature(profile,sheet_url,item),
                                                points=str(item.expected_sl_points)) if item.expected_sl_points is not None else None,
@@ -12167,6 +12446,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, "請核對場外持倉", self.SYNC_SENT_ONLY + "。\n" + body)
             return
         body = f"場外止損／止盈已依場內進場價 {pending['entry']} 調整好。"
+        if done.get("gap_unknown"):
+            body += "\n" + self.GAP_UNKNOWN
         external = getattr(self, "_last_single_external", None)
         if external and external[0] is not None:
             from .entry_status_report import entry_spread_line
@@ -12752,28 +13033,38 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 remember_internal=lambda targets: self.signals.internal_targets_set.emit(
                     (profile, targets)),
                 internal_left=left)
-        result = self.automation.sync_external_sl_tp(
-            item,
-            internal_platform=internal_platform,
-            external_platform=external_platform,
-            entry_price_override=entry_price_override,
-            **options,
-        )
+        try:
+            result = self.automation.sync_external_sl_tp(
+                item,
+                internal_platform=internal_platform,
+                external_platform=external_platform,
+                entry_price_override=entry_price_override,
+                **options,
+            )
+        except Exception:
+            _take_gap_unknown(self)          # not the next result's
+            raise
         last = getattr(self.automation, "last_sync", None)
         self._manual_sync_done = dict(
             last if isinstance(last, dict) else {}, mismatch=bool(result), left=told[-1] if told else "")
+        if _take_gap_unknown(self):
+            self._manual_sync_done["gap_unknown"] = True
         if result:
             self.signals.external_price_result.emit(result)
 
     # Sent, but the position itself does not show the new values (yet).
     SYNC_SENT_ONLY = "場外 SL／TP 已送出，還沒讀到新數值，請核對持倉"
+    # An index is quoted differently at each broker and LAB has no measured gap.
+    GAP_UNKNOWN = "兩家報價差沒有紀錄，請看一下場外的止損止盈位置"
 
     def _manual_sync_finished(self, outcome) -> None:
         """同步場外 SL／TP pressed by hand said nothing when it went well
         (使用者 2026-12-24). Now a 快訊 on the computer and the phone; pressed on
         the phone, remote_ui pushes manual_sync_message too."""
-        if not isinstance(outcome, dict) or outcome.get("name") != "同步場外止盈止損":
+        if not isinstance(outcome, dict) or outcome.get("name") not in ("同步場外止盈止損", "同步到場外"):
             return
+        if outcome["name"] == "同步到場外" and getattr(self, "_other_device_sync", None):
+            return              # _other_device_sync_finished tells that one
         done, self._manual_sync_done = getattr(self, "_manual_sync_done", None), None
         self.manual_sync_message = None
         if outcome.get("status") != "completed" or not done:
@@ -12783,15 +13074,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         title = ("場內／外" if done.get("internal") else "場外") + " SL／TP 已同步"
         prices = f"場外止損 {done['sl']} · 止盈 {done['tp']}" if done.get("sl") and done.get("tp") else ""
-        self.manual_sync_message = (title, done["left"] or prices)
+        gap = self.GAP_UNKNOWN if done.get("gap_unknown") else ""
+        prices = "\n".join(part for part in (prices, gap) if part)
+        self.manual_sync_message = (
+            title, "\n".join(part for part in (done["left"], gap) if part) if done["left"] else prices)
         if done.get("read_back") is False:
             self.manual_sync_message = (self.SYNC_SENT_ONLY, prices)
             self._flash_with_phone(f"{self.SYNC_SENT_ONLY}\n{prices}", 8000, floating=True)
             return
-        if done["left"]:
+        if done["left"] and not gap:
             return              # 「這次只改了場外…」 is on the screen already
         self._flash_with_phone("\n".join(part for part in (title, prices) if part),
-                               ENTRY_DONE_TOAST_MS, floating=True)
+                               GAP_UNKNOWN_TOAST_MS if gap else ENTRY_DONE_TOAST_MS, floating=True)
 
     def sync_external_sl_tp(self) -> None:
         internal_platform = self.internal_platform.currentText()
@@ -13465,7 +13759,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if getattr(self, "_sheet_read_pending", False):
             raise AutomationError("正在讀取試算表，請等待本次讀取完成後再操作。")
         if self._balance_warning_active():
-            raise AutomationError("請確認並修改場內餘額，更新成功後再操作。")
+            detail = self._balance_range_warning_detail()
+            raise AutomationError(TradingHelperApp._balance_fix_text(detail if is_size_note(detail) else ""))
         if getattr(self, "_trade_settings_busy", False):
             raise AutomationError("設定更新完成後，請再操作。")
         if self.instruction is None:
@@ -18657,11 +18952,17 @@ class RestCloseSettingsDialog(ThemedDialog):
         layout.addWidget(divider)
         self._show_day_start()
 
+    def _day_start_shown(self):
+        """Today's 初始餘額 of the account bound now (None = none yet)."""
+        other = getattr(self.app, "_day_start_of_other", None)
+        return None if callable(other) and other() else self.app._day_start_record()
+
     def _show_day_start(self) -> None:
-        record = self.app._day_start_record()
+        record = self._day_start_shown()
         if record is None:
             self.day_start_input.setText("")
-            self.day_start_when.setText("今天還沒有記錄")
+            self.day_start_when.setText("這個帳號今天還沒有記錄" if self.app._day_start_record() is not None
+                                        else "今天還沒有記錄")
             return
         value, at = record
         self.day_start_input.setText(f"{value:,.2f}")
@@ -18679,7 +18980,7 @@ class RestCloseSettingsDialog(ThemedDialog):
 
     def _save_day_start(self) -> bool:
         text = without_commas(halfwidth_number_text(self.day_start_input.text())).strip()
-        record = self.app._day_start_record()
+        record = self._day_start_shown()
         if not text:
             self._show_day_start()        # emptied: keep the current record
             self.day_start_error.hide()
@@ -18851,7 +19152,7 @@ class RestCloseSettingsDialog(ThemedDialog):
         """「儲存」: today's 初始餘額 and the 隨機 range, then close (the other
         items are saved as they are chosen)."""
         if self.day_start_input is not None:
-            record = self.app._day_start_record()
+            record = self._day_start_shown()
             shown = "" if record is None else f"{record[0]:,.2f}"
             if self.day_start_input.text().strip() not in ("", shown):
                 self._save_day_start()

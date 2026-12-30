@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from .calendar_events import TAIPEI, UTC, format_event_time
 from .event_summary import event_summary, trading_session
-from .progress_ruler import AccountRuler, money
+from .progress_ruler import AccountRuler, is_size_note, money
 from .ui_theme import themed_icon
 from .sidebar_geometry import ensure_native_sidebar
 from .compact_controls import HoverStageCombo
@@ -759,7 +759,7 @@ class SideQuickPanel(QWidget):
             balance, _ = self.app._cash_reference_values()
             numbers = '' if balance is None else '場內餘額：'+money(balance)
             reason = self.app._balance_range_warning_detail()
-            message = reason+'\n請確認並修改數值，更新後再操作。'
+            message = reason.rstrip('。')+'。' if is_size_note(reason) else reason+'\n請確認並修改數值，更新後再操作。'
         for label, text in ((self.warning_title, title), (self.warning_numbers, numbers), (self.warning_text, message)):
             if label.text() != text:
                 label.setText(text)

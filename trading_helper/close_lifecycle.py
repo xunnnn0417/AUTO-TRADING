@@ -4,6 +4,7 @@ from decimal import Decimal
 import time
 from types import SimpleNamespace
 from PySide6.QtCore import QTimer
+from .progress_ruler import is_size_note
 
 
 def entered_again_after(app, name, card) -> bool:
@@ -55,7 +56,8 @@ class CloseLifecycleMixin:
                 or card.get('next_sl_status') in ('updated','unchanged','unavailable','ask')):
             return False
         name=card['profile']
-        if name==self.profiles.active_name and self._daily_end_kind(self._balance_range_warning_detail()):
+        told=self._balance_range_warning_detail() if name==self.profiles.active_name else ''
+        if self._daily_end_kind(told) or is_size_note(told):   # (a sheet of another size: no SL to prepare from it)
             return False
         jobs=self.__dict__.setdefault('_next_sl_jobs',{})
         if name in jobs:

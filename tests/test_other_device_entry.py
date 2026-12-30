@@ -317,6 +317,40 @@ class PlatformChoiceTests(unittest.TestCase):
                          (w.profiles.active_name, str(w._require_instruction().symbol)))
         self.assertIn("multiplier", entry)
 
+    def test_an_index_gap_is_kept_as_outside_minus_inside(self):
+        # 場外 alone on cTrader is compared with 場內's MT5: the other way
+        # round, and only when that MT5 is this 方案's own 場內.
+        import dataclasses
+        from types import SimpleNamespace as NS
+        from trading_helper import price_gap
+        from trading_helper.auto_entry import AutoEntryWorkflow
+        from test_index_products import read
+        w = self.w
+        item = dataclasses.replace(read("NAS100"), sheet_direction="SELL")
+        w.instruction = item
+        quote = {"internal": dict(bid=26601.75, ask=26602.55), "external": dict(bid=26590.8, ask=26591.6)}
+        for role, fill, terminal, kept in (
+                ("internal", "26590.8", "x", D("10.95")), ("external", "26602.55", "x", D("10.95")),
+                ("external", "26602.55", "", None)):
+            sampler = NS(error="", stop=lambda: None, around=lambda when: [],
+                         nearest=lambda when, role=role: dict(quote[role], symbol="NAS100", server="Live"))
+            w.automation.__dict__.pop("index_offsets", None)
+            with self.subTest(role=role, terminal=terminal), \
+                    patch.object(gui.DemoUiBrokerPort, "submit_once"), \
+                    patch.object(AutoEntryWorkflow, "prepare_single",
+                                 return_value=dict(account=None, key="k", before=(), symbol="NAS100")), \
+                    patch.object(AutoEntryWorkflow, "run_single",
+                                 return_value=NS(entry_price=D(fill), ticket="T1")), \
+                    patch.object(w.automation, "fill"), \
+                    patch.object(w, "_require_instruction", return_value=item), \
+                    patch.object(price_gap, "PriceGapSampler", return_value=sampler), \
+                    patch.object(price_gap, "record"), \
+                    patch.object(w, "_other_side_mt5_terminal", return_value=terminal), \
+                    patch.object(w, "_show_single_entry_done"):
+                w._single_entry_task(dict(role=role, platform="cTrader", seconds=0))
+                saved = w.automation.__dict__.get("index_offsets", {}).get("NAS100")
+                self.assertEqual(saved and (saved[0], saved[2]), kept and (kept, w.profiles.active_name))
+
     def test_gap_compares_with_the_other_sides_own_mt5(self):
         w = self.w
         found = []

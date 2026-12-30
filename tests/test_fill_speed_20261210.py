@@ -116,7 +116,9 @@ class FilledPositionMessageTests(unittest.TestCase):
 
 
 class IndexProductSeenTests(unittest.TestCase):
-    def test_index_seen_at_the_last_check_is_not_read_again(self):
+    def test_index_seen_at_the_last_check_is_read_again(self):
+        # 2026-12-29: not reading it was why another user's NAS100 stopped on
+        # every first press - his panel had gone back to gold in between.
         from tests.test_product_switch import FakePort, MAIN as PANEL
         FakePort.instances, FakePort.wrong_checks = [], 0
         flow = PlatformAutomation.__new__(PlatformAutomation)
@@ -126,8 +128,8 @@ class IndexProductSeenTests(unittest.TestCase):
         flow.product_seen = {("cTrader", "internal"): (PANEL.handle, "US30")}
         with patch("trading_helper.demo_broker_port.DemoUiBrokerPort", FakePort):
             self.assertEqual(flow._ctrader_product_ready(
-                "cTrader", "internal", PANEL, "US30", "場內"), "unchanged")
-            self.assertEqual(FakePort.instances[-1].checks, 0)
+                "cTrader", "internal", PANEL, "US30", "場內"), "checked")
+            self.assertEqual(FakePort.instances[-1].checks, 1)
             flow.product_seen = {("cTrader", "internal"): (PANEL.handle, "GER40")}
             self.assertEqual(flow._ctrader_product_ready(
                 "cTrader", "internal", PANEL, "US30", "場內"), "checked")

@@ -238,7 +238,8 @@ def _ctrader_order_suggestions(controls: list[Control]) -> dict[str, Candidate]:
         nearby = sorted((
             (c.rect[1] - b, c) for c in controls
             if c.kind == "Edit" and c.automation_id == "SpinnerContent_AId"
-            and min(r, c.rect[2]) - max(l, c.rect[0]) >= 20
+            # (its box is only as wide as its number: a single digit is < 20)
+            and min(r, c.rect[2]) - max(l, c.rect[0]) >= min(20, c.rect[2] - c.rect[0])
             and 4 <= c.rect[1] - b <= 60
         ), key=lambda item: item[0])
         if nearby and (len(nearby) == 1 or nearby[1][0] - nearby[0][0] >= 12):

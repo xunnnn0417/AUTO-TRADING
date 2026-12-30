@@ -172,6 +172,11 @@ class PlatformAutomation:
         # (platform, role) -> (cTrader window, product its order panel showed
         # at the last check): gold is not checked twice while unchanged.
         self.product_seen: dict[tuple[str, str], tuple] = {}
+        # (platform, role) -> what the running fill's product check answered.
+        self._product_checks: dict[tuple[str, str], str] = {}
+        # A 場內 fill price -> the two brokers' price gap measured when that
+        # position was entered (None: not kept). Set by the GUI.
+        self.kept_index_offset: Callable[[str, Decimal, str], Decimal | None] | None = None
 
     @property
     def config(self) -> dict[str, Any]:
@@ -311,10 +316,12 @@ class PlatformAutomation:
         target = port.switch_symbol()
         if not target:
             return ""
-        if getattr(self, "product_seen", {}).get((platform, role)) == (window.handle, target):
+        if (index_product(target) is None
+                and getattr(self, "product_seen", {}).get((platform, role)) == (window.handle, target)):
             # This window showed this product at the last check: no extra
-            # UIA read (about 1 s). The name check at Send still runs; a
-            # wrong product there clears this, so the next fill switches.
+            # UIA read (about 1 s). The name is read again with the filled
+            # form (fill) and at Send. An index is always read: the panel
+            # follows the chart he clicks, mostly back to gold.
             return "unchanged"
         controls = port._fresh_form_controls(window)
         try:
@@ -366,7 +373,71 @@ class PlatformAutomation:
                     return controls, shown.group() if shown else "別的商品"
                 time.sleep(0.25)
 
+    def _ctrader_still_this_product(self, platform, role, window, symbol, batch) -> None:
+        """The form just read back must be this product's, before its numbers
+        are believed (a pip / money per lot remembered from another product's
+        panel would remake the lots 100x). Uses the names of that same read;
+        only a doubt is read again. WrongProductError: see fill."""
+        texts = batch.get("panel_texts") if isinstance(batch, dict) else None
+        if texts is None:
+            return                               # an adapter without them
+        from .demo_broker_port import DemoUiBrokerPort, WrongProductError
+        port = DemoUiBrokerPort(self, self.log)
+        port.set_expected_symbol(symbol)
+        if not port.switch_symbol():
+            return                               # the product check is off
+        try:
+            port._verify_instrument(platform, role, window, _controls=texts)
+        except WrongProductError:
+            port._verify_instrument(platform, role, window,
+                                    _controls=port._fresh_form_controls(window))
+
+    def _ctrader_on_other_product(self, platform, role, symbol, problem) -> bool:
+        """Did this fill stop because cTrader's order panel had gone to another
+        product (he clicked another chart since the last check)?"""
+        from .demo_broker_port import DemoUiBrokerPort, WrongProductError
+        checked = self._product_checks.get((platform, role), "")
+        if not checked or isinstance(problem, (EmergencyStopped, ContractConverted)):
+            return False
+        if isinstance(problem, WrongProductError):
+            return True
+        if checked != "unchanged":
+            return False                         # its name was read just before typing
+        try:
+            port = DemoUiBrokerPort(self, self.log)
+            port.set_expected_symbol(symbol)
+            window = self._window_for_point(
+                self.config["platforms"][platform], role,
+                self.config["platforms"][platform]["points"]["lot_input"])
+            port._verify_instrument(platform, role, window,
+                                    _controls=port._fresh_form_controls(window))
+        except WrongProductError:
+            return True
+        except Exception:
+            return False                         # the first reason is the one to show
+        return False
+
     def fill(
+        self,
+        platform: str,
+        role: str,
+        instruction: TradeInstruction,
+    ) -> None:
+        """Type and read back one side; never sends. When cTrader's order panel
+        turns out to show another product than at the last check, it is
+        switched back and filled once more here - not by a second press."""
+        self._product_checks.pop((platform, role), None)
+        try:
+            self._fill_side(platform, role, instruction)
+            return
+        except AutomationError as exc:
+            if not self._ctrader_on_other_product(platform, role, instruction.symbol, exc):
+                raise
+        self.log(f"{'場內' if role == 'internal' else '場外'} {platform} 下單面板已經換成別的商品，"
+                 "沒有送單；自動切回來重新填一次。")
+        self._fill_side(platform, role, instruction)
+
+    def _fill_side(
         self,
         platform: str,
         role: str,
@@ -606,6 +677,7 @@ class PlatformAutomation:
                 with timed_phase("核對cTrader下單商品", platform=platform, role=role):
                     product_checked = self._ctrader_product_ready(
                         platform, role, direction_window, instruction.symbol, role_text)
+                self._product_checks[(platform, role)] = product_checked
                 if product_checked == "switched" and panel_to_top is not None:
                     panel_to_top(direction_window, points[direction_point])
             self.log(
@@ -738,6 +810,8 @@ class PlatformAutomation:
                 if not check_conversion:
                     raise
                 batch = self._ctrader_snapshot_or_none(window, points)
+                self._ctrader_still_this_product(
+                    platform, role, window, instruction.symbol, batch)
                 pip = self._ctrader_screen_pip(batch)
                 if pip is None:
                     raise
@@ -1660,13 +1734,23 @@ class PlatformAutomation:
 
     def _index_base(self, instruction, entry_price):
         """同步 by hand: an index's 場外 SL / TP move by the two brokers' gap
-        measured at this entry (within the last hour); gold as always."""
+        measured when this position was entered (kept with the entry record,
+        whatever its age), else one of the last hour; gold as always."""
         from .products import INDEX_OFFSET_REUSE_SECONDS, index_product
+        self.index_gap_unknown = False
         if index_product(getattr(instruction, "symbol", "")) is None:
             return entry_price
+        kept = getattr(self, "kept_index_offset", None)
+        profile = str(getattr(self, "profile_name", "") or "")
+        offset = kept(str(instruction.symbol), entry_price, profile) if kept is not None else None
+        if offset is not None:
+            self.log(f"指數兩家價差：用這筆進場時量到的 {offset:+.2f} 點移動場外 SL/TP。")
+            return Decimal(str(entry_price)) + offset
         saved = (self.__dict__.get("index_offsets") or {}).get(
             str(instruction.symbol).upper())
-        if saved is None or time.time() - saved[1] > INDEX_OFFSET_REUSE_SECONDS:
+        if (saved is None or time.time() - saved[1] > INDEX_OFFSET_REUSE_SECONDS
+                or saved[2] != profile):
+            self.index_gap_unknown = True
             self.log("指數兩家價差沒有最近的紀錄；場外 SL/TP 照場內成交價計算。")
             return entry_price
         self.log(f"指數兩家價差：用進場時量到的 {saved[0]:+.2f} 點移動場外 SL/TP。")
@@ -2552,8 +2636,16 @@ class PlatformAutomation:
         right distance and money on this cTrader? Fix the pip once by itself
         (remembered per 方案); stop on a money mismatch. Never sends."""
         index = index_product(instruction.symbol)
+        self._ctrader_still_this_product(platform, role, window, instruction.symbol, batch)
         pip = self._ctrader_screen_pip(batch)
         if pip is None:
+            remade_from = getattr(instruction, f"{role}_sheet_lot", None)
+            if remade_from is not None:
+                # Lots LAB remade for this platform are filled only with their
+                # money on the screen, and the value they were made with is
+                # not kept: an older version could remember another product's
+                # (653 lots of gold, over the limit, so no money row - ever).
+                self.learn_ctrader("contract", platform, role, instruction.symbol, "")
             if index is not None and side.lot > LOT_LIMIT_HINT:
                 # Seen 2026-12-08: IC cTrader 日經 ¥1 per point needed 335
                 # lots; the panel then shows no money row at all.
@@ -2561,6 +2653,14 @@ class PlatformAutomation:
                     f"{role_text} {platform} 讀不到止損下面的價格／金額列；"
                     f"這次 {index.label} 要 {_plain(side.lot)} 手，很可能超過這個平台的單筆上限"
                     f"（平台不接受），已停止，未送單。這個方案的 {index.label} 不適合進場。"
+                )
+            if remade_from is not None:
+                raise ContractConverted(
+                    f"{role_text} {platform} 填 {_plain(side.lot)} 手時看不到止損金額，沒辦法確認；"
+                    f"改回試算表的 {_plain(remade_from)} 手重新核對。",
+                    role=role, platform=platform, symbol=str(instruction.symbol),
+                    contract=sheet_contract(instruction, role),
+                    sheet_lot=remade_from, lot=remade_from,
                 )
             if index is not None:
                 raise AutomationError(
@@ -2591,6 +2691,7 @@ class PlatformAutomation:
                 profile, role, platform, role_text, points, window,
                 direction, side, instruction, pip,
             )
+            self._ctrader_still_this_product(platform, role, window, instruction.symbol, batch)
             if self._ctrader_screen_pip(batch) != pip:
                 raise AutomationError(
                     f"{role_text} {platform} 改用新換算重填後仍對不上，"
