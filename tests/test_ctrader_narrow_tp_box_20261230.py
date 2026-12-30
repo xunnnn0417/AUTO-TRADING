@@ -112,6 +112,9 @@ class NarrowBoxTests(unittest.TestCase):
         control = WindowController(SimpleNamespace(guard=lambda: None))
         control.focus = MagicMock(return_value=WIN)
         control._wait_point_clear = MagicMock(return_value=False)
+        # Never the windows of the computer this runs on (GitHub has no cTrader).
+        control.find_all = MagicMock(side_effect=AssertionError("looked for a real window"))
+        control.find_calibrated_main = MagicMock(return_value=WIN)
         root = SimpleNamespace(descendants=lambda **_k: panel.nodes())
         for item in (patch("pywinauto.Desktop", return_value=SimpleNamespace(window=lambda **_k: root)),
                      patch("pyautogui.click", side_effect=panel.click),
