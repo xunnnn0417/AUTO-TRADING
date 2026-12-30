@@ -394,15 +394,17 @@ def scan_open_modify_dialog(handle: int,platform: str, targets):
                         x=(rect.left+rect.right)//2
                         if (abs(x-center_x)<abs(x-other_center)
                             and abs(x-center_x)<=165*more
-                            and heading.bottom<=rect.top<=heading.bottom+75*more
-                            and rect.right-rect.left>=35*less):
+                            and heading.bottom<=rect.top<=heading.bottom+75*more):
                             candidates.append(rect)
                     except Exception:
                         pass
                 candidates.sort(key=lambda x:(x.top,x.left))
                 # Below header: 1st Edit -> Pips; 2nd Edit -> Price;
                 # ambiguous pairs are left for manual coordinate capture.
-                if (2<=len(candidates)<=3
+                # (a box may be only as wide as its number, so a short Pips
+                # one counts as a row too; a price is never that narrow)
+                if (2<=len(candidates)<=4
+                    and candidates[1].right-candidates[1].left>=35*less
                     and 19*less<=candidates[1].top-candidates[0].top<=40*more):
                     rect=candidates[1]
                     report.candidates[key]=Candidate(

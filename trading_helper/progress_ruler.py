@@ -46,6 +46,36 @@ def money(value: Decimal) -> str:
     return f"{value:,.2f}"
 
 
+SIZE_NOTE_MARK = "對不上試算表的場內倉位"
+
+
+def account_size_note(size: object, balance: object, *, kind: str = "", pnl: object = None) -> str:
+    """What to change when the sheet is set to another account size than the
+    balance it holds ("" = they fit, or one of them is not known).
+
+    A new 100,000 account on a new sheet still set to 50,000 reads 「已達到獲利
+    目標」 there, a smaller account 「今日已達到每日最大虧損」: neither is about
+    today (使用者 2026-12-30). Only when they are far apart: an account is
+    closed at about 12% down and passes at about 12% up.
+    kind ("profit" / "loss") = what the sheet says about today, pnl = today's
+    每日獲利/虧損: a verdict that today's own result can explain stays."""
+    size, balance, pnl = decimal_value(size), decimal_value(balance), decimal_value(pnl)
+    if size is None or balance is None or size <= 0 or balance <= 0:
+        return ""
+    if size * Decimal("0.7") <= balance <= size * Decimal("1.4"):
+        return ""
+    if kind == "loss" and pnl is not None and pnl <= -balance * Decimal("0.02"):
+        return ""           # a real loss today is never explained away
+    if kind == "profit" and pnl is not None and pnl >= balance * Decimal("0.05"):
+        return ""
+    return (f"場內餘額 {money(balance)} {SIZE_NOTE_MARK} {size:,.0f}，不是今天達標或虧滿。"
+            "餘額沒有打錯的話，請到試算表「主要計算區」把場內倉位改成這個帳號的大小，再按「重新讀取」")
+
+
+def is_size_note(reason: object) -> bool:
+    return SIZE_NOTE_MARK in str(reason or "")
+
+
 def approximate_orders(distance: Decimal, single: Decimal, *, win: bool) -> str:
     """Display-only hint, NOT number of trades needed to breach a limit."""
     if distance <= 0:

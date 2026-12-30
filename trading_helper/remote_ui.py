@@ -16,6 +16,7 @@ from .remote_control import MobileServer, RemoteStore
 from .remote_mobile import ASSETS
 from .close_followup import public_closed_card
 from . import balance_audit, position_status
+from .progress_ruler import is_size_note
 from .remote_tunnel import QuickTunnel, FixedTunnel
 
 FIELDS = ("internal_balance", "daily_pnl", "expected_sl_combined", "internal_entry_price")
@@ -633,7 +634,7 @@ class RemoteController(QObject):
             health="無法操作" if not self._desktop_ok else "排隊中" if queued
                    else "執行中" if (busy and not syncing) or self.active else
                    f"請先處理電腦上的「{modal.windowTitle() or '確認'}」視窗" if modal and dialog_state is None else
-                   "請確認下方提示" if modal else "同步中" if syncing else daily_title if daily_title else "請調整場內餘額" if app._balance_warning_active()
+                   "請確認下方提示" if modal else "同步中" if syncing else daily_title if daily_title else "請確認場內倉位" if is_size_note(app._balance_range_warning_detail()) else "請調整場內餘額" if app._balance_warning_active()
                    else "等待交易資料" if app.instruction is None else "正常",
             phase=self.phase, dialog=dialog_state, news=news,
             fill_progress=self._fill_progress(),

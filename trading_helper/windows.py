@@ -13,6 +13,7 @@ from typing import Callable
 
 from .uia_inventory import (
     fresh_controls, INPUT_TYPES, ACCOUNT_ID, ACCOUNT_DETAILS_ID,
+    QUANTITY_UNIT_ID, SPINNER_ID, SYMBOL_DESCRIPTION_ID,
 )
 from .phase_timing_report import timed_phase
 from .products import gold_code, gold_name
@@ -806,6 +807,38 @@ def _join_thousand_groups(result) -> list[str]:
     return joined
 
 
+def _shrunk_spinner(boxes, x, y, point, *, taken=None):
+    """The cTrader number box a calibrated point belongs to when the box is
+    now too narrow to reach it, as {rect: control} (none or one).
+
+    Since 5.12.11 the Take profit boxes are only as wide as their number:
+    「76」 ends at +21 px, the spot calibrated on a longer number was at +31
+    (2026-12-30: every fill stopped with 「找到 0 個」). They start at the
+    same place whatever they show, so that is what has to agree. A spot
+    picked by hand is wherever the mouse was: the nearest box to its left
+    within the spinner itself, only when the boxes that are other fields are
+    known (taken) - never one of those."""
+    scanned = point.get("bounds_source") == "auto_scan" and point.get("bounds_width")
+    if not scanned and taken is None:
+        return {}
+    row = {}
+    for ctrl, rect in boxes:
+        left, top, right, bottom = rect
+        if any(left < c and a < right and top < d and b < bottom for a, b, c, d in taken or ()):
+            continue
+        if (right+4 < x and top-4 <= y <= bottom+4 and
+                str(getattr(ctrl.element_info, "automation_id", "")) == SPINNER_ID):
+            row.setdefault(rect, ctrl)
+    if not row:
+        return {}
+    rect = max(row, key=lambda box: box[2])
+    if x-rect[2] > 5*(rect[3]-rect[1]):
+        return {}
+    if scanned and abs(rect[0]-(x-point["bounds_width"]/2)) > 6:
+        return {}
+    return {rect: row[rect]}
+
+
 class WindowController:
     _ocr_engine = None
     _ocr_lock = threading.Lock()
@@ -813,6 +846,9 @@ class WindowController:
     def __init__(self, emergency: EmergencyController):
         self.emergency = emergency
         self._broker_session = ContextVar("broker_window_session", default=None)
+        # (window, x, y) of a calibrated box -> where that box really is, when
+        # it was read too narrow to reach the spot (see _shrunk_spinner).
+        self._shrunk_boxes: dict[tuple[int, int, int], tuple[int, int]] = {}
 
     @contextmanager
     def broker_window_session(self):
@@ -1439,10 +1475,12 @@ class WindowController:
             root=Desktop(backend="uia").window(handle=focused.handle)
             if ctrader:
                 # Also the account line ("$ 48 894.19 · 1:30"): its currency
-                # and balance tell which row under SL is the money row.
+                # and balance tell which row under SL is the money row. And
+                # the panel's product name / quantity unit: whose form this is.
                 return fresh_controls(
                     root, INPUT_TYPES+("Text",),
-                    text_ids=(ACCOUNT_DETAILS_ID,), text_names=(),
+                    text_ids=(ACCOUNT_DETAILS_ID,SYMBOL_DESCRIPTION_ID,QUANTITY_UNIT_ID),
+                    text_names=(),
                 )
             return fresh_controls(root, INPUT_TYPES)
         try:
@@ -1455,14 +1493,18 @@ class WindowController:
                 f"無法一次讀取交易視窗欄位清單：{exc}"
             ) from exc
         self.emergency.guard()
+        panel_texts=[]
         def index_controls(control_list):
             indexed={"Edit":[],"Spinner":[],"RadioButton":[],"CheckBox":[],
                      "Text":[]}
+            panel_texts.clear()
             for ctrl in control_list:
                 try:
                     kind=str(ctrl.element_info.control_type)
                     if kind not in indexed:
                         continue
+                    if kind=="Text":
+                        panel_texts.append(ctrl)
                     if kind=="Text" and str(getattr(
                         ctrl.element_info,"automation_id","")
                     )!=ACCOUNT_DETAILS_ID:
@@ -1479,14 +1521,24 @@ class WindowController:
         types=index_controls(controls)
         refreshed=False
 
-        def matching_edit(key: str):
-            nonlocal types,refreshed
+        def boxes_at(key: str):
             x,y=coords[key]
+            boxes=types["Edit"]+types["Spinner"]
             unique={}
-            for ctrl,rect in types["Edit"]+types["Spinner"]:
+            for ctrl,rect in boxes:
                 a,b,c,d=rect
                 if a-4<=x<=c+4 and b-4<=y<=d+4:
                     unique.setdefault(rect,ctrl)
+            if ctrader:
+                found={} if unique else _shrunk_spinner(
+                    boxes,x,y,target_points[key],taken=set(matched_rects.values()))
+                self._note_shrunk_box(focused,x,y,found)
+                unique=unique or found
+            return unique
+
+        def matching_edit(key: str):
+            nonlocal types,refreshed
+            unique=boxes_at(key)
             # A platform can briefly expose an incomplete UIA tree while its
             # order panel is updating (e.g. the SL / TP box is still turning
             # on right after its checkbox). Re-read for up to ~1.2 s, READ-
@@ -1503,11 +1555,7 @@ class WindowController:
                         f"{key} UIA 重讀失敗，已停止：{exc}"
                     ) from exc
                 types=index_controls(refreshed_controls)
-                unique={}
-                for ctrl,rect in types["Edit"]+types["Spinner"]:
-                    a,b,c,d=rect
-                    if a-4<=x<=c+4 and b-4<=y<=d+4:
-                        unique.setdefault(rect,ctrl)
+                unique=boxes_at(key)
             if len(unique)!=1:
                 raise AutomationError(
                     f"{key} 沒有唯一可讀欄位（找到 {len(unique)} 個），"
@@ -1593,7 +1641,14 @@ class WindowController:
         result["checks"]=states
         result["risk_rows"]=self._ctrader_risk_rows(types,matched_rects)
         result["account_text"]=self._ctrader_account_text(types)
+        result["panel_texts"]=panel_texts
         return result
+
+    def _note_shrunk_box(self, window, x, y, found) -> None:
+        """Type into the box itself next time, not beside it."""
+        self._shrunk_boxes.pop((window.handle,x,y),None)
+        for left,top,right,bottom in found:
+            self._shrunk_boxes[(window.handle,x,y)]=((left+right)//2,(top+bottom)//2)
 
     @staticmethod
     def _ctrader_risk_rows(types, matched_rects):
@@ -1665,7 +1720,7 @@ class WindowController:
         self._validate_calibrated_window(focused, point)
         x,y=self.screen_point(focused,point)
         root=Desktop(backend="uia").window(handle=focused.handle)
-        hits=[]
+        hits,boxes=[],[]
         try:
             controls=root.descendants()
         except Exception as exc:
@@ -1678,6 +1733,7 @@ class WindowController:
                 if not ctrl.is_visible() or not ctrl.is_enabled():
                     continue
                 rect=ctrl.rectangle()
+                boxes.append((ctrl,(rect.left,rect.top,rect.right,rect.bottom)))
                 if not (
                     rect.left-4 <= x <= rect.right+4
                     and rect.top-4 <= y <= rect.bottom+4
@@ -1695,6 +1751,10 @@ class WindowController:
         for score,ctrl,rect in hits:
             if rect not in by_rect or score < by_rect[rect][0]:
                 by_rect[rect]=(score,ctrl)
+        if not by_rect:
+            shrunk=_shrunk_spinner(boxes,x,y,point)
+            self._note_shrunk_box(focused,x,y,shrunk)
+            by_rect={rect:(0,ctrl) for rect,ctrl in shrunk.items()}
         if len(by_rect) != 1:
             raise AutomationError(
                 "無法從校準點唯一定位可讀取的輸入欄位"
@@ -1816,6 +1876,7 @@ class WindowController:
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
+        x, y = self._shrunk_boxes.get((focused.handle, x, y), (x, y))
         self._wait_point_clear(focused, x, y)
         self.emergency.guard()
         pyautogui.click(x, y)

@@ -249,6 +249,39 @@ class AutoEntryJournal:
             self._write(data)
         fill_progress.notify_status(f"confirmed_{role}")
 
+    def keep_index_offset(self, key: str, symbol: str, internal_price, external_price,
+                          offset, profile: str = "") -> None:
+        """The two brokers' price gap measured at this entry, kept with it: a
+        同步 hours later or after LAB restarted still needs the same one."""
+        with self._lock:
+            data=self._all()
+            entry=data.get(key)
+            if isinstance(entry,dict):
+                entry["index_gap"]={"symbol":str(symbol).upper(),"profile":str(profile),
+                                    "internal":str(internal_price),
+                                    "external":str(external_price),"offset":str(offset)}
+                self._write(data)
+
+    def kept_index_offset(self, symbol: str, price, profile: str = "", *,
+                          side: str = "internal") -> Decimal | None:
+        """The gap kept for this 方案's newest entry with this fill price, also
+        when that entry was archived (two open positions taken over)."""
+        try:
+            price=Decimal(str(price))
+            with self._lock:
+                entries=[item for item in self._all().values() if isinstance(item,dict)]
+            entries+=[old for item in entries for old in item.get("history") or ()
+                      if isinstance(old,dict)]
+            for entry in sorted(entries,key=lambda item: str(item.get("time","")),reverse=True):
+                gap=entry.get("index_gap")
+                if (isinstance(gap,dict) and gap.get("symbol")==str(symbol).upper()
+                        and gap.get("profile","")==str(profile)
+                        and Decimal(str(gap.get(side)))==price):
+                    return Decimal(str(gap["offset"]))
+        except (RecoveryRequired,ArithmeticError,KeyError):
+            pass
+        return None
+
     def note_leg_fill(self, key: str, role: str, pos: Position) -> None:
         """Keep the leg's fill price/direction for the receipt's spread line."""
         with self._lock:
@@ -319,20 +352,25 @@ class AutoEntryWorkflow:
     def _effective_test_symbol(symbol: str) -> str:
         return effective_test_symbol(symbol)
 
-    def _external_base(self, instruction, internal_fill, external_fill=None):
+    def _external_base(self, instruction, internal_fill, external_fill=None, *, key=None,
+                       external_entry=None):
         """Price the 場外 SL / TP are counted from. Gold: the 場內 fill, as
         always (its brokers quote the same). An index: the 場內 fill moved by
         the two brokers' price gap at this entry (measured from the two fills
         of the same moment), so the 場外 TP / SL sit at the same market move
         as the 場內 SL / TP. Without two such fills (a re-entry, recovered
-        positions) a gap measured within the last hour is used; else the
-        場內 fill as before."""
+        positions) the gap kept with that 場內 position's entry is used, or with
+        the entry of the 場外 one still open (external_entry: its fill), then one
+        measured within the last hour; else the 場內 fill as before."""
         from .products import INDEX_OFFSET_REUSE_SECONDS, index_offset, index_product
         if index_product(getattr(instruction,"symbol","")) is None:
             return internal_fill
         automation=getattr(self.port,"automation",None)
         store=(automation.__dict__.setdefault("index_offsets",{})
                if automation is not None else {})
+        if automation is not None:
+            automation.index_gap_unknown=False
+        profile=str(getattr(automation,"profile_name","") or "")
         symbol=str(instruction.symbol).upper()
         offset=None
         if external_fill is not None:
@@ -342,15 +380,29 @@ class AutoEntryWorkflow:
                 spread=quote[1]-quote[0]
             offset=index_offset(instruction,internal_fill,external_fill,spread)
             if offset is not None:
-                store[symbol]=(offset,time.time())
+                store[symbol]=(offset,time.time(),profile)
+        journal=getattr(self,"journal",None)
+        if offset is None and journal is not None:
+            offset=journal.kept_index_offset(symbol,internal_fill,profile)
+            if offset is None and external_entry is not None:
+                offset=journal.kept_index_offset(symbol,external_entry,profile,side="external")
+        if offset is not None and key is not None and journal is not None:
+            try:
+                journal.keep_index_offset(
+                    key,symbol,internal_fill,external_fill or external_entry,offset,profile)
+            except Exception as exc:     # the SL / TP must still be set now
+                self.log(f"指數兩家價差沒有記到進場紀錄：{exc}")
         if offset is None:
             saved=store.get(symbol)
-            if saved is not None and time.time()-saved[1]<=INDEX_OFFSET_REUSE_SECONDS:
+            if (saved is not None and time.time()-saved[1]<=INDEX_OFFSET_REUSE_SECONDS
+                    and saved[2]==profile):
                 offset=saved[0]
                 self.log(f"指數兩家價差：沿用 {int((time.time()-saved[1])//60)} 分鐘前量到的 "
                          f"{offset:+.2f} 點。")
         if offset is None:
             self.log("指數兩家價差量不到；場外 SL/TP 照場內成交價計算。")
+            if automation is not None:
+                automation.index_gap_unknown=True     # told with the entry's result
             return internal_fill
         self.log(f"指數兩家價差：場外比場內{'高' if offset>0 else '低'} {abs(offset):.2f} 點，"
                  "場外 SL/TP 跟著移動同樣點數。")
@@ -1053,7 +1105,8 @@ class AutoEntryWorkflow:
                 sl,tp=instruction.estimated_prices(
                     instruction.external_direction,
                     instruction.external,
-                    self._external_base(instruction,reference_entry),
+                    self._external_base(instruction,reference_entry,key=self.last_key,
+                                        external_entry=external.entry_price),
                 )
                 timed_call(
                     "重新同步場外 SL/TP",self.port.set_position_sl_tp,
@@ -1508,7 +1561,8 @@ class AutoEntryWorkflow:
                     sl,tp=instruction.estimated_prices(
                         instruction.external_direction,
                         instruction.external,
-                        self._external_base(instruction,first.entry_price),
+                        self._external_base(instruction,first.entry_price,key=key,
+                                            external_entry=second.entry_price),
                     )
                     self.port.set_position_sl_tp(second,sl,tp)
                     self.port.verify_position_sl_tp(second,sl,tp)
@@ -1976,7 +2030,7 @@ class AutoEntryWorkflow:
                     instruction.external_direction,
                     instruction.external,
                     self._external_base(instruction,first.entry_price,
-                                        second.entry_price),
+                                        second.entry_price,key=key),
                 )
                 timed_call(
                     "場外同步 SL/TP",self.port.set_position_sl_tp,
@@ -1994,6 +2048,10 @@ class AutoEntryWorkflow:
                     "場外 SL／TP 同步與讀回："
                     f"{(time.perf_counter()-sync_started)*1000:.0f}ms。"
                 )
+            else:
+                # Not set now; a 同步 by hand later needs this entry's gap.
+                self._external_base(instruction,first.entry_price,
+                                    second.entry_price,key=key)
             if draw_tv:
                 tv_started=time.perf_counter()
                 timed_call(

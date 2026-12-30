@@ -238,6 +238,83 @@ class PhoneActionTests(unittest.TestCase):
         self.look(box=False)
         self.push.assert_called_once()
 
+    def test_an_index_without_a_measured_gap_is_told(self):
+        # 2026-12-29: the 場外 SL / TP may then be off by the brokers' gap.
+        self.begin("sync")
+        self.synced(gap_unknown=True)
+        self.look(box=False)
+        self.assertIn("兩家報價差沒有紀錄", self.flash.call_args.args[0])
+        self.assertEqual(self.flash.call_args.args[1], gui.GAP_UNKNOWN_TOAST_MS)
+        self.assertIn("兩家報價差沒有紀錄", self.push.call_args.args[1])
+        # Also with 「這次只改了場外…」, which used to be the only thing said.
+        self.flash.reset_mock()
+        self.push.reset_mock()
+        self.begin("sync")
+        self.synced(gap_unknown=True, left="這次只改了場外")
+        self.look(box=False)
+        self.assertIn("兩家報價差沒有紀錄", self.flash.call_args.args[0])
+        self.assertEqual(self.push.call_args.args[1], "這次只改了場外\n" + gui.TradingHelperApp.GAP_UNKNOWN)
+
+    def test_a_failed_sync_leaves_nothing_for_the_next_result(self):
+        def sync(*_args, **_options):
+            self.w.automation.index_gap_unknown = True
+            raise RuntimeError("持倉不是唯一一筆")
+        with patch.object(self.w.automation, "sync_external_sl_tp", side_effect=sync), \
+                self.assertRaises(RuntimeError):
+            self.w._execute_manual_external_sl_tp(None, "cTrader", "MT5", Decimal(1), entered_internal={})
+        self.assertFalse(self.w.automation.index_gap_unknown)
+
+    def test_sync_from_the_price_view_is_told_too(self):
+        # 「查看止盈/損」 → 「同步到場外」 said nothing at all when it went well.
+        self.w._other_device_sync = None
+        self.w._manual_sync_done = dict(sl="3628.10", tp="3660.00", internal=False, mismatch=False, left="")
+        self.ended("同步到場外")
+        self.assertIn("場外 SL／TP 已同步", self.flash.call_args.args[0])
+
+    def test_a_forgotten_contract_gives_the_sheets_lots_back(self):
+        from trading_helper.config import ctrader_learned
+        w = self.w
+        data = dict(profile_name=w.profiles.active_name, kind="contract", platform="cTrader",
+                    role="internal", symbol="GOLD", value="1@",
+                    sheet_url=w.store.data["sheet"].get("spreadsheet_url", ""))
+        with patch.object(w, "_refresh_random_tpsl") as refresh, patch.object(w, "save_config"):
+            w._store_ctrader_learned(data)
+            refresh.assert_not_called()
+            w._store_ctrader_learned(dict(data, value=""))
+            refresh.assert_called_once_with()
+        self.assertEqual(ctrader_learned(w.store.data, w.profiles.active_name, "contract",
+                                         "cTrader", "internal", "GOLD"), "")
+
+    def test_an_entry_result_says_it_too_and_only_once(self):
+        from test_index_products import read
+        w = self.w
+        for product, told in (("NAS100", True), ("黃金", False)):
+            with self.subTest(product=product):
+                w.instruction = read(product)
+                w.automation.index_gap_unknown = True
+                report = dict(title="已補進場內", message="兩邊都有持倉", success=True,
+                              push=dict(title="已補進場內", body="兩邊都有持倉"))
+                with patch.object(gui.QTimer, "singleShot"):
+                    w._queue_auto_entry_result(report)
+                    again = dict(title="已補進場內", message="兩邊都有持倉", success=True)
+                    w._queue_auto_entry_result(again)
+                expected = "兩邊都有持倉" + ("\n" + w.GAP_UNKNOWN if told else "")
+                self.assertEqual(report["message"], expected)
+                self.assertEqual(report["push"], dict(title="已補進場內", body=expected))
+                self.assertEqual(again["message"], "兩邊都有持倉")
+                self.assertFalse(w.automation.index_gap_unknown)
+
+    def test_a_typed_index_price_says_when_no_gap_is_known(self):
+        # The typed price gives no gap: the market moves between two entries.
+        self.assertIn(gui.TradingHelperApp.GAP_UNKNOWN, self.typed_body(gap_unknown=True))
+        self.assertNotIn(gui.TradingHelperApp.GAP_UNKNOWN, self.typed_body())
+
+    def typed_body(self, **done):
+        self.push.reset_mock()
+        self.begin("sync")
+        self.typed(**done)
+        return self.push.call_args.args[1]
+
     def test_sent_but_not_seen_in_the_position_is_no_synced(self):
         self.begin("sync")
         self.synced(read_back=False)
