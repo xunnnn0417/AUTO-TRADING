@@ -375,10 +375,12 @@ def apply_selection(app,payload):
     box.select_all.setEnabled(any(row['enabled'] for row in box._close_rows))
     # Nothing that can be closed: no 「無法復原」 warning over an empty list.
     box.selection_warning.setVisible(not box._close_ready or any(row['enabled'] for row in box._close_rows))
-    update_selection(box);box.adjustSize()
+    update_selection(box)
     if getattr(box,'_side_panel',None) is not None:
+        # Sized and stacked in one go, never too tall for a moment first.
         from .gui import place_beside_side_panel
         place_beside_side_panel(box,box._side_panel)
+    else:box.adjustSize()
 
 
 def needs_countdown(row):

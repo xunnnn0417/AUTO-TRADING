@@ -96,11 +96,23 @@ def windows_scale(handle, default: float = 1.0) -> float:
     return dpi / 96 if dpi > 0 else default
 
 
+def mouse_keys():
+    """pyautogui, for every click and key press - always through here.
+    Its own stop, 「the mouse is in a corner of the screen」, is off: it cannot
+    tell a mouse that was simply left there (LAB used from the phone,
+    2026-12-31; a close before the market break with nobody at the computer)
+    from somebody who wants to stop. Esc, right-click and the phone's stop
+    are how LAB is stopped (EmergencyController)."""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+    return pyautogui
+
+
 def screen_photo(left: int, top: int, width: int, height: int):
     """(left, top, picture) of that part of the screen, on any monitor.
     pyautogui only photographs the main one: a platform on another monitor
     was read from the wrong picture (another program's numbers even)."""
-    import pyautogui
+    pyautogui = mouse_keys()
     main_width, main_height, x, y, all_width, all_height = (
         user32.GetSystemMetrics(i) for i in (0, 1, 76, 77, 78, 79))
     inside = left >= 0 and top >= 0 and left + width <= main_width and top + height <= main_height
@@ -1867,12 +1879,11 @@ class WindowController:
     ) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
             import pyperclip
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         pyautogui.PAUSE = 0.08
-        pyautogui.FAILSAFE = True
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
         x, y = self.screen_point(focused, point)
@@ -2250,7 +2261,7 @@ class WindowController:
         without like() - the first. Returns the code typed, "" when nothing
         could be picked. Only the panel changes; the caller checks
         the product's full name before anything is typed - that decides."""
-        import pyautogui
+        pyautogui = mouse_keys()
         from pywinauto.controls.uiawrapper import UIAWrapper
         from pywinauto.uia_element_info import UIAElementInfo
         self.emergency.guard()
@@ -2302,7 +2313,7 @@ class WindowController:
         return picked
 
     def _ctrader_pick_from_menu(self, focused, codes, x, y, search_box, like=None) -> str:
-        import pyautogui
+        pyautogui = mouse_keys()
         box = None
         for code in codes:
             self.emergency.guard()
@@ -2616,7 +2627,7 @@ class WindowController:
         """Mouse to the middle of the platform's title bar: nothing there
         opens a tooltip, and it leaves whatever it was resting on."""
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
             pyautogui.moveTo((focused.left + focused.right) // 2, focused.top + 8)
         except Exception:
             pass
@@ -2624,7 +2635,7 @@ class WindowController:
     def click(self, window: WindowInfo, point: dict[str, float]) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
@@ -2636,7 +2647,7 @@ class WindowController:
 
     def right_click(self, window: WindowInfo, point: dict[str, float]) -> None:
         """Open a context menu only after normal focus and geometry checks."""
-        import pyautogui
+        pyautogui = mouse_keys()
         self.emergency.guard()
         focused = self.focus(window)
         self._validate_calibrated_window(focused, point)
@@ -2652,7 +2663,7 @@ class WindowController:
     ) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
@@ -2819,7 +2830,7 @@ class WindowController:
     ) -> bool:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
@@ -2860,7 +2871,7 @@ class WindowController:
             raise AutomationError(f"不支援的 cTrader 勾選框：{checkbox_key}")
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
             from pywinauto import Desktop
         except ImportError as exc:
             raise AutomationError("cTrader 勾選狀態讀取需要 pywinauto 與 pyautogui") from exc
@@ -2995,7 +3006,7 @@ class WindowController:
     ) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         self.focus(window)
@@ -3025,7 +3036,7 @@ class WindowController:
     def paste_text(self, window: WindowInfo, text: str) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
             import pyperclip
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
@@ -3038,7 +3049,7 @@ class WindowController:
     def press(self, window: WindowInfo, key: str) -> None:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         self.focus(window)
@@ -3339,7 +3350,7 @@ class WindowController:
     ) -> Decimal:
         self.emergency.guard()
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
         except ImportError as exc:
             raise AutomationError(_part_missing(exc)) from exc
         focused = self.focus(window)
@@ -3506,7 +3517,7 @@ class WindowController:
             pass
 
         try:
-            import pyautogui
+            pyautogui = mouse_keys()
             import pyperclip
 
             self.emergency.guard()

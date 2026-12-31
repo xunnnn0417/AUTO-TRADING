@@ -91,8 +91,10 @@ class NewAccountTests(unittest.TestCase):
         return w, sheet
 
     def synced(self, value, platform="cTrader"):
-        """重新讀取 with this balance on the platform."""
-        with patch.object(self.w, "read_internal_balance", side_effect=lambda origin="main": (
+        """重新讀取 with this balance on the platform. (The question's own
+        timer is left out: on a busy computer it came before settle().)"""
+        with patch.object(self.w, "_offer_new_account_start"), \
+             patch.object(self.w, "read_internal_balance", side_effect=lambda origin="main": (
                 setattr(self.w, "_balance_read_origin", origin),
                 self.w._apply_internal_balance_read(dict(platform=platform, value=value)))):
             self.w.read_sheet()

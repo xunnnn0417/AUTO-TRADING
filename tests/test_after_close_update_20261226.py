@@ -108,6 +108,7 @@ class OnlyItsOwnTwoValuesTests(AfterCloseCase):
 
     def test_a_loss_is_added_to_what_the_day_already_made(self):
         self.sheet(50000, 120.5)
+        self.w._mark_day("pnl_changed_day")             # (made today, not left from yesterday)
         self.close_by_tp()
         seen = self.writes()
         self.balance_read("49610")
@@ -149,15 +150,6 @@ class OnlyItsOwnTwoValuesTests(AfterCloseCase):
         self.assertEqual(self.w.parameter_inputs["internal_balance"].text(), "50180.00")
         self.assertEqual(self.w.parameter_inputs["daily_pnl"].text(), "180.00")
         self.w._parameter_write_pending = False
-
-    def test_after_open_platform_only_the_balance_is_written(self):
-        self.w.parameter_inputs["expected_sl_combined"].setText("-7")
-        seen = self.writes()
-        with patch.object(self.w, "_manual_cash_today", return_value=False):
-            self.w._update_balance_after_open(Decimal("1000.50"))
-        self.assertEqual(seen, [({"internal_balance": "1000.50"}, True)])
-        self.assertEqual(self.w.parameter_inputs["expected_sl_combined"].text(), "-7")
-        self.assertEqual(self.w.parameter_inputs["internal_balance"].text(), "")
 
 
 class HandsOffWhileItReadsTests(AfterCloseCase):

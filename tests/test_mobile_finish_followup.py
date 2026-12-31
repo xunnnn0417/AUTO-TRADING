@@ -162,7 +162,7 @@ class PlatformReadyNoticeTests(unittest.TestCase):
         import time
         batch=dict(lines=['範例：50,000.00'],unread=[],errors=[],pending=set(),
                    profile=self.w.profiles.active_name,sheet=self.w.store.data['sheet'].get('spreadsheet_url',''),
-                   recorded=[],choice_pending=False,started=time.monotonic())
+                   recorded=[],started=time.monotonic())
         self.w._platform_preparation=batch
         return batch
 
@@ -188,6 +188,7 @@ class PlatformReadyNoticeTests(unittest.TestCase):
         from decimal import Decimal
         batch=self.batch()
         batch['results']=[dict(profile=self.w.profiles.active_name,kind='active',value='50125',last='50000')]
+        self.w._sheet_balance_sync().mark_fresh()       # the check of this opening ended well
         with patch.object(self.w,'_sheet_internal_balance',return_value=Decimal('50125')), \
              patch.object(self.w,'_balance_warning_active',return_value=False), \
              patch.object(self.w,'_show_platform_launch_note') as show:

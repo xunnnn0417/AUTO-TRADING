@@ -45,11 +45,17 @@ class FakeReader:
 def app(reader):
     fake = SimpleNamespace(reader=reader, log=lambda *_: None,
                            _profile_config=lambda name: {"sheet": {}},
-                           profiles=SimpleNamespace(load_profile=lambda name: {"sheet": {}}),
+                           _close_in_background=lambda name: False, _cash_moved_since=lambda *_: False,
+                           profiles=SimpleNamespace(load_profile=lambda name: {"sheet": {}}, names=lambda: []),
                            signals=SimpleNamespace(
                                platform_launch_note=SimpleNamespace(emit=lambda *_: None),
                                platform_pnl_readback=SimpleNamespace(emit=lambda *_: None)))
-    fake._profile_sheet_cash = lambda sheet: TradingHelperApp._profile_sheet_cash(fake, sheet)
+    for name in ("_profile_sheet_cash", "_cash_writing", "_cash_turn", "_write_cash", "_keep_cash_written", "_own_cash",
+                 "_keep_unsettled", "_settled"):
+        setattr(fake, name, getattr(TradingHelperApp, name).__get__(fake))
+    fake.CASH_WRITING_WAIT = 1
+    fake._cash_locks_change = TradingHelperApp._cash_locks_change
+    fake._trading_day_now = lambda: "2026-12-30"
     return fake
 
 

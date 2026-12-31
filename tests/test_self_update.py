@@ -260,9 +260,9 @@ class SelfUpdateTests(unittest.TestCase):
             self.assertFalse((stage / "error.txt").exists())
             self.assertEqual(len(children), 1)
         finally:
+            # Not terminated: a venv's python.exe only starts the real one, which
+            # would stay in the folder (then it cannot be removed) - it ends by itself.
             for process in children:
-                if process.poll() is None:
-                    process.terminate()
                 process.wait(timeout=10)
 
     def test_removed_module_is_backed_up_and_rollback_restores_it(self):

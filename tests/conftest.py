@@ -171,6 +171,19 @@ try:
 except Exception:
     pass
 
+# -- the operation timings live there too: test operations were mixed with the
+#    user's real entries and closes in workflow_phase_timings.jsonl
+try:
+    import tempfile as _tempfile
+    from pathlib import Path as _Path
+    import trading_helper.gui as _gui
+    _RealTimingStore, _user_data = _gui.LocalPhaseTimingStore, _Path(_gui.APP_DIR)
+    _timing_dir = _Path(_tempfile.mkdtemp(prefix="lab-timings-test-"))
+    _gui.LocalPhaseTimingStore = lambda path, *a, **k: _RealTimingStore(
+        _timing_dir / _Path(path).name if _user_data in _Path(path).parents else path, *a, **k)
+except Exception:
+    pass
+
 # -- MT5 quick-quote diagnostics also live in the user's app data
 try:
     import trading_helper.automation as _automation
