@@ -1,6 +1,7 @@
 """Floating quick controls: a view of the main window, never a second trader."""
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -8,7 +9,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, QSignalBlocker,
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QRegion
 import shiboken6
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QAbstractButton, QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QScrollArea, QSizePolicy, QStyle, QStyleOptionToolButton, QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -190,6 +191,7 @@ class SideQuickPanel(QWidget):
         self.live_button.setObjectName('sideLivePnlButton')
         self.live_button.setCheckable(True)
         self.live_button.toggled.connect(self._toggle_live)
+        self.live_button.clicked.connect(self._live_button_clicked)
         row.addWidget(self.live_button)
         self.update_button = self._icon_button('refresh', '更新數值')
         self.update_button.clicked.connect(self.update_values)
@@ -465,6 +467,7 @@ class SideQuickPanel(QWidget):
                                      self.live_collapse, self.live_bar)
         self.extra_live = {}          # 方案 -> ExtraLiveWindow
         self._extra_wanted = set()    # to open once the helper is not operating a platform
+        self._live_folded = None      # what fold_live put away: (目前持倉's 方案 or None, the others')
         self._extra_prev_shown = None
         self.live_profile.offer_small_windows()
         self.live_profile.smallWindowToggled.connect(self.toggle_extra_live)
@@ -805,8 +808,52 @@ class SideQuickPanel(QWidget):
             self.event_flyout.activateWindow()
             self.calendar.refresh()
 
+    def fold_live(self):
+        """Two quick clicks on the ball: every open 目前持倉 is put away at
+        once; the next two clicks bring back the same ones (one stays one)."""
+        if self.live_button.isChecked() or self.extra_live:
+            self._fold_all_live(self.live_button.isChecked())
+        else:
+            self._restore_live()
+
+    def _live_button_clicked(self, opened):
+        """The chart icon of the open panel is the same switch (on = 目前持倉
+        itself is open; its own window has a button that folds only that)."""
+        if opened:
+            self._restore_live()
+        else:
+            self._fold_all_live(True)
+
+    def _fold_all_live(self, main):
+        payload = getattr(self.app, 'live_pnl_payload', None) or {}
+        shown = payload.get('profile') or self.app.profiles.active_name
+        others = list(self.extra_live)
+        self.live_button.setChecked(False)
+        for name in others:
+            self._drop_extra(name)
+        if others:
+            self._extra_changed()
+            self.layout_beside()
+        self._live_folded = (shown if main else None, others)
+
+    def _restore_live(self):
+        main, others = self._live_folded or (True, [])
+        self._live_folded = None
+        payload = getattr(self.app, 'live_pnl_payload', None) or {}
+        shown = payload.get('profile') or self.app.profiles.active_name
+        if shown in others:
+            # 目前持倉 shows that one by now: the two have traded places.
+            others = [main if name == shown else name for name in others]
+            main = shown
+        others = [name for name in others if name in (payload.get('choices') or ())]
+        if main or not others:              # (their positions may be gone)
+            self.live_button.setChecked(True)
+        for name in others:
+            self.open_extra_live(name)
+
     def _toggle_live(self, opened):
         if not opened:
+            self._live_folded = None        # closed on its own: only fold_live remembers
             # Folding 目前持倉 never removes the 「訂單已結束」 card.
             self._live_free_pos = None
         self._show_live(getattr(self.app, 'live_pnl_payload', None), track=False)
@@ -921,11 +968,13 @@ class SideQuickPanel(QWidget):
 
     def close_extra_live(self, name):
         if self._drop_extra(name) is not None:
+            self._live_folded = None
             self._extra_changed()
             self.layout_beside()
 
     def show_two_changed(self, on):
         """顯示設定「側邊同時顯示兩個持倉」 ticked / unticked."""
+        self._live_folded = None
         if not on:
             self._extra_wanted = set()
             for name in list(self.extra_live):
@@ -1082,11 +1131,14 @@ class SideQuickPanel(QWidget):
         return sorted(found, key=lambda w: getattr(w, '_beside_order', 0))
 
     def layout_beside(self, extra=None) -> None:
-        """One column left of the panel, top to bottom: 目前持倉 (when it
-        sits there), the notices one under another, then 重大事件 squeezed
-        into what is left down to the panel's bottom. A notice that does not
-        fit goes to a column further left. Called whenever one of them
-        appears, closes or 目前持倉 is dragged away / back: the rest move up."""
+        """One column left of the panel, top to bottom: 目前持倉 (the ones that
+        sit there), the notices one under another, then 重大事件 squeezed into
+        what is left down to the panel's bottom. The column starts at the
+        panel's top; too long for the screen: it ends at the panel's bottom
+        and goes up from there (nothing behind the taskbar), and is back at
+        the top as soon as it fits again. More than a whole screen: the rest
+        in a column further left, by the same rule. Called whenever one of
+        them appears, closes, changes size or is dragged away / back."""
         if getattr(self, '_laying_out', False) or self._valid_screen() is None:
             return
         self._laying_out = True
@@ -1095,76 +1147,125 @@ class SideQuickPanel(QWidget):
             frame = self.frameGeometry()
             gap = 8
             right = frame.left() - gap
-            top = max(area.top() + gap, frame.top())
-            bottom = min(area.bottom() - gap, max(frame.bottom(), top + 400))
-            panel_bottom = bottom
-            y = top
-            if self._live_docked():
-                height = self._live_flyout_height()
-                width = self._live_flyout_width()
-                self.live_flyout.setFixedSize(width, height)
-                self.live_flyout.move(max(area.left(), right - width), y)
-                y += height + gap
-            # The other 方案's 目前持倉 under it; no room down to the screen's
-            # bottom: in a column further left.
-            extra_right, extra_y, extra_left = right, y, right
-            for window in self.extra_live.values():
-                if not window.docked():
-                    continue
-                window.fit()
-                if extra_y > top and extra_y + window.height() > area.bottom() + 1:
-                    extra_right = min(extra_left, right - self._live_flyout_width()) - gap
-                    extra_y = top
-                window.move(max(area.left(), extra_right - window.width()), extra_y)
-                extra_left = min(extra_left, window.x())
-                extra_y += window.height() + gap
-                if extra_right == right:
-                    y = extra_y
+            first = area.top() + gap
+            top = max(first, frame.top())
+            screen_bottom = area.bottom() + 1
+            # The ball has no bottom to line up with: just clear of the edge.
+            base = screen_bottom - gap if self.collapsed else min(screen_bottom, frame.bottom() + 1)
+            limit = max(base, screen_bottom - gap)
+
+            def start(total):
+                return top if top + total <= limit else max(first, base - total)
+
+            def height_of(items):
+                return sum(size.height() + gap for _w, size in items) - gap if items else 0
+
             events = self.event_flyout.isVisible()
             reserve = (self.EVENT_MIN_HEIGHT + gap) if events else 0
-            # Not enough room down to the panel's bottom: the column may go
-            # down to the screen's bottom (before starting a second column).
+            column, columns = [], []
+            if self._live_docked():
+                self.live_flyout.setFixedSize(self._live_flyout_width(), self._live_flyout_height())
+                column.append((self.live_flyout, self.live_flyout.size()))
+            others = [window for window in self.extra_live.values() if window.docked()]
+            for window in others:
+                window.fit()
             boxes = self.beside_notices(extra)
-            needed = sum(b.sizeHint().height() + gap for b in boxes) + reserve
-            if boxes and y + needed > bottom + 1:
-                bottom = area.bottom() - gap
-            column_right, column_y, column_left = right, y, extra_left
-            overflow = []
             for box in boxes:
-                box.adjustSize()
-                size = box.frameGeometry().size()
-                if column_y + size.height() <= bottom + 1 - reserve or column_y == y and not overflow and not events:
-                    box.move(max(area.left() + gap, column_right - size.width()), column_y)
-                    column_y += size.height() + gap
-                    column_left = min(column_left, box.x())
+                self._fit_notice(box)
+            room = limit - first
+            for item in [(w, w.size()) for w in others] + [(b, b.frameGeometry().size()) for b in boxes]:
+                # The first column with room (重大事件 always sits in the one
+                # beside the panel).
+                if (not column and not reserve) or height_of([*column, item]) <= room - reserve:
+                    column.append(item)
+                    continue
+                into = next((items for items in columns if height_of([*items, item]) <= room), None)
+                if into is None:
+                    columns.append([item])
                 else:
-                    overflow.append(box)
+                    into.append(item)
+
+            def place(items, y, edge):
+                for widget, size in items:
+                    spot = QPoint(max(area.left(), edge - size.width()), y)
+                    widget.move(spot)
+                    y += size.height() + gap
+                return y
+
+            used = height_of(column)
+            y = start(used + reserve if column else self.EVENT_MIN_HEIGHT if events else 0)
+            y = place(column, y, right)
+            left = min([right, *(widget.x() for widget, _size in column)])
             if events:
                 width = min(self.FLYOUT_WIDTH, max(160, frame.left() - area.left() - gap))
                 # Down to the panel's bottom; only as far below it as needed.
-                height = max(self.EVENT_MIN_HEIGHT, panel_bottom + 1 - column_y)
-                height = min(height, 420, area.height() - 16)
+                bottom = min(screen_bottom - gap, max(frame.bottom() + 1, top + 401))
+                height = min(max(self.EVENT_MIN_HEIGHT, bottom - y), 420, area.height() - 16)
                 self.event_flyout.setFixedSize(width, height)
-                self.event_flyout.move(max(area.left(), right - width),
-                                       max(area.top(), column_y, panel_bottom + 1 - height))
-                column_left = min(column_left, self.event_flyout.x())
-            elif self.live_flyout.isVisible() and self._live_docked():
-                column_left = min(column_left, self.live_flyout.x())
-            # Notices that did not fit: next column, from the top.
-            column_right, column_y = column_left - gap - 1, top
-            for box in overflow:
-                size = box.frameGeometry().size()
-                if column_y + size.height() > bottom + 1 and column_y != top:
-                    column_right, column_y = column_right - size.width() - gap, top
-                box.move(max(area.left() + gap, column_right - size.width()), column_y)
-                column_y += size.height() + gap
+                self.event_flyout.move(max(area.left(), right - width), max(area.top(), y, bottom - height))
+                left = min(left, self.event_flyout.x())
+            for items in columns:
+                place(items, start(height_of(items)), left - gap)
+                left = min(widget.x() for widget, _size in items)
+            for box in boxes:
+                self._note_keys(box)
         finally:
             self._laying_out = False
 
+    MOVED_CLICK_GUARD = 0.5             # seconds: Windows' own double-click time
+
+    @staticmethod
+    def _note_keys(box):
+        """Where each key (and 方案 row) of this notice is, and where they
+        were before every move of the last MOVED_CLICK_GUARD."""
+        keys = {key: QRect(key.mapToGlobal(QPoint(0, 0)), key.size())
+                for key in (*box.findChildren(QAbstractButton), *getattr(box, '_close_cells', {}).values())
+                if key.isVisibleTo(box)}
+        before, now = getattr(box, '_beside_keys', None), time.monotonic()
+        moves = [move for move in getattr(box, '_beside_moves', ()) if now - move[0] < SideQuickPanel.MOVED_CLICK_GUARD]
+        if before is not None and before != keys:
+            moves.append((now, before))
+        box._beside_keys, box._beside_moves = keys, moves
+
+    def _moved_under_the_pointer(self, point) -> bool:
+        """The key under the pointer has not been there for half a second, as
+        the column moved: the second half of a double click on 「知道了」, or
+        a press meant for a 方案 row, must never press the 「立即平倉」 that
+        has just come there. (One that is new where nothing was, or a notice
+        with only 「知道了」: any time.)"""
+        now = time.monotonic()
+        for box in self.beside_notices():
+            moves = [move for move in getattr(box, '_beside_moves', ()) if now - move[0] < self.MOVED_CLICK_GUARD]
+            if not moves or not box.frameGeometry().contains(point) or len(getattr(box, '_buttons', ())) == 1:
+                continue
+            key = box.childAt(box.mapFromGlobal(point))
+            while key is not None and key not in box._beside_keys:
+                key = key.parentWidget() if key is not box else None
+            for _at, before in moves if key is not None else ():
+                if key in before:
+                    if not before[key].contains(point):
+                        return True
+                elif any(rect.contains(point) for rect in before.values()):
+                    return True
+        return False
+
+    @staticmethod
+    def _fit_notice(box):
+        """The size it is going to keep: measured at its real width. (adjustSize
+        measures wrapped text squeezed narrower: too tall, then corrected.)"""
+        layout = box.layout()
+        if not box.isVisible() or not hasattr(box, '_fit_height') or layout is None or not layout.hasHeightForWidth():
+            box.adjustSize()
+            return
+        layout.activate()                   # texts changed a moment ago count
+        width = max(box.minimumWidth(), min(box.maximumWidth(), box.sizeHint().width()))
+        if width != box.width():
+            box.resize(width, box.height())
+        box._fit_height()
+
     def _position_live_flyout(self):
         if not self.live_flyout.isVisible() or self._valid_screen() is None:
-            if getattr(self, 'extra_live', None):
-                self.layout_beside()        # only other 方案's windows are open
+            self.layout_beside()            # the others beside the panel follow it
             return
         if getattr(self, '_live_drag_offset', None) is not None:
             return  # being dragged: the pointer decides (no jump back = no flicker)
@@ -1426,6 +1527,9 @@ class SideQuickPanel(QWidget):
     def eventFilter(self, watched, event):
         if event.type() not in self._FILTERED_EVENTS:
             return False
+        if (event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+                and self._moved_under_the_pointer(event.globalPosition().toPoint())):
+            return True
         if (watched is getattr(self, 'balance_intro_badge', None)
                 and event.type() == QEvent.MouseButtonRelease
                 and event.button() == Qt.LeftButton):
@@ -1443,6 +1547,9 @@ class SideQuickPanel(QWidget):
                 inside = ((target in (self, news) or news.isAncestorOf(target) or self.isAncestorOf(target))
                           if target is not None else
                           (news.frameGeometry().contains(point) or self.frameGeometry().contains(point)))
+                # (folding it makes the others jump: the press on 「立即平倉」
+                # was lost, its release landed beside it)
+                inside = inside or any(box.frameGeometry().contains(point) for box in self.beside_notices())
                 if not inside:
                     self.events_button.setChecked(False)
             elif event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
@@ -1536,7 +1643,7 @@ class SideQuickPanel(QWidget):
                 self.handle.releaseMouse()
                 if self._click_timer.isActive():
                     self._click_timer.stop()
-                    self.live_button.setChecked(not self.live_button.isChecked())
+                    self.fold_live()
                 else:
                     self._click_timer.start()
                 return True

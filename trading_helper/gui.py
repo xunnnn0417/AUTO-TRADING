@@ -11,6 +11,7 @@ import threading
 import time
 import webbrowser
 from dataclasses import replace
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -162,6 +163,7 @@ from .windows import (
     EmergencyStopped,
     WindowController,
     WindowInfo,
+    mouse_keys,
     operation_busy,
     platforms_on_top,
     release_left_on_top,
@@ -417,15 +419,15 @@ def place_beside_side_panel(box, panel) -> None:
     open 目前持倉 / 重大事件 or another popup that is already beside it:
     the panel lays them out in one column (目前持倉, notices, 重大事件)."""
     try:
-        box.adjustSize()
         if not getattr(box, "_beside_side_panel", False):
             _BESIDE_ORDER[0] += 1
             box._beside_order = _BESIDE_ORDER[0]
         box._beside_side_panel = True
         box._beside_panel_owner = panel
         if hasattr(panel, "layout_beside"):
-            panel.layout_beside(extra=box)
+            panel.layout_beside(extra=box)      # (fits its size too)
         else:
+            box.adjustSize()
             box.move(beside_panel_position(box.frameGeometry().size(), panel, exclude=box))
     except Exception:
         pass
@@ -578,6 +580,13 @@ class ThemedMessageBox(ThemedDialog):
         super().resizeEvent(event)
         if event.oldSize().width() != event.size().width():
             QTimer.singleShot(0, self, self._fit_height)
+        panel = getattr(self, "_beside_panel_owner", None)
+        if (panel is not None and hasattr(panel, "layout_beside") and self.isVisible()
+                and event.oldSize().height() != event.size().height()
+                and not getattr(panel, "_laying_out", False)):
+            # Another height than it was placed with: the column beside the
+            # side panel is stacked again.
+            QTimer.singleShot(0, panel, panel.layout_beside)
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -1594,6 +1603,7 @@ class UiSignals(QObject):
     platform_pnl_readback = Signal(object)
     parameters_written = Signal(object)
     platforms_missing_at_start = Signal(object)
+    platforms_missing_after_switch = Signal(object)
     sheet_title = Signal(object)
     internal_balance_read = Signal(object)
     live_pnl = Signal(object)
@@ -2022,6 +2032,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.platform_pnl_readback.connect(self._platform_pnl_readback_done)
         self.signals.parameters_written.connect(self._after_parameters_written)
         self.signals.platforms_missing_at_start.connect(self._ask_open_platforms_at_start)
+        self.signals.platforms_missing_after_switch.connect(self._ask_open_platforms_after_switch)
         self.signals.sheet_title.connect(self._show_sheet_title)
         self.signals.internal_balance_read.connect(self._apply_internal_balance_read)
         self.signals.live_pnl.connect(self._show_live_pnl)
@@ -4522,6 +4533,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._single_check_timer.start()
         QTimer.singleShot(0, self, self._grow_for_live_pnl)
         QTimer.singleShot(2500, self, self._check_platforms_at_start)
+        self._asks_platforms_on_switch = True
         self._live_ctx_timer.start()
         self._live_pnl_monitor = LivePnlMonitor(
             lambda: self._live_ctx, self.signals.live_pnl_raw.emit,
@@ -6073,6 +6085,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _after_close_update(self, reason: str = "目前持倉已結束（碰到止盈或止損）") -> None:
         self.log(f"{reason}，自動讀取場內餘額並更新。")
+        self._note_cash_moved()
         # Another 方案's close may still be followed up here (its balance had
         # not changed yet, then he switched): it goes on in the background
         # before this one takes its place. (It was dropped without a word and
@@ -6097,10 +6110,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         manager = getattr(self, "_sheet_balance_sync_manager", None)
         if manager is not None and manager.busy:
             manager.drop_held()  # 平倉 reads the sheet again and tells its own
-            manager.finish()  # the close lifecycle owns the next balance read
+            manager.close_began()  # the close lifecycle owns the next balance read
         card = self._close_followup_card()
         if internal in ("cTrader", "MT5") and card is not None:
-            before = self._sheet_internal_balance()
+            before = self._last_seen_balance(self.profiles.active_name, self._sheet_internal_balance(), self.store.data)
             if before is not None:
                 card.setdefault("balance_before_retry", str(before))
             if not self.can_update() or getattr(self, "_balance_read_running", False):
@@ -6124,7 +6137,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._balance_before_close = (decimal_value(card.get("balance_before_retry"))
                                      if card is not None else None)
         if self._balance_before_close is None:
-            self._balance_before_close = self._sheet_internal_balance()
+            self._balance_before_close = self._last_seen_balance(
+                self.profiles.active_name, self._sheet_internal_balance(), self.store.data)
         if card is not None and self._balance_before_close is not None:
             card["balance_before_retry"] = str(self._balance_before_close)
         self._same_balance_retries = self.SAME_BALANCE_RETRIES
@@ -6241,7 +6255,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._after_close_notify_at = None
         card = self._close_followup_card()
         if card is not None:
-            before = self._cash_reference_values()[0]
+            before = self._last_seen_balance(self.profiles.active_name, self._cash_reference_values()[0], self.store.data)
             if card.get("balance_before_retry") is None and before is not None:
                 card["balance_before_retry"] = str(before)
             card.update(balance_recovery_pending=True, balance_status="error")
@@ -6275,8 +6289,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             return
         try:
             balance, pnl = self._resolve_internal_balance_delta_input("~" + format(value, "f"))
+            before, shown = self._cash_reference_values()
+            start = None
+            if before is not None:
+                counted, start = self._todays_pnl(self.profiles.active_name, balance, before, shown)
+                pnl = pnl if start is None else counted
             _checked_number("internal_balance", balance)
             _checked_number("daily_pnl", pnl)
+            if start is not None and self._day_start_record() is None:
+                self._remember_day_start(self.profiles.active_name, start)
         except (AutomationError, InvalidOperation) as exc:
             self._close_cash_not_written(str(exc))
             return
@@ -6407,7 +6428,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         card = watch["card"]
         live = (watches.get(profile) is watch
                 and self._close_followup_card(profile) is card
-                and card.get("balance_recovery_pending")
+                and (card.get("balance_recovery_pending") or card.get("balance_may_move"))
                 and time.monotonic() <= watch["until"])
         if not live and watches.get(profile) is watch:
             watches.pop(profile, None)
@@ -6482,6 +6503,197 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                                 + (self.CLOSE_BALANCE_RETRY_NOTE if card else self.CLOSE_BALANCE_HAND_NOTE),
                                 result=card)
 
+    def _todays_pnl(self, name, value, old_balance, old_pnl):
+        """(每日獲利/虧損 once the sheet's 場內餘額 goes from old_balance to
+        value, the 初始餘額 it was counted from). The one rule for every place
+        that writes a balance - late, twice or in another order gives the same:
+        - 每日盈虧 written or typed today: the change is added (初始餘額 None);
+        - not yet, today's 初始餘額 known: 餘額 − 初始餘額 (what the sheet
+          still shows is an earlier day's: it was counted as today's);
+        - neither: today starts from old_balance (「開啟平台」 leaves it there
+          until the day's 初始餘額 is chosen)."""
+        value, old = (Decimal(str(one)).quantize(Decimal("0.01")) for one in (value, old_balance))
+        added = Decimal(str(old_pnl or 0)) + (value - old)
+        try:
+            config = self._profile_config(name)
+            if value == old and self._unsettled(name, old, config) is None:
+                return added, None          # (this trade was typed there already: both stay)
+            if (self._pnl_is_todays(name, config) or self._manual_cash_today(name, config)
+                    or self._start_of_other_account(name, config)):
+                # (初始餘額 of the account before: another account's balance
+                # minus it came out as the day's result)
+                return added, None
+            record = self._day_start_record_of(name)
+            start = None if record is None else Decimal(str(record["value"])).quantize(Decimal("0.01"))
+        except Exception:
+            return added, None
+        if start is None:
+            start = self._start_from_sheet(name, old, value, config)
+        return value - start, start
+
+    def _keep_unsettled(self, name, value, last) -> None:
+        """場內 shows value and the sheet still last: not written until
+        today's 初始餘額 is chosen (see _start_from_sheet)."""
+        try:
+            account = self._internal_account(None if name == self.profiles.active_name else self._profile_config(name))
+            self.__dict__.setdefault("_unsettled_cash", {})[name] = {
+                "day": self._trading_day_now(), "account": account, "at": time.monotonic(),
+                "value": Decimal(str(value)).quantize(Decimal("0.01")),
+                "last": Decimal(str(last)).quantize(Decimal("0.01"))}
+        except Exception:
+            pass
+
+    def _settled(self, name) -> None:
+        """場內餘額 was written: nothing waits any more. (Kept, it counted
+        again once the sheet came back to the number of before.)"""
+        self.__dict__.get("_unsettled_cash", {}).pop(name, None)
+
+    def _write_what_waited(self, name) -> None:
+        """今天的初始餘額 was chosen while the update after a close looked at
+        the platform, so the balance was left to it - and it found nothing
+        new: the one 「開啟平台」 read is written now, with 每日盈虧."""
+        kept = self.__dict__.get("_unsettled_cash", {}).get(name)
+        try:
+            record = self._day_start_record_of(name) if kept and name != self.profiles.active_name else None
+            if record is not None and self._unsettled(name, kept["last"], self._profile_config(name)):
+                self._start_pnl_after_day_start(name, record["value"], kept["value"], {
+                    "value": str(kept["value"]), "last": str(kept["last"]), "read_at": kept["at"]})
+        except Exception as exc:
+            self.log(f"方案「{name}」的場內餘額沒有補寫：{exc}")
+
+    def _unsettled(self, name, old, config):
+        """What _keep_unsettled kept for the account bound now, while the
+        sheet still shows the same balance; else None."""
+        kept = self.__dict__.get("_unsettled_cash", {}).get(name)
+        if not kept or kept["last"] != old:
+            return None
+        account = self._internal_account(None if name == self.profiles.active_name else config)
+        return kept if kept["account"] == account else None
+
+    def _last_seen_balance(self, name, sheet_balance, config):
+        """What 場內 showed before a close: the sheet's 場內餘額, or the newer
+        one that waits for the day's 初始餘額. A close is in the balance once
+        it differs from this one. (Compared with the sheet the balance of
+        before the close was taken for its result, and nobody looked again.)"""
+        seen = None if sheet_balance is None else self._unsettled(name, sheet_balance, config)
+        return sheet_balance if seen is None else seen["value"]
+
+    def _start_from_sheet(self, name, old, value, config):
+        """Today's 初始餘額 when none is recorded: the sheet's last 場內餘額.
+        Not when LAB saw a newer one on an earlier day, or for the account
+        場內 is bound to now while the sheet's is of the account before. That
+        one not seen = nothing is worked out (the difference of the two
+        accounts, 80,500, was written as the day's result)."""
+        if is_test_profile(name):
+            return old
+        seen = self._unsettled(name, old, config)
+        if seen is not None and seen["day"] != self._trading_day_now():
+            return seen["value"]
+        last = (config.get("ui") or {}).get("day_start_balance")
+        before = last.get("account") if isinstance(last, dict) else ""
+        account = self._internal_account(None if name == self.profiles.active_name else config)
+        if not isinstance(before, str) or not before or account in ("", before):
+            return old
+        if seen is not None and seen["value"] != value:
+            return seen["value"]
+        raise AutomationError("場內換了帳號，還沒記錄這個帳號今天的初始餘額，算不出今天的盈虧")
+
+    def _keep_background_day_start(self, name, result) -> None:
+        """Another 方案's close is written: today's 初始餘額 it was counted
+        from. Another one recorded meanwhile (the overnight question was
+        answered): 每日盈虧 is counted from that one."""
+        if not result.get("day_start") or not result.get("sheet_touched") or name not in self.profiles.names():
+            return
+        try:
+            record = self._day_start_record_of(name)
+        except Exception:
+            return
+        if record is None:
+            self._remember_day_start(name, result["day_start"])
+        elif (result.get("kind") == "done" and name != self.profiles.active_name
+                and Decimal(str(record["value"])) != Decimal(result["day_start"])):
+            result["pnl"] = format(Decimal(result["value"]) - Decimal(str(record["value"])), "f")
+            self._start_pnl_after_day_start(name, record["value"], result["value"])
+
+    # ---- one at a time per 方案 (2026-12-30) --------------------------------
+    # 「開啟平台」, the update after a close and 每日盈虧 after the day's 初始餘額
+    # each read a 方案's sheet, work it out and write, in threads of their own.
+    # While one was at it (Google's 503 lasts seconds) another did the same: an
+    # old balance over the new one, yesterday's 每日盈虧 added to today's. Now
+    # they wait for each other, from reading the sheet to having written it.
+    CASH_WRITING_WAIT = 60.0        # seconds; one that takes longer hangs (no network): it is not waited for again
+    _cash_locks_change = threading.Lock()
+
+    @contextmanager
+    def _cash_writing(self, name):
+        locks = self.__dict__.setdefault("_cash_locks", {})
+        while True:
+            lock = locks.setdefault(name, threading.Lock())
+            got = lock.acquire(timeout=self.CASH_WRITING_WAIT)
+            with self._cash_locks_change:
+                current = locks.get(name) is lock
+                if not got and current:
+                    self.log(f"方案「{name}」的上一次寫回超過 {self.CASH_WRITING_WAIT:.0f} 秒還沒有結束，不再等它。")
+                    del locks[name]
+            if got and current:
+                break
+            if got:                     # (the hanging one ended after all: the others use a new lock)
+                lock.release()
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _cash_turn(self, name) -> int:
+        """Goes up after every write, also a failed one: what was read before
+        that may be over."""
+        return self.__dict__.setdefault("_cash_turns", {}).get(name, 0)
+
+    def _write_cash(self, name, sheet, row, values, **kept) -> None:
+        """Write 場內餘額 / 每日盈虧 and read them back (inside _cash_writing).
+        kept = see _keep_cash_written: it is in the sheet once the write is
+        through, also when it cannot be read back."""
+        try:
+            targets = self.reader.write_field_values(sheet, values, source_row=row)
+        finally:
+            self._cash_turns[name] = self._cash_turn(name) + 1
+        self._keep_cash_written(name, sheet, **kept)
+        if "internal_balance" in values:
+            self._settled(name)
+        readback = self.reader.read_field_values(sheet, list(values), source_row=row)
+        for field, expected in values.items():
+            actual = str(readback.get(targets[field], "")).strip()
+            if decimal_value(actual) != decimal_value(expected):
+                raise ValidationError(f"{field} 寫回後讀到「{actual}」，跟預期 {expected} 不一樣")
+
+    def _keep_cash_written(self, name, sheet, **what) -> None:
+        """What LAB wrote by itself: value, pnl (None = 每日盈虧 left as it
+        was), read_at (when the platform showed value), closed (by the update
+        after a close), before = (場內餘額, 每日盈虧) the sheet had."""
+        self.__dict__.setdefault("_cash_written", {})[name] = {
+            "day": self._trading_day_now(), "sheet": sheet.get("spreadsheet_url", ""), "at": time.monotonic(), **what}
+
+    def _own_cash(self, name, sheet):
+        """What LAB wrote last to this 方案's sheet today, or None."""
+        wrote = self.__dict__.get("_cash_written", {}).get(name)
+        same = wrote and wrote["day"] == self._trading_day_now() and wrote["sheet"] == sheet.get("spreadsheet_url", "")
+        return wrote if same else None
+
+    def _pnl_is_todays(self, name, config) -> bool:
+        """每日獲利/虧損 in the sheet is today's (else it may still be an
+        earlier day's). Known as soon as it is written, not when the window
+        gets to marking the day."""
+        wrote = self._own_cash(name, config.get("sheet") or {})
+        return self._day_marked("pnl_changed_day", config) or wrote is not None and wrote["pnl"] is not None
+
+    def _remember_day_start(self, name, value) -> None:
+        """初始餘額 after a close; not kept = said in the log, the balance and
+        the notice go on."""
+        try:
+            self._record_day_start(name, value)
+        except Exception as exc:
+            self.log(f"方案「{name}」今天的初始餘額沒有記下來：{exc}")
+
     def _after_close_background(self, name: str, outcome) -> None:
         """Another 方案 opened the trade: read its 場內 balance with ITS
         binding, write ITS sheet, read back - stop and only notify on any
@@ -6540,45 +6752,67 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         result = {"profile": name, "other_line": other_line, "audit_context": audit_context}
         if card is not None:
             result["close_card"] = card
+        from .close_followup import read_internal_closure
+        def closure():
+            return read_internal_closure(config, platform, self.windows, self.automation.emergency)
         try:
-            sheet = copy.deepcopy(config["sheet"])
-            row, old_balance, old_pnl = self._profile_sheet_cash(sheet)
-            if old_pnl is None:
-                shown = [str(text).strip() for text in self.reader.read_field_values(
-                    sheet, ["daily_pnl"], source_row=row).values()]
-                if any(shown):
-                    # 「載入中...」, 「-120 元」: counted as 0, the day's result was lost.
-                    raise ValidationError(f"試算表的每日獲利/虧損不是數字（現在是「{shown[0][:20]}」），"
-                                          "算不出今天的盈虧，沒有自動寫回。請先在試算表改成數字。")
-                old_pnl = Decimal("0")
-            if old_balance is None:
-                # The whole balance was written as today's profit.
-                raise ValidationError("試算表的場內餘額是空的或不是數字，算不出這筆賺賠，沒有自動寫回。"
-                                      "請先在試算表填好場內餘額。")
-            result["balance_before_retry"] = str(old_balance)
-            value = None
-            for attempt in range(self.SAME_BALANCE_RETRIES + 1):
-                value = Decimal(str(self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
-                if old_balance is None or abs(value - Decimal(str(old_balance))) >= Decimal("0.01"):
+            sheet, began = copy.deepcopy(config["sheet"]), time.monotonic()
+            turn = self._cash_turn(name)
+            row, old_balance, old_pnl = self._sheet_cash_before_close(sheet)
+            shown = self._last_seen_balance(name, old_balance, config)
+            result["balance_before_retry"] = str(shown)
+
+            def on_platform():
+                return time.monotonic(), Decimal(str(
+                    self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
+            for left in range(self.SAME_BALANCE_RETRIES, -1, -1):
+                read_at, value = on_platform()
+                pnl = start = None
+                if value != shown or not left:
+                    with self._cash_writing(name):
+                        if self._cash_turn(name) != turn:       # 「開啟平台」 or another close wrote meanwhile
+                            turn = self._cash_turn(name)
+                            row, old_balance, old_pnl = self._sheet_cash_before_close(sheet)
+                            shown = self._last_seen_balance(name, old_balance, config)
+                            if value != shown:                  # which of the two is newer: look again
+                                newer = self._own_cash(name, sheet)
+                                try:
+                                    read_at, value = on_platform()
+                                except Exception:
+                                    if newer is not None and newer["read_at"] >= read_at:
+                                        raise
+                        wrote = self._own_cash(name, sheet)
+                        if value != shown:
+                            pnl, start = self._todays_pnl(name, value, old_balance, old_pnl)
+                        elif shown == old_balance:
+                            pnl, start = self._counted_already(name, config, wrote, value, old_pnl, began)
+                            if pnl is not None and not wrote["closed"]:
+                                result["close_check"] = closure()
+                                if not result["close_check"].get("confirmed_at"):
+                                    pnl = start = None          # maybe not closed yet: its result is still to come
+                            # Is this trade in it, or is the platform slow?
+                            # Told as the result, and looked at on.
+                            result["may_move"] = pnl is not None
+                        if start is not None:
+                            result["day_start"] = str(start)
+                        if pnl is not None:
+                            result["sheet_touched"] = True      # the screen's numbers may be old now, also after an error
+                            self._note_cash_moved(name)
+                            self._write_cash(name, sheet, row, {
+                                "internal_balance": format(value, "f"), "daily_pnl": format(pnl, "f")},
+                                value=value, pnl=pnl, closed=True, before=(old_balance, old_pnl),
+                                read_at=max(read_at, wrote["read_at"] if wrote is not None else read_at))
+                            if not result.get("close_check", {}).get("confirmed_at"):
+                                result.pop("close_check", None)     # (it was still open when looked at before)
+                if pnl is not None or not left:
                     break
-                if attempt < self.SAME_BALANCE_RETRIES:
-                    time.sleep(self.SAME_BALANCE_GAP_MS / 1000)
-            else:
+                time.sleep(self.SAME_BALANCE_GAP_MS / 1000)     # (its own result may not be in the balance yet)
+            if pnl is None:
                 result.update(kind="same", value=str(value))
-                if card is not None:
-                    from .close_followup import read_internal_closure
-                    result["close_check"] = read_internal_closure(config, platform, self.windows, self.automation.emergency)
+                if card is not None and "close_check" not in result:
+                    result["close_check"] = closure()
                 self.signals.after_close_background.emit(result)
                 return
-            pnl = old_pnl + (value - Decimal(str(old_balance or 0)))
-            values = {"internal_balance": format(value, "f"), "daily_pnl": format(pnl, "f")}
-            result["sheet_touched"] = True      # from here on the screen's numbers may be old, also after an error
-            targets = self.reader.write_field_values(sheet, values, source_row=row)
-            readback = self.reader.read_field_values(sheet, list(values), source_row=row)
-            for field, expected in values.items():
-                actual = str(readback.get(targets[field], "")).strip()
-                if decimal_value(actual) != decimal_value(expected):
-                    raise ValidationError(f"{field} 寫回後讀到「{actual}」，跟預期 {expected} 不一樣")
             warnings = self.reader.read_a1_values(sheet, ["A20", "E12"])
             ruler_values = {}
             for tab_name, cells in SHEET_RULER_REFERENCES.items():
@@ -6591,10 +6825,40 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             result.update(kind="done", value=str(value), pnl=str(pnl), state=state, warnings=told)
         except Exception as exc:
             result.update(kind="error", error=plain_sheet_error(exc)[:300])
-        if card is not None:
-            from .close_followup import read_internal_closure
-            result["close_check"] = read_internal_closure(config, platform, self.windows, self.automation.emergency)
+        if card is not None and "close_check" not in result:
+            result["close_check"] = closure()
         self.signals.after_close_background.emit(result)
+
+    def _sheet_cash_before_close(self, sheet):
+        """(列, 場內餘額, 每日獲利/虧損) to count a close from; stops when one
+        of them is no number."""
+        row, balance, pnl = self._profile_sheet_cash(sheet)
+        if pnl is None:
+            shown = [str(text).strip() for text in self.reader.read_field_values(
+                sheet, ["daily_pnl"], source_row=row).values()]
+            if any(shown):
+                # 「載入中...」, 「-120 元」: counted as 0, the day's result was lost.
+                raise ValidationError(f"試算表的每日獲利/虧損不是數字（現在是「{shown[0][:20]}」），"
+                                      "算不出今天的盈虧，沒有自動寫回。請先在試算表改成數字。")
+            pnl = Decimal("0")
+        if balance is None:
+            # The whole balance was written as today's profit.
+            raise ValidationError("試算表的場內餘額是空的或不是數字，算不出這筆賺賠，沒有自動寫回。"
+                                  "請先在試算表填好場內餘額。")
+        return row, Decimal(str(balance)).quantize(Decimal("0.01")), pnl
+
+    def _counted_already(self, name, config, wrote, value, sheet_pnl, began):
+        """The sheet shows the balance after this close already: LAB wrote it
+        itself - 「開啟平台」 a moment ago, before it noticed the close, or the
+        update of another close that read the platform after this one began.
+        -> (每日獲利/虧損, 初始餘額 or None); (None, None) = it did not."""
+        if (wrote is None or wrote["value"] != value
+                or (wrote["read_at"] < began if wrote["closed"]
+                    else time.monotonic() - wrote["at"] > self.CLOSE_BACKGROUND_SECONDS)):
+            return None, None
+        if wrote["pnl"] is not None and decimal_value(wrote["pnl"]) != decimal_value(sheet_pnl or 0):
+            return None, None               # changed since
+        return wrote["pnl"], None           # with this trade in it (None: 每日盈虧 was left as it was)
 
     def _after_close_background_done(self, result) -> None:
         name = result.get("profile", "")
@@ -6624,6 +6888,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 # asks for a read anyway.)
                 self._stale_after_background = name
                 QTimer.singleShot(0, self, lambda: self._reload_after_background(name))
+        if first:
+            self._keep_background_day_start(name, result)
+            if result.get("kind") == "same":
+                self._write_what_waited(name)
         captured = result.get('audit_context')
         if captured is not None:
             from .balance_audit import audit, context_key, profile_context
@@ -6670,6 +6938,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         card = self._close_followup_card(name) or self._after_close_cards().get(name)
         if card is not None:
             card["balance_verified"] = True
+            # (also when the balance had changed overnight and 場內 is still
+            # open: its own result is to come)
+            card["balance_may_move"] = bool(result.get("may_move") or result.get("close_check", {}).get("open"))
+            if card["balance_may_move"]:
+                self._watch_close_balance(name, card, result["value"])
             told = result.get("warnings", "")
             if (not self._daily_end_kind(told) and not is_size_note(told)
                     and self._queue_next_sl(card, lambda: self._after_close_background_done(result))):
@@ -8554,7 +8827,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # An automatic recovery (expected set) still needs both to match.
         before_close = decimal_value(card.get("balance_before_retry")) if card else None
         moved = (expected is None and actual_balance is not None and before_close is not None
-                 and abs(actual_balance - before_close) >= Decimal("0.01"))
+                 and abs(actual_balance - before_close) >= Decimal("0.01")
+                 # (a newer balance waits for 初始餘額: the sheet is the old one still)
+                 and self._unsettled(self.profiles.active_name, actual_balance, self.store.data) is None)
         if (verified and not meta.get("failed") and card and card.get("balance_recovery_pending")
                 and ((expected is not None and recovery_ready) or moved)):
             self._after_close_notify_at = None
@@ -10821,7 +11096,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 from .balance_audit import fail
                 fail(self, result.get('context'))
                 self._pnl_from_start_pending = False
-                manager.finish("試算表已讀取，但場內餘額讀取失敗；本次未自動寫回。")
+                manager.finish("試算表已讀取，但場內餘額讀取失敗；本次未自動寫回。", again=True)
                 return
         if ("context" in result and result["context"] !=
                 self._balance_context()):
@@ -10944,6 +11219,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         known_pnl = self._cash_reference_values()[1]
         same_pnl = pnl is None or (known_pnl is not None
                                    and pnl == Decimal(str(known_pnl)).quantize(Decimal("0.01")))
+        typed_pnl = self.parameter_inputs["daily_pnl"].text().strip()
+        if typed_pnl == getattr(self, "_pnl_ready_text", None):
+            typed_pnl = ""                  # LAB's own, of the read before
         # An explicit read replaces only these two drafts. The flag uses the
         # fixed daily baseline, not the separate manual '~balance' formula.
         if calculate or same_balance:
@@ -11026,6 +11304,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 return
         if origin == "sync":
             self._sheet_balance_sync_manager.balance_ready(value, pnl, changed)
+            return
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
+        # (not over a 每日盈虧 he was typing, nor from a start that is still
+        # another account's: those wait for the check)
+        if (manager is not None and record is not None and manager.take_late() and changed and calculate
+                and not typed_pnl and not self._day_start_of_other()
+                and getattr(self, "_balance_reentry_pending", None) is None):
+            # The check that runs by itself could not read the platform (not
+            # open yet). This read is the one it waited for: finished the
+            # same way, no 「按打勾」 (使用者 2026-12-30).
+            manager.finish_late(value, pnl, origin)
             return
         self._balance_read_message = text
         if same_balance or calculate:
@@ -11119,12 +11408,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         """Today's 初始餘額 was recorded for another account than the one 場內
         is bound to now. (A record without an account and the 「測試」 方案
         count as before.)"""
-        if is_test_profile(self.profiles.active_name):
+        name = self.profiles.active_name
+        return self._day_start_record() is not None and self._start_of_other_account(name, self.store.data)
+
+    def _start_of_other_account(self, name, config) -> bool:
+        """The same for any 方案 (its record of today, see _day_start_record_of)."""
+        record = (config.get("ui") or {}).get("day_start_balance")
+        account = record.get("account") if isinstance(record, dict) and record.get("day") == self._trading_day_now() else ""
+        if is_test_profile(name) or not isinstance(account, str) or not account:
             return False
-        record = self.store.data.get("ui", {}).get("day_start_balance")
-        if self._day_start_record() is None or not isinstance(record.get("account"), str) or not record["account"]:
-            return False
-        return self._internal_account() not in ("", record["account"])
+        return self._internal_account(None if name == self.profiles.active_name else config) not in ("", account)
 
     def _known_day_start(self, account: str):
         """The 初始餘額 already recorded today for this account - before this
@@ -11293,11 +11586,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if last is None:
             last = self._sheet_internal_balance()
         last = None if last is None else Decimal(str(last)).quantize(Decimal("0.01"))
-        if last is None or abs(last - value) < Decimal("0.01"):
+        wrote = self._own_cash(self.profiles.active_name, self.store.data.get("sheet") or {})
+        if wrote is not None and wrote["pnl"] is not None and wrote["value"] is not None:
+            # An update after a close wrote both a moment ago, before it was
+            # switched to (its loss of today became 0).
+            self._record_day_start(self.profiles.active_name, wrote["value"] - wrote["pnl"])
+        elif last is None or abs(last - value) < Decimal("0.01"):
             self._record_day_start(self.profiles.active_name, value)
             if notify:
                 self._flash_with_phone(f"已記今天初始餘額 {value:,.2f}，每日獲利/虧損歸零（按打勾寫回）", 4000)
         else:
+            self._keep_unsettled(self.profiles.active_name, value, last)       # (a trade may close meanwhile)
             chosen = self._ask_overnight_day_start(how, value, last)
             if chosen is None:
                 return                          # closed without choosing: ask next time
@@ -11332,9 +11631,20 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         ui = (self.store.data if config is None else config).get("ui", {}) or {}
         return ui.get(key) == self._trading_day_now()
 
+    def _note_cash_moved(self, name: str | None = None) -> None:
+        """A trade of this 方案 closed, or its balance / 每日盈虧 was written:
+        what a slow 「開啟平台」 read before this moment is over."""
+        self.__dict__.setdefault("_cash_moved_at", {})[name or self.profiles.active_name] = time.monotonic()
+
+    def _cash_moved_since(self, read_at, name: str | None = None) -> bool:
+        moved = self.__dict__.get("_cash_moved_at", {}).get(name or self.profiles.active_name)
+        return moved is not None and read_at is not None and moved >= read_at
+
     def _mark_day(self, key: str, name: str | None = None) -> None:
         """Remember 「today」 for this 方案 (kept across restarts)."""
         name = name or self.profiles.active_name
+        if key == "pnl_changed_day":
+            self._note_cash_moved(name)
         day = self._trading_day_now()
         if name == self.profiles.active_name:
             ui = self.store.data.setdefault("ui", {})
@@ -11405,11 +11715,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 if pending["pnl"] is not None:
                     text += f"，今日盈虧 {pending['pnl']:+,.2f}"
                 self._publish_balance_note(pending["origin"], text + "。")
+        if "internal_balance" in values:
+            self._note_cash_moved()
+            self._settled(self.profiles.active_name)
         if "daily_pnl" in values:
             self._mark_day("pnl_changed_day")
         if (payload.get("by_hand") and not payload.get("from_flag")
                 and ("internal_balance" in values or "daily_pnl" in values)):
             self._mark_day(self.MANUAL_CASH_KEY)
+            self._sheet_balance_sync().unfinished = None     # his own values: a later read waits for the check
             self._publish_balance_note(
                 self._note_origin(),
                 "已改用你輸入的數值：今天不再用初始餘額重算每日盈虧"
@@ -11806,7 +12120,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         prepared: that check was passed a moment ago.
         only: the ticket of the one position that may be there (「平掉場內／
         場外」); anything else there and nothing is closed."""
-        import pyautogui
+        pyautogui = mouse_keys()
         from .close_both import (close_ctrader, close_mt5, look_ctrader, look_mt5, missing_calibration,
                                  ready_ctrader, ready_mt5, verify_ctrader_account)
         role, label, platform, points = entry[:4]
@@ -14380,6 +14694,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     task = getattr(self, "_active_task_name", "") or "操作平台"
                     self._show_platform_launch_note(f"正在{task}，完成後將自動開啟平台")
                     return
+        if (getattr(self, "_switch_open_ask", None) or {}).get("name") in names:
+            self._switch_open_ask = None      # (another 方案 just switched to is still asked about)
         with self._platform_launch_lock:
             if getattr(self, "_launching_platforms", False):
                 jobs, _missing = self._launch_jobs(names)
@@ -14570,34 +14886,64 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 return (row, decimal_value(shown.get("internal_balance", "")),
                         decimal_value(shown.get("daily_pnl", "")))
 
-    def _write_profile_balance(self, name: str, value: Decimal):
-        """Write 場內餘額 to that 方案's own sheet and read it back.
-        Returns (written, 每日獲利/虧損, 場內餘額 before); written False =
-        the sheet already shows it."""
-        sheet = copy.deepcopy(self._profile_config(name)["sheet"])
-        row, old, pnl = self._profile_sheet_cash(sheet)
-        if old is not None and abs(Decimal(str(old)) - value) < Decimal("0.01"):
-            return False, pnl, old
-        values = {"internal_balance": format(value, "f")}
-        targets = self.reader.write_field_values(sheet, values, source_row=row)
-        readback = self.reader.read_field_values(sheet, list(values), source_row=row)
-        actual = str(readback.get(targets["internal_balance"], "")).strip()
-        if decimal_value(actual) != decimal_value(values["internal_balance"]):
-            raise ValidationError(f"寫回後讀到「{actual}」，跟 {value} 不一樣")
-        return True, pnl, old
+    def _write_profile_balance(self, name: str, value: Decimal, read_at=None):
+        """Write 場內餘額 to that 方案's own sheet and read it back, with
+        每日獲利/虧損 once today's is known (a trade that closed and was not
+        noticed yet belongs to it: the update after the close then finds
+        nothing new). Returns (written, 每日獲利/虧損, 場內餘額 before);
+        written False = the sheet already shows it, "manual" / "closing" =
+        left alone: typed today / a trade closed after read_at; "ask" = it
+        changed and today has no 初始餘額 yet: written together with 每日盈虧
+        once that is chosen (written alone, every place that came by before
+        the answer took the new balance as the day's start)."""
+        with self._cash_writing(name):
+            if self._close_in_background(name) or self._cash_moved_since(read_at, name):
+                return "closing", None, None
+            config = self._profile_config(name)
+            sheet = copy.deepcopy(config["sheet"])
+            row, old, pnl = self._profile_sheet_cash(sheet)
+            if old is not None and abs(Decimal(str(old)) - value) < Decimal("0.01"):
+                return False, pnl, old
+            values, after = {"internal_balance": format(value, "f")}, None
+            if name in self.profiles.names():
+                if self._manual_cash_today(name):
+                    return "manual", pnl, old
+                todays = self._pnl_is_todays(name, config)
+                ask = old is not None and self._day_start_record_of(name) is None and not todays
+                if old is not None and not ask and not self._start_of_other_account(name, config) and (
+                        self._day_start_record_of(name) is not None or pnl is not None):
+                    after = self._todays_pnl(name, value, old, pnl)[0]
+                    values["daily_pnl"] = format(after, "f")
+            else:
+                ask = False
+            if self._close_in_background(name) or self._cash_moved_since(read_at, name):
+                return "closing", pnl, old
+            if ask:
+                self._keep_unsettled(name, value, old)
+                return "ask", pnl, old
+            self._write_cash(name, sheet, row, values, value=value, pnl=after, closed=False, before=(old, pnl),
+                             read_at=time.monotonic() if read_at is None else read_at)
+            return True, pnl if after is None else after, old
+
+    PLATFORM_BALANCE_KEEPS = 5.0        # seconds
+
+    def _close_in_background(self, name) -> bool:
+        return time.monotonic() < self.__dict__.get("_close_bg_running", {}).get(name, 0)
 
     def _read_opened_balances(self, ready, deadline) -> None:
         """Opened 場內 platforms on the bound account: read each balance
         (read-only on the platform), write it to that 方案's sheet when it
         changed. Keeps trying until the wait is over."""
         deadline = max(deadline, time.monotonic() + self.PLATFORM_BALANCE_WAIT)
-        todo, values = dict(ready), {}
+        todo, values, read_at = dict(ready), {}, {}
         while todo:
             for name, platform in list(todo.items()):
                 try:
                     config = self._profile_config(name)
+                    began = time.monotonic()
                     value = self._read_profile_balance(name, config, platform)
                     values[name] = Decimal(str(value)).quantize(Decimal("0.01"))
+                    read_at[name] = began
                     del todo[name]
                 except Exception:
                     pass
@@ -14606,15 +14952,28 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             time.sleep(self.PLATFORM_CHECK_EVERY)
         results = []
         for name, value in values.items():
-            item = {"profile": name, "value": str(value)}
+            item = {"profile": name, "value": str(value), "read_at": read_at[name]}
             if TEST_PROFILE_NAME in name:
                 item["kind"] = "test"           # 名字有「測試」: read only, never written
             elif name == self.profiles.active_name:
                 item["kind"] = "active"         # main thread: the normal fill + 更新
             else:
                 try:
-                    written, pnl, old = self._write_profile_balance(name, value)
-                    item["kind"] = "written" if written else "same"
+                    moved = self._cash_moved_since(read_at[name], name)
+                    if moved or time.monotonic() - read_at[name] > self.PLATFORM_BALANCE_KEEPS:
+                        # Another 方案 took long to log in: read it again, a
+                        # trade may have closed since (its old balance was
+                        # written over the new one).
+                        began = time.monotonic()
+                        try:
+                            value = Decimal(str(self._read_profile_balance(
+                                name, self._profile_config(name), ready[name]))).quantize(Decimal("0.01"))
+                            item.update(value=str(value), read_at=began)
+                        except Exception:
+                            if moved:
+                                raise
+                    written, pnl, old = self._write_profile_balance(name, value, read_at=item["read_at"])
+                    item["kind"] = written if isinstance(written, str) else "written" if written else "same"
                     if pnl is not None:
                         item["pnl"] = str(pnl)
                     if old is not None:
@@ -14634,26 +14993,34 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 lines.append(f"{name}：{value}（已更新並讀回確認）")
             elif kind == "written":
                 lines.append(f"{name}：{value}（已更新到試算表）")
+            elif kind == "ask":
+                lines.append(f"{name}：{value}（選好今天的初始餘額後，才會更新試算表）")
             elif kind == "same":
                 lines.append(f"{name}：{value}（跟試算表一樣）")
             elif kind == "test":
                 lines.append(f"{name}：{value}（測試方案，不寫回）")
+            elif kind == "closing":
+                lines.append(f"{name}：剛平倉，餘額由平倉後的自動更新寫回")
             elif kind == "active":
                 same = item.get("last") is not None and Decimal(item["last"]) == Decimal(item["value"])
                 lines.append(f"{name}：{value}" + ("（跟試算表一樣）" if same else "（已讀取，更新結果待確認）"))
+            elif kind == "unconfirmed":
+                lines.append(f"{name}：{value}（餘額與每日盈虧還沒核對完成，請按場內餘額旁的讀取鍵）")
+            elif kind == "manual":
+                lines.append(f"{name}：{value}（今天的餘額與每日盈虧是你自己輸入的，沒有自動更改）")
             else:
                 lines.append(f"⚠ {name}：{value}（寫回失敗，請手動更新：{item.get('error', '')}）")
         lines += [f"{name}：讀不到，請自己按讀取" for name in unread]
         return lines
 
     def _platform_balances_done(self, payload) -> None:
-        """All opened 方案 read: update the current one, record today's
-        初始餘額 where it is clear, and show ONE notice with every value; it
-        only asks when a balance differs from the sheet's last one."""
+        """All opened 方案 read: record today's 初始餘額 where it is clear,
+        update the current one (written and read back by itself, as after a
+        sheet read), and show ONE notice with every value; it only asks when
+        a balance differs from the sheet's last one."""
         results, unread = payload.get("results", []), payload.get("unread", [])
         active = self.profiles.active_name
-        manager = getattr(self, "_sheet_balance_sync_manager", None)
-        reuse = manager is not None and manager.busy and manager.context == self._trade_settings_context()
+        manager = self._sheet_balance_sync()
         for item in results:
             if item.get("kind") == "active" and item["profile"] == active:
                 last = self._sheet_internal_balance()   # before this update
@@ -14661,19 +15028,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     item["last"] = str(last)
                 item["pnl"] = str(self._current_daily_pnl())
         lines = self._platform_balance_lines(results, unread)
-        for item in results:
-            if item.get("kind") == "active" and item["profile"] == active:
-                if not reuse:
-                    self._update_balance_after_open(Decimal(item["value"]))
         clear, differ = self._day_start_offers(results)
         chosen = {}
         if differ:
+            for name, value, last in differ:
+                if name == active:
+                    self._keep_unsettled(name, value, last)
             pick = self._ask_overnight_batch(lines, differ)
             for name, value, last in differ:
-                if pick == "last":
-                    chosen[name] = (last, value)
-                elif pick == "value":
-                    chosen[name] = (value, value)
+                chosen[name] = (last if pick == "last" else value, value)
         if differ:
             self.log("開啟平台後讀到的場內餘額：" + "；".join(lines))
         for name, start, value in clear:
@@ -14682,32 +15045,73 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                  "errors": [r["profile"] for r in results if r.get("kind") == "error"],
                  "pending": set(), "profile": active,
                  "sheet": self.store.data["sheet"].get("spreadsheet_url", ""),
-                 "recorded": list(chosen), "choice_pending": bool(differ and pick not in ("last", "value")),
-                 "started": time.monotonic()}
+                 "recorded": list(chosen), "started": time.monotonic()}
         self._platform_preparation = batch
+        asked = {item["profile"]: item for item in results if item.get("kind") == "ask"}
         for name, (start, value) in chosen.items():
             try:
                 self._record_day_start(name, start)
                 if name != active and value is not None:
                     batch["pending"].add(name)
-                if not (reuse and name == active):
-                    self._start_pnl_after_day_start(name, start, value)
+                    self._start_pnl_after_day_start(name, start, value, asked.get(name))
             except Exception as exc:
                 batch["pending"].discard(name)
                 batch["errors"].append(name)
                 self.log(f"方案「{name}」的初始餘額沒有記錄：{exc}")
-        if reuse:
-            sample = next((r for r in results if r.get("kind") == "active" and r["profile"] == active), None)
-            if sample is not None:
-                manager.use_platform_sample(sample["value"], batch["choice_pending"])
-            elif active in unread:
-                manager.finish("平台餘額尚未讀取完成，請先確認後再重新讀取。")
-            # else: the current 方案's platform was open already, not part of
-            # this opening - its own sync reads the balance itself.
+        for item in results:
+            if item.get("kind") == "written" and item["profile"] != active:
+                try:
+                    if self._pnl_is_todays(item["profile"], self._profile_config(item["profile"])):
+                        self._mark_day("pnl_changed_day", item["profile"])     # written with the balance
+                except Exception:
+                    pass
+        # (looked at after the question: the check may have ended meanwhile)
+        checking = manager.busy and manager.context == self._trade_settings_context()
+        sample = next((r for r in results if r.get("kind") == "active" and r["profile"] == active), None)
+        if sample is not None:
+            if checking:                    # opened during the check
+                manager.use_platform_sample(sample["value"], sample.get("read_at"))
+            else:                           # it was over (or had failed)
+                manager.platform_opened()
+        elif active in unread:
+            if checking:
+                manager.finish("平台餘額尚未讀取完成，請先確認後再重新讀取。", again=True)
+            else:
+                manager.not_read()
+        # else: the current 方案's platform was open already, not part of
+        # this opening - its own sync reads the balance itself.
         self._finish_platform_preparation(batch)
+
+    def _settle_asked_line(self, item, batch) -> None:
+        """What became of a 方案 whose 初始餘額 was asked, for the notice."""
+        name = item["profile"]
+        if name == self.profiles.active_name:           # switched to meanwhile: its own check does it
+            shown = self._sheet_internal_balance()
+            item["kind"] = "written" if shown is not None and shown == decimal_value(item["value"]) else "unconfirmed"
+        elif name in batch["errors"]:
+            item.update(kind="error", error="沒有寫回")
+        elif name in batch.get("left", ()):
+            item["kind"] = "closing"
+        elif name in batch["recorded"]:
+            if name not in batch["pending"]:
+                item["kind"] = "written"
+                wrote = self.__dict__.get("_cash_written", {}).get(name)
+                if wrote is not None and wrote["value"] is not None:
+                    item["value"] = str(wrote["value"])     # (a trade closed meanwhile: the balance now)
+        else:
+            try:
+                if self._day_start_record_of(name) is not None:
+                    item["kind"] = "closing"            # a trade closed meanwhile and wrote it
+            except Exception:
+                pass
 
     def _platform_pnl_readback_done(self, payload) -> None:
         batch, name, success = payload
+        if success and name == self.profiles.active_name:
+            # Switched to it while it was written: the screen shows the
+            # sheet of before.
+            self._stale_after_background = name
+            QTimer.singleShot(0, self, lambda: self._reload_after_background(name))
         if batch is not None:
             batch["pending"].discard(name)
             if not success:
@@ -14716,10 +15120,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _finish_platform_preparation(self, batch) -> None:
         if getattr(self, "_platform_preparation", None) is not batch:
             return
+        manager = getattr(self, "_sheet_balance_sync_manager", None)
         waiting = (batch["pending"] or self._active_tasks or self._parameter_write_active
                    or self._parameter_write_pending or self._trade_settings_busy
                    or getattr(self, "_sheet_read_pending", False)
-                   or getattr(getattr(self, "_sheet_balance_sync_manager", None), "active", False))
+                   or getattr(manager, "active", False)
+                   # (its balance is about to be written: the notice said 尚待確認)
+                   or manager is not None and manager.busy and manager.opened
+                   or self._close_followup_live())
         if waiting and time.monotonic() - batch["started"] < 120:
             QTimer.singleShot(250, self, lambda: self._finish_platform_preparation(batch))
             return
@@ -14731,10 +15139,21 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         for item in results:
             if item.get("kind") == "active" and same_profile and item["profile"] == self.profiles.active_name and not waiting:
                 actual = self._sheet_internal_balance()
-                if actual is not None and decimal_value(actual) == decimal_value(item["value"]):
-                    item["kind"] = "confirmed"
-        unconfirmed = any(item.get("kind") == "active" for item in results)
-        incomplete = bool(waiting or unconfirmed or batch["unread"] or batch["errors"] or batch["choice_pending"])
+                done = getattr(manager, "confirmed", None)
+                if actual is not None and done is not None and (
+                        done[0] >= batch["started"] and done[1] == self._trade_settings_context()):
+                    # Balance and 每日盈虧 both checked (a trade may have
+                    # closed since the opening read it: the balance now).
+                    item.update(kind="confirmed", value=str(actual))
+                elif (actual is not None and self._manual_cash_today()
+                        and decimal_value(actual) == decimal_value(item["value"])):
+                    item["kind"] = "confirmed"      # 每日盈虧 is what he typed today
+                else:
+                    item["kind"] = "manual" if self._manual_cash_today() else "unconfirmed"
+            elif item.get("kind") == "ask":
+                self._settle_asked_line(item, batch)
+        unconfirmed = any(item.get("kind") in ("active", "unconfirmed", "manual") for item in results)
+        incomplete = bool(waiting or unconfirmed or batch["unread"] or batch["errors"])
         if incomplete:
             title, status = "啟動準備尚待確認", "平台開啟與餘額處理結果如下，未完成的項目請先處理。"
         elif draft:
@@ -14757,7 +15176,11 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._platform_preparation = None
 
     def _ask_overnight_batch(self, lines, differ):
-        """"last" / "value" / None (closed without choosing)."""
+        """"last" / "value". Closed without choosing = "value": the sheets
+        are up to date and the day starts at 0, as when nothing had changed
+        overnight. (Left open until the next time, the sheet kept the old
+        balance - over a restart or into the next day the change was counted
+        in the wrong day, 2026-12-31.)"""
         diff_lines = [f"{name}：讀到 {value:,.2f}，試算表上次 {last:,.2f}（差 {value - last:+,.2f}）"
                       for name, value, last in differ]
         box = QMessageBox(self)
@@ -14765,13 +15188,14 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         box.setIcon(QMessageBox.Question)
         box.setText("開啟平台後讀到的場內餘額：\n" + "\n".join(lines) + "\n\n"
                     "這些方案跟試算表上次的場內餘額不一樣，可能有隔夜單在休市後平倉：\n"
-                    + "\n".join(diff_lines) + "\n\n今天的初始餘額要用哪個？")
+                    + "\n".join(diff_lines) + "\n\n今天的初始餘額要用哪個？\n"
+                    "直接關掉這個視窗＝用讀到的餘額。之後要改：切到那個方案，在設定改「今天初始餘額」。")
         use_last = box.addButton("用試算表上次的餘額（差額算今天盈虧）", QMessageBox.AcceptRole)
-        use_value = box.addButton("用讀到的餘額", QMessageBox.RejectRole)
+        box.addButton("用讀到的餘額", QMessageBox.RejectRole)
         box.setDefaultButton(use_last)
         box.exec()
         clicked = box.clickedButton()
-        return "last" if clicked is use_last else "value" if clicked is use_value else None
+        return "last" if clicked is use_last else "value"
 
     def _day_start_offers(self, results):
         """For read 方案 (not 測試) without today's 初始餘額:
@@ -14781,18 +15205,31 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         clear, differ = [], []
         for item in results:
             name = item["profile"]
-            if item.get("kind") == "test":
+            if item.get("kind") in ("test", "closing", "manual", "error"):
+                # (error: the sheet's balance of before is not known - the one
+                # read now was taken as the start, a loss since was gone)
                 continue
             try:
                 if self._day_start_record_of(name) is not None:
                     continue
                 active = name == self.profiles.active_name
-                config = None if active else self.profiles.load_profile(name)
-                changed = self._day_marked("pnl_changed_day", config)
+                if item.get("kind") == "active" and not active or item.get("kind") == "ask" and active:
+                    # Switched away meanwhile, not written: asked when it is
+                    # back. Switched to: its own check asks (asked twice).
+                    continue
+                if active and self._cash_reference_values() == (None, None):
+                    continue                    # its sheet is not read (yet): the check after that asks
+                changed = self._pnl_is_todays(name, self._profile_config(name))
             except Exception:
                 continue                        # 方案 cannot be loaded: do not ask
             value = Decimal(item["value"]).quantize(Decimal("0.01"))
             if changed:
+                if item.get("kind") == "ask" or self._cash_moved_since(item.get("read_at"), name):
+                    # Closed while another 方案 was still logging in: the
+                    # balance read before it does not belong to the 每日盈虧
+                    # after it (the trade counted twice). The check after
+                    # this reads both again and records it then.
+                    continue
                 pnl = decimal_value(item.get("pnl"))
                 if pnl is not None:             # cannot work it out: do not guess
                     clear.append((name, value - pnl.quantize(Decimal("0.01")), None))
@@ -14804,31 +15241,44 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 differ.append((name, value, last.quantize(Decimal("0.01"))))
         return clear, differ
 
-    def _start_pnl_after_day_start(self, name, start, value) -> None:
-        """After recording 初始餘額: 每日獲利/虧損 = 場內餘額 − 初始餘額 (0 when
-        they are the same). Current 方案: filled with a check (press it to
-        write); another 方案: written to its own sheet in the background.
-        value None = 每日獲利/虧損 already counts today: left as it is."""
-        if value is None:
-            return
-        if name == self.profiles.active_name:
-            self._fill_pnl_from_day_start(value)
-            return
+    def _start_pnl_after_day_start(self, name, start, value, asked=None) -> None:
+        """After recording another 方案's 初始餘額: 每日獲利/虧損 = 場內餘額 (the
+        one its sheet has then: a trade may have closed meanwhile) − 初始餘額,
+        written to its own sheet in the background. asked = what 「開啟平台」
+        read and did not write before the answer: written with it. (The
+        current 方案's goes through the balance sync.)"""
         pnl = format((Decimal(str(value)) - Decimal(str(start))).quantize(Decimal("0.01")), "f")
-        threading.Thread(target=self._write_profile_pnl,
-                         args=(name, pnl, getattr(self, "_platform_preparation", None)), daemon=True).start()
+        args = (name, pnl, getattr(self, "_platform_preparation", None), start, asked)
+        threading.Thread(target=self._write_profile_pnl, args=args, daemon=True).start()
 
-    def _write_profile_pnl(self, name, pnl, preparation=None) -> None:
+    def _write_profile_pnl(self, name, pnl, preparation=None, start=None, asked=None) -> None:
         success = False
         try:
-            sheet = copy.deepcopy(self.profiles.load_profile(name)["sheet"])
-            row = self._profile_sheet_cash(sheet)[0]
-            values = {"daily_pnl": pnl}
-            targets = self.reader.write_field_values(sheet, values, source_row=row)
-            readback = self.reader.read_field_values(sheet, list(values), source_row=row)
-            actual = str(readback.get(targets["daily_pnl"], "")).strip()
-            if decimal_value(actual) != decimal_value(pnl):
-                raise ValidationError(f"寫回後讀到「{actual}」")
+            with self._cash_writing(name):
+                sheet = copy.deepcopy(self.profiles.load_profile(name)["sheet"])
+                row, balance, old = self._profile_sheet_cash(sheet)
+                wrote = self._own_cash(name, sheet) or {        # (value None: not a balance LAB wrote)
+                    "value": None, "closed": False, "before": (balance, old), "read_at": -1e9, "at": -1e9}
+                values = {}
+                if (asked is not None and balance is not None
+                        and decimal_value(balance) == decimal_value(asked["last"])):    # nobody wrote meanwhile
+                    if self._close_in_background(name) or self._cash_moved_since(asked["read_at"], name):
+                        # A trade closed since: the balance read then is old.
+                        # The update after that close writes both, counted
+                        # from the 初始餘額 recorded just now.
+                        self.log(f"方案「{name}」剛平倉：餘額與每日獲利/虧損由平倉後的更新寫回。")
+                        if preparation is not None:
+                            preparation.setdefault("left", set()).add(name)
+                        success = True
+                        return
+                    wrote = {"value": Decimal(asked["value"]), "closed": False, "before": (balance, old),
+                             "read_at": asked["read_at"], "at": time.monotonic()}
+                    balance = wrote["value"]
+                    values["internal_balance"] = format(balance, "f")
+                if start is not None and balance is not None:
+                    pnl = format((Decimal(str(balance)) - Decimal(str(start))).quantize(Decimal("0.01")), "f")
+                self._write_cash(name, sheet, row, {**values, "daily_pnl": pnl}, pnl=Decimal(str(pnl)), **{
+                    key: wrote[key] for key in ("value", "closed", "before", "read_at", "at")})
             self.log(f"方案「{name}」的每日獲利/虧損已寫回 {pnl} 並讀回確認。")
             success = True
         except Exception as exc:
@@ -14836,17 +15286,6 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 f"⚠ 方案「{name}」的每日獲利/虧損沒有寫回（{plain_sheet_error(exc)}），請切到它手動更新")
         finally:
             self.signals.platform_pnl_readback.emit((preparation, name, success))
-
-    def _update_balance_after_open(self, value: Decimal) -> None:
-        """Current 方案: same as reading by hand and pressing 更新."""
-        if self._manual_cash_today():
-            self.log("手動模式：開啟平台後讀到的場內餘額沒有自動寫回。")
-            return
-        sheet = self._sheet_internal_balance()
-        if sheet is not None and abs(sheet - value) < Decimal("0.01"):
-            return
-        self.log(f"開啟平台後讀到場內餘額 {value}：自動寫回試算表。")
-        self._update_cash_by_itself({"internal_balance": value})      # not a hand update
 
     def _day_start_record_of(self, name: str):
         if name == self.profiles.active_name:
@@ -15031,8 +15470,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             其他設定檔開起來後都載入這個工作區。工作區存在 cTrader ID 底下，
             不同 cTrader ID 要各自排成一樣。視窗都用最大化、放在同一個螢幕，
             載入後先看一眼和原本那個一樣再校準。</p>
-            <p>之後按右上角「開啟平台」，就會用這個設定檔開 cTrader，開好後會核對帳號；
-            帳號不對會通知你，不會操作它。捷徑檔可以搬走或刪掉，不影響。</p>
+            <p>之後按右上角「開啟平台」，就會用這個設定檔開 cTrader，開好後會核對帳號，
+            再讀場內餘額並自動寫回試算表；帳號不對會通知你，不會操作它。捷徑檔可以搬走或刪掉，不影響。
+            切換方案後，如果那個方案的平台還沒開，也會問你要不要開。</p>
             <p>MT5：每個 MT5 裝在自己的資料夾，綁定時會記住是哪一個，不用捷徑。
             想多開同一家 MT5 的不同帳號，可以請 AI 幫你建立。</p>
             <h2>建立方案與試算表權限</h2>
@@ -15434,6 +15874,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._refresh_live_context()
             self._on_live_raw(None, rerun=True)
             QTimer.singleShot(1500, self, self._prefetch_ctrader_tabs)
+            if not getattr(self, "_auto_profile_switch", False):
+                self._check_platforms_after_switch(name)
         except Exception as exc:
             if switched:
                 # Never leave the screen showing one profile while the data
@@ -15576,9 +16018,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if getattr(self, "_close_followup_owner", None) == old_name:
             self._close_followup_owner = name
         self.__dict__.setdefault("_profile_renamed", {})[old_name] = name
-        running = self.__dict__.setdefault("_close_bg_running", {})
-        if old_name in running:
-            running[name] = running.pop(old_name)
+        for kept in ("_close_bg_running", "_cash_moved_at", "_cash_written", "_unsettled_cash"):
+            kept = self.__dict__.setdefault(kept, {})
+            if old_name in kept:
+                kept[name] = kept.pop(old_name)
         if self.__dict__.get("_stale_after_background") == old_name:
             self._stale_after_background = name
         held = self.__dict__.get("_held_closes", {})
@@ -15939,6 +16382,96 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.signals.platforms_missing_at_start.emit(closed)
         threading.Thread(target=task, daemon=True).start()
 
+    _asks_platforms_on_switch = False      # (tests never look at real programs)
+
+    def _check_platforms_after_switch(self, name, side=None) -> None:
+        """Switched to another 方案 by hand (computer, side panel, phone) and
+        the switch is done: are its platforms running? Read-only, in the
+        background; asked only when one is not (使用者 2026-12-30)."""
+        self._switch_open_ask = None
+        if not self._asks_platforms_on_switch or getattr(self, "_startup_platform_check_pending", False):
+            return                      # (the start-up question covers every 方案)
+        jobs, _missing = self._launch_jobs([name])
+        if not jobs:
+            return
+        ask = self._switch_open_ask = {
+            "name": name, "at": time.monotonic(),
+            "side": getattr(self, "_side_action_active", False) is True if side is None else side}
+
+        def task():
+            try:
+                running = platform_launch.running()
+                ask["closed"] = [job for job in jobs if platform_launch.key(job[3]) not in running]
+            except Exception:
+                ask["closed"] = []      # not known: no question
+            self.signals.platforms_missing_after_switch.emit(ask)
+        threading.Thread(target=task, daemon=True).start()
+
+    def _ask_open_platforms_after_switch(self, ask) -> None:
+        if ask is not getattr(self, "_switch_open_ask", None):
+            return                      # switched again meanwhile
+        name = ask["name"]
+        opening = getattr(self, "_platform_keys_in_progress", set())
+        closed = [job for job in ask["closed"] if platform_launch.key(job[3]) not in opening]
+        # (the switch's own sheet read is not "went on")
+        task = getattr(self, "_active_task_name", "") if self._active_tasks else ""
+        went_on = task and task not in ("讀取中", "更新交易設定") and not task.startswith("寫回")
+        if (not closed or name != self.profiles.active_name
+                or name in (getattr(self, "_platform_launch_queue", None) or [])
+                or name in (getattr(self, "_platform_after_task", None) or [])
+                or went_on or self._fill_waiting_for_sheet or self._update_in_progress):
+            # Open (or on the way), another 方案 by now, or he already went
+            # on with something: that says itself what it is missing.
+            self._switch_open_ask = None
+            return
+        closing = getattr(self, "_close_selection_dialog", None)      # (not modal beside the side panel)
+        phone = getattr(getattr(self, "remote_controller", None), "active", None)
+        if (QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None
+                or closing is not None and closing.isVisible() or phone and phone.get("queued")):
+            # Another question first, or what was chosen on the phone waits
+            # for its turn. Answered late: look again before asking.
+            late = time.monotonic() - ask["at"] > 10
+            QTimer.singleShot(1000 if late else 300, self, lambda: (
+                self._check_platforms_after_switch(name, ask["side"])
+                if late and ask is getattr(self, "_switch_open_ask", None)
+                else self._ask_open_platforms_after_switch(ask)))
+            return
+        self._switch_open_ask = None
+        box = QMessageBox(self)
+        box.setWindowTitle("開啟平台")
+        box.setProperty("phoneDialog", True)
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"方案「{name}」的平台還沒開，要現在開啟嗎？")
+        box.setInformativeText("、".join(
+            f"{'場內' if role == 'internal' else '場外'} {platform}"
+            for _name, role, platform, _launch, _account in closed))
+        go = box.addButton("開啟", QMessageBox.AcceptRole)
+        box.addButton("先不要", QMessageBox.RejectRole)
+        box.setDefaultButton(go)
+        previous = getattr(self, "_side_action_active", False)
+        self._side_action_active = ask["side"] or previous     # shown beside the side panel
+        try:
+            self._exec_open_question(box, {name})
+        finally:
+            self._side_action_active = previous
+        if box.clickedButton() is go:
+            # The balance waits for the opening, also when that waits for the
+            # sheet read to end (cleared once it starts).
+            self._switch_open_ask = {"name": name, "at": time.monotonic()}
+            self._open_platform_names([name], only={f"{name} 的 {job[2]}" for job in closed})
+
+    def _exec_open_question(self, box, closed_profiles) -> None:
+        """A 「開啟平台」 question: the sheet / balance sync goes on behind it
+        when the current 方案 is not one of these (SheetBalanceSync)."""
+        self._startup_open_box, self._startup_closed_profiles = box, set(closed_profiles)
+        try:
+            box.exec()
+        finally:
+            self._startup_open_box, self._startup_closed_profiles = None, set()
+            if getattr(self, "_startup_sl_pending", False):
+                self._startup_sl_pending = False
+                self._prepare_sl_after_sync()
+
     def _ask_open_platforms_at_start(self, closed) -> None:
         """Start-up: tick which of the platforms that are not open yet to
         open (all ticked), or open them all."""
@@ -15987,14 +16520,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         QTimer.singleShot(0, box, show_prompt)
         # The current 方案's platforms already open: its sheet / balance sync
         # goes on behind this question (see SheetBalanceSync._modal_blocks).
-        self._startup_open_box, self._startup_closed_profiles = box, set(rows)
-        try:
-            box.exec()
-        finally:
-            self._startup_open_box, self._startup_closed_profiles = None, set()
-            if getattr(self, "_startup_sl_pending", False):
-                self._startup_sl_pending = False
-                self._prepare_sl_after_sync()
+        self._exec_open_question(box, rows)
         if box.clickedButton() is not go:
             return                      # 「先不要」 / ✕: last choice kept
         names = [name for name, tick in ticks if tick.isChecked()]
@@ -17741,7 +18267,7 @@ class CalibrationDialog(ThemedDialog):
                                 # Left-click 批量操作 (a submenu header only)
                                 # so the submenu is already open; the user
                                 # only moves right onto 所有持倉平倉.
-                                import pyautogui
+                                pyautogui = mouse_keys()
                                 abort.guard()
                                 hover_mt5_bulk_actions(
                                     bulk_main, process_id_for_window,
@@ -18092,7 +18618,7 @@ class CalibrationDialog(ThemedDialog):
 
         def task() -> None:
             try:
-                import pyautogui
+                pyautogui = mouse_keys()
                 from .mouse_guard import PhysicalMouseGuard
                 with PhysicalMouseGuard(abort, suppress_physical_mouse=False):
                     controller = WindowController(abort)
@@ -18297,7 +18823,7 @@ class CalibrationDialog(ThemedDialog):
         self._preview_confirmation_cancel = None
         if not target:
             return
-        import pyautogui
+        pyautogui = mouse_keys()
         if target == "esc":
             pyautogui.press("esc")
         else:
@@ -18308,7 +18834,7 @@ class CalibrationDialog(ThemedDialog):
         """Open (once per preview) the MT5 context menu and return the item's
         rectangle. Right-clicks the saved SL cell and, for the submenu item,
         left-clicks only the 批量操作 header; 所有持倉平倉 is never clicked."""
-        import pyautogui
+        pyautogui = mouse_keys()
         if not getattr(self, "_preview_menu_open", False):
             open_mt5_context(self.app.windows, main, points.get("position_order_row"))
             self._preview_menu_open = True

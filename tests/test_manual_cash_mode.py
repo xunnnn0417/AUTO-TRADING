@@ -84,9 +84,13 @@ class ManualCashModeTests(unittest.TestCase):
     def test_opening_platforms_does_not_write_the_balance(self):
         w = self.prepare()
         self.hand_update({'internal_balance': '50200'})
-        with patch.object(w, '_fill_internal_balance') as fill:
-            w._update_balance_after_open(Decimal('50300'))
-        fill.assert_not_called()
+        manager = w._sheet_balance_sync()
+        with patch.object(w, '_write_trade_parameter_values') as write, \
+             patch.object(manager, 'operation_busy', return_value=False):
+            manager.platform_opened()
+            manager.advance()
+        write.assert_not_called()
+        self.assertFalse(manager.busy)
 
     def test_pressing_the_flag_ends_manual_mode(self):
         w = self.prepare()

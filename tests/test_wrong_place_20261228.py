@@ -482,6 +482,7 @@ class NewUserSettingTests(WindowCase):
             self.qtapp.processEvents()
         self.assertIsNone(self.w.instruction)
         self.assertEqual(self.w._cash_reference_values(), (Decimal("49500"), Decimal("-120")))
+        self.w._mark_day("pnl_changed_day")             # (-120 made today, not left from yesterday)
         with patch.object(self.w, "_update_cash_by_itself") as written:
             self.w._write_close_cash(Decimal("50310.25"))
         self.assertEqual(written.call_args.args[0],

@@ -342,7 +342,7 @@ class OpenPlatformsTests(unittest.TestCase):
                 raise value
             return value
 
-        with patch.object(self.w, "_profile_config", return_value={}),              patch.object(self.w, "_read_profile_balance", side_effect=read),              patch.object(self.w, "_write_profile_balance", return_value=(True, None, None)) as write,              patch("time.monotonic", side_effect=[0] + [1] * 3 + [99] * 20), patch("time.sleep"):
+        with patch.object(self.w, "_profile_config", return_value={}),              patch.object(self.w, "_read_profile_balance", side_effect=read),              patch.object(self.w, "_write_profile_balance", return_value=(True, None, None)) as write,              patch("time.monotonic", side_effect=[0] + [1] * 6 + [99] * 20), patch("time.sleep"):
             self.w._read_opened_balances({active: "cTrader", "乙": "MT5", "丙": "cTrader"}, 0)
         write.assert_called_once()
         self.assertEqual(write.call_args.args[0], "乙")
@@ -359,7 +359,7 @@ class OpenPlatformsTests(unittest.TestCase):
             self.w._read_opened_balances({"測試": "cTrader", "Lark 測試2": "MT5"}, 0)
         write.assert_not_called()
         self.assertEqual({r["kind"] for r in done[0]["results"]}, {"test"})
-        with patch.object(self.w, "_show_platform_launch_note") as shown,              patch.object(self.w, "_update_balance_after_open") as update,              patch("trading_helper.gui.QMessageBox.question") as ask:
+        with patch.object(self.w, "_show_platform_launch_note") as shown,              patch.object(self.w._sheet_balance_sync(), "platform_opened") as update,              patch("trading_helper.gui.QMessageBox.question") as ask:
             self.w._platform_balances_done(done[0])
         update.assert_not_called()
         ask.assert_not_called()
@@ -380,7 +380,7 @@ class OpenPlatformsTests(unittest.TestCase):
             self.w.store.data["ui"][key] = day
         self.addCleanup(self.w.store.data["ui"].pop, "day_start_balance", None)
         self.addCleanup(self.w.store.data["ui"].pop, "pnl_changed_day", None)
-        with patch.object(self.w, "_show_platform_launch_note") as shown,              patch.object(self.w, "_update_balance_after_open") as update,              patch.object(type(self.w), "_trading_day_now", return_value=day),              patch.object(self.w.profiles, "load_profile", side_effect=load),              patch.object(self.w.profiles, "save_profile"), patch.object(self.w.profiles, "update_other_profile"), patch.object(self.w.store, "save"),              patch.object(type(self.w), "_sheet_internal_balance", return_value=D(sheet)),              patch.object(type(self.w), "_current_daily_pnl", return_value=D("50.50")),              patch.object(type(self.w), "_ask_overnight_batch", return_value=pick) as ask,              patch.object(type(self.w), "_start_pnl_after_day_start") as pnl:
+        with patch.object(self.w, "_show_platform_launch_note") as shown,              patch.object(self.w._sheet_balance_sync(), "platform_opened") as update,              patch.object(self.w, "_cash_reference_values", return_value=(D(sheet), D("50.50"))),              patch.object(type(self.w), "_trading_day_now", return_value=day),              patch.object(self.w.profiles, "load_profile", side_effect=load),              patch.object(self.w.profiles, "save_profile"), patch.object(self.w.profiles, "update_other_profile"), patch.object(self.w.store, "save"),              patch.object(type(self.w), "_sheet_internal_balance", return_value=D(sheet)),              patch.object(type(self.w), "_current_daily_pnl", return_value=D("50.50")),              patch.object(type(self.w), "_ask_overnight_batch", return_value=pick) as ask,              patch.object(type(self.w), "_start_pnl_after_day_start") as pnl:
             # The background write is faked here; report its readback too.
             pnl.side_effect = lambda name, start, value: self.w._platform_pnl_readback_done(
                 (self.w._platform_preparation, name, True))
@@ -394,7 +394,7 @@ class OpenPlatformsTests(unittest.TestCase):
                                {"profile": "測試", "value": "5.00", "kind": "test"}],
                    "unread": ["丙"]}
         shown, update, ask, configs, pnl = self._balances_done(payload)
-        update.assert_called_once()
+        update.assert_called_once_with()              # the current 方案: read and written by the sync
         ask.assert_not_called()
         text = shown.call_args.args[0]
         for part in ("乙：2,000.00（跟試算表一樣）", "測試：5.00（測試方案，不寫回）",
@@ -404,7 +404,7 @@ class OpenPlatformsTests(unittest.TestCase):
         self.assertEqual(configs["乙"]["ui"]["day_start_balance"]["value"], "2000.00")
         self.assertNotIn("測試", configs)
         D = __import__("decimal").Decimal
-        self.assertIn((active, D("1000.50"), D("1000.50")), [c.args for c in pnl.call_args_list])
+        pnl.assert_called_once_with("乙", D("2000.00"), D("2000.00"), None)      # the others in the background
 
     def test_after_open_different_balance_asks_and_uses_the_sheet_value(self):
         D = __import__("decimal").Decimal
@@ -414,15 +414,15 @@ class OpenPlatformsTests(unittest.TestCase):
         ask.assert_called_once()
         self.assertEqual(ask.call_args.args[1], [("乙", D("2250.00"), D("2000.00"))])
         self.assertEqual(configs["乙"]["ui"]["day_start_balance"]["value"], "2000.00")
-        pnl.assert_called_once_with("乙", D("2000.00"), D("2250.00"))
+        pnl.assert_called_once_with("乙", D("2000.00"), D("2250.00"), None)
         self.assertIn("開啟平台後讀到的場內餘額", shown.call_args.args[0])
 
-    def test_after_open_closed_without_choosing_records_nothing(self):
+    def test_after_open_closed_without_choosing_is_the_balance_read(self):
         payload = {"results": [{"profile": "乙", "value": "2250.00", "kind": "written", "last": "2000"}],
                    "unread": []}
         _shown, _update, _ask, configs, pnl = self._balances_done(payload, pick=None)
-        self.assertNotIn("day_start_balance", configs["乙"]["ui"])
-        pnl.assert_not_called()
+        self.assertEqual(configs["乙"]["ui"]["day_start_balance"]["value"], "2250.00")
+        pnl.assert_called_once()
 
     def test_after_open_pnl_changed_today_is_converted_without_asking(self):
         active = self.w.profiles.active_name
@@ -597,17 +597,6 @@ class OpenPlatformsTests(unittest.TestCase):
         with patch.object(self.w, "_after_close_update") as update:
             self.w._live_pnl_closed({"profile": "甲", "outcome": None, "ticket": 1})
         update.assert_not_called()
-
-    def test_current_profile_update_writes_only_the_balance_as_its_own_update(self):
-        seen = []
-        self.w.parameter_inputs["expected_sl_combined"].setText("-7")     # being typed: not written with it
-        with patch.object(self.w, "_sheet_internal_balance", return_value=None), \
-             patch.object(self.w, "_write_trade_parameter_values",
-                          side_effect=lambda values, _label, **_kw: seen.append(
-                              (dict(values), self.w._auto_parameter_update))):
-            self.w._update_balance_after_open(__import__("decimal").Decimal("1000.50"))
-        self.assertEqual(seen, [({"internal_balance": "1000.50"}, True)])  # True: not a hand update
-        self.assertEqual(self.w.parameter_inputs["expected_sl_combined"].text(), "-7")
 
     def test_missing_program_is_reported(self):
         a = {"exe": EXE, "tail": "", "kind": pl.OFFICIAL, "profile_hex": HEX}

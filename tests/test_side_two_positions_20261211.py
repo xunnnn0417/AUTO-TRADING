@@ -332,6 +332,132 @@ class TwoWindowsTests(unittest.TestCase):
         self.assertTrue(window.isVisible())
         self.assertLess(window.geometry().right(), self.p.x())
 
+    def twice_on_the_ball(self):
+        """As Windows sends it: press, release, DOUBLE-CLICK, release."""
+        self.p.set_collapsed(True)
+        ball = self.p.handle
+        at = QPointF(ball.rect().center())
+        for kind, buttons in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton),
+                              (QEvent.MouseButtonDblClick, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+            QApplication.sendEvent(ball, QMouseEvent(kind, at, QPointF(ball.mapToGlobal(at.toPoint())),
+                                                     Qt.LeftButton, buttons, Qt.NoModifier))
+        self.qtapp.processEvents()
+        self.assertFalse(self.p._click_timer.isActive())
+        self.assertTrue(self.p.collapsed)             # the panel itself stays parked
+
+    def click_icon(self):
+        self.p.live_button.click()
+        self.qtapp.processEvents()
+
+    def open_now(self):
+        """The 方案 whose 目前持倉 is on the screen, 目前持倉 itself first."""
+        main = [self.w.live_pnl_payload["profile"]] if self.p.live_flyout.isVisible() else []
+        return main + [name for name, window in self.p.extra_live.items() if window.isVisible()]
+
+    def test_twice_on_the_ball_puts_all_away_and_brings_the_same_back(self):
+        self.live(choices=(A, B, C))
+        for press in (self.twice_on_the_ball, self.click_icon):
+            for others in ((B,), (), (C, B)):
+                with self.subTest(press=press.__name__, others=others):
+                    self.p.live_button.setChecked(True)
+                    for name in others:
+                        self.p.open_extra_live(name)
+                    for _ in range(2):
+                        press()
+                        self.assertEqual((self.open_now(), self.p.extra_live, self.w._live_extra), ([], {}, []))
+                        self.live(choices=(A, B, C))          # prices go on: nothing opens by itself
+                        self.assertEqual(self.open_now(), [])
+                        press()
+                        self.assertEqual(self.open_now(), [A, *others])
+                        self.assertEqual(self.w._live_extra, list(others))
+                        self.assertTrue(self.p.live_button.isChecked())
+                    for name in others:
+                        self.p.close_extra_live(name)
+
+    def test_twice_on_the_ball_with_only_the_other_window_open(self):
+        self.live()
+        self.p.open_extra_live(B)
+        self.p.live_collapse.click()
+        self.assertEqual(self.open_now(), [B])
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [])
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [B])
+        self.assertFalse(self.p.live_button.isChecked())
+
+    def test_brought_back_after_the_positions_changed(self):
+        cases = (
+            # (目前持倉 open, others, then shown, then choices, what comes back)
+            (True, (B,), A, (A,), [A]),               # the other one is closed
+            (True, (B,), B, (A, B), [B, A]),          # 目前持倉 shows the other one now
+            (True, (), B, (A, B), [B]),               # one stays one
+            (True, (B,), B, (B,), [B]),
+            (False, (B,), A, (A,), [A]),              # never two clicks for nothing
+            (False, (B,), B, (A, B), [B]),
+            (True, (B,), C, (A, B, C), [C, B]),
+        )
+        for main, others, shown, choices, back in cases:
+            with self.subTest(main=main, others=others, shown=shown, choices=choices):
+                self.live(choices=(A, B, C))
+                self.live(choices=(A, B, C))      # (a new position is shown first, then the chosen one)
+                self.p.live_button.setChecked(main)
+                for name in others:
+                    self.p.open_extra_live(name)
+                self.twice_on_the_ball()
+                self.live(shown=shown, choices=choices)
+                self.assertEqual(self.open_now(), [])
+                self.twice_on_the_ball()
+                self.assertEqual(self.open_now(), back)
+                self.twice_on_the_ball()
+                self.p.live_button.setChecked(True)
+                self.p.live_button.setChecked(False)
+
+    def test_what_was_closed_by_hand_since_does_not_come_back(self):
+        self.live()
+        self.p.live_button.setChecked(True)
+        self.p.open_extra_live(B)
+        self.twice_on_the_ball()
+        self.twice_on_the_ball()
+        self.p.extra_live[B].close_button.click()
+        self.p.live_collapse.click()
+        self.assertEqual(self.open_now(), [])
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [A])
+
+    def test_setting_changed_while_put_away(self):
+        self.w.side_live_two.setChecked(True)
+        self.live()
+        self.p.live_button.setChecked(True)
+        self.p.open_extra_live(A if self.w.live_pnl_payload["profile"] == B else B)
+        self.twice_on_the_ball()
+        self.w.side_live_two.setChecked(False)
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [self.w.live_pnl_payload["profile"]])
+
+    def test_new_position_while_put_away_opens_as_before(self):
+        self.w.side_live_two.setChecked(True)
+        self.live(choices=(A,))
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [])
+        self.live()
+        self.assertEqual(sorted(self.open_now()), [A, B])
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [])
+        self.twice_on_the_ball()
+        self.assertEqual(sorted(self.open_now()), [A, B])
+
+    def test_put_away_stays_away_when_the_panel_hides_for_an_operation(self):
+        self.live()
+        self.p.live_button.setChecked(True)
+        self.p.open_extra_live(B)
+        self.twice_on_the_ball()
+        self.p.hide()
+        self.p.show()
+        self.qtapp.processEvents()
+        self.assertEqual(self.open_now(), [])
+        self.twice_on_the_ball()
+        self.assertEqual(self.open_now(), [A, B])
+
     def test_hidden_with_the_panel_and_back(self):
         self.live()
         self.p.open_extra_live(B)

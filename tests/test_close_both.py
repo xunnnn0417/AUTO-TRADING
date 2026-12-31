@@ -370,8 +370,11 @@ class CloseBothConfirmationTests(unittest.TestCase):
 
     def test_the_settings_window_says_it_and_keeps_the_old_time(self):
         self.w.store.data["ui"]["rest_close_minutes"] = 20
+        taipei = timezone(timedelta(hours=8))
         early = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(hours=3)
-        late = f"{(early + timedelta(minutes=30)).astimezone(timezone(timedelta(hours=8))):%H:%M}"
+        if early.astimezone(taipei).date() != (early + timedelta(minutes=30)).astimezone(taipei).date():
+            early -= timedelta(hours=1)                 # (run at 20:30-21:00: no rest starts just before midnight)
+        late = f"{(early + timedelta(minutes=30)).astimezone(taipei):%H:%M}"
         with patch.object(self.w, "save_config") as saved, patch.object(gui, "rest_starts_for", return_value=[early]):
             dialog = gui.RestCloseSettingsDialog(self.w)
             self.addCleanup(dialog.close)

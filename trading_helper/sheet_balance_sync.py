@@ -16,6 +16,10 @@ class SheetBalanceSync(QObject):
     # Read the 場內 balance (read-only) while the sheet is being read.
     PREFETCH=True
     PREFETCH_WAIT=20.0
+    # A balance read earlier and kept waiting longer than this (a question
+    # stayed open) is read again, never written as it was.
+    SAMPLE_KEEPS=30.0
+    DRAFT_CHANGED='輸入資料已變更，本次未自動載入餘額；請完成手動更新後再重新讀取。'
 
     def __init__(self, app):
         super().__init__(app)
@@ -25,6 +29,15 @@ class SheetBalanceSync(QObject):
         self.balance_context=None
         self.expected=None
         self.sample=None
+        self.sample_at=0.0
+        # The check of this context ended without the platform's balance (not
+        # open yet): the next read that works finishes it (see take_late).
+        self.unfinished=None
+        # This run belongs to an 「開啟平台」 (its notice waits for the end).
+        self.opened=False
+        # (when, context) of the last check that ended well.
+        self.confirmed=None
+        self.write_over=False
         self.source='main'
         self.started=0
         self.raw=None
@@ -77,6 +90,8 @@ class SheetBalanceSync(QObject):
         return (a._trade_settings_context(), a._balance_context(), a._cash_reference_values())
 
     def mark_fresh(self):
+        self.confirmed=(time.monotonic(), self.app._trade_settings_context())
+        self.unfinished=None
         try:
             self.fresh=(time.monotonic(), self._fresh_key())
         except Exception:
@@ -109,10 +124,57 @@ class SheetBalanceSync(QObject):
         self.phase='queued'
         self.started=time.monotonic()
         self.sample=None
-        self.raw=tuple(e.text() for e in self.app.parameter_inputs.values())
+        self.unfinished=None
+        self.opened=False
+        self.raw=self._cash_drafts()
         self.timer.start()
 
+    def _cash_drafts(self):
+        """What stands in the two boxes this writes (a 預期止損 or 進場價
+        being typed is neither read nor touched by it)."""
+        a=self.app
+        balance,pnl=(a.parameter_inputs[key].text() for key in ('internal_balance','daily_pnl'))
+        if self.opened:
+            # After an 「開啟平台」 what LAB itself put there is no draft of
+            # his: the 「~」 while the balance after a close is read, a read
+            # by hand waiting for 打勾. It is read again and replaced.
+            if (balance.strip() == '~' or getattr(a,'_balance_button_state','') == 'ready'
+                    and balance == getattr(a,'_balance_ready_body',None)):
+                balance=''
+            if getattr(a,'_day_start_button_state','') == 'ready' and pnl == getattr(a,'_pnl_ready_text',None):
+                pnl=''
+        return balance,pnl
+
+    def _typing(self):
+        return self.raw != self._cash_drafts()
+
+    def _for_opening(self):
+        """From here on this check belongs to an 「開啟平台」."""
+        untouched=not self._typing()
+        self.opened=True
+        if untouched:
+            self.raw=self._cash_drafts()
+
+    def close_began(self):
+        """A trade closed: its own update reads and writes the balance next.
+        A check that follows an 「開啟平台」 and has not read yet waits for that
+        (see advance) and then does today's 每日盈虧; others end here."""
+        if self.opened and self.phase in ('queued','ready'):
+            self.sample=None
+            return
+        self.finish(again=self.opened)
+
+    def _opening(self):
+        """Platforms are being opened, or whether to open them is still asked."""
+        a=self.app
+        return bool(getattr(a,'_startup_platform_check_pending',False)
+                    or getattr(a,'_launching_platforms',False)
+                    or getattr(a,'_platform_keys_in_progress',None)
+                    or getattr(a,'_startup_open_box',None) is not None and self._modal_blocks())
+
     def begin_sheet(self, context):
+        if self.phase != 'starting':
+            self.opened=False
         if self.marks is None:
             self._start_marks()
         self.context=context
@@ -120,8 +182,61 @@ class SheetBalanceSync(QObject):
         self.started=time.monotonic()
         self.expected=None
         self.sample=None
-        self.raw=tuple(e.text() for e in self.app.parameter_inputs.values())
+        self.unfinished=None
+        self.raw=self._cash_drafts()
         self.timer.start()
+
+    def platform_opened(self):
+        """The platform was opened after the check was over (it could not be
+        read then): its balance goes the same way as after a sheet read -
+        written by itself and read back, no 「按打勾」 left. It is read again
+        now: a trade may have closed since the opening read it."""
+        a=self.app
+        self._start_marks()
+        self.context=a._trade_settings_context()
+        self.source='main'
+        self.unfinished=self.sample=self.prefetch=self.expected=None
+        self.started=time.monotonic()
+        self.opened=True
+        self.raw=self._cash_drafts()
+        if any(text.strip() for text in self.raw):
+            self.finish(self.DRAFT_CHANGED)     # he is typing them himself
+            return
+        if a._cash_reference_values() == (None, None):
+            self.phase=None
+            self.request('main')                # the sheet was not read either: that first
+            self._for_opening()
+        else:
+            self.phase='ready'
+            self.timer.start()
+
+    def not_read(self):
+        """The platform's balance is still missing: the next read by hand
+        that works finishes the check. Not over values typed by hand today,
+        nor for a 測試 方案 (never written by itself)."""
+        a=self.app
+        from .gui import is_test_profile
+        own=a._manual_cash_today() or is_test_profile(a.profiles.active_name)
+        self.unfinished=None if own else self._today()
+
+    def _today(self):
+        return (self.app._trade_settings_context(), self.app._trading_day_now())
+
+    def take_late(self):
+        """The balance just read by hand finishes the check that could not
+        read the platform (once)."""
+        late=not self.busy and self.unfinished is not None and self.unfinished == self._today()
+        self.unfinished=None
+        return late
+
+    def finish_late(self, value, pnl, origin):
+        self._start_marks()
+        self.context=self.app._trade_settings_context()
+        self.source=origin
+        self.phase='balance'
+        self.started=time.monotonic()
+        self.timer.start()
+        self.balance_ready(value, pnl, True)
 
     def will_check(self, context):
         """The sheet just read is followed by a 場內餘額／今日盈虧 check."""
@@ -175,13 +290,18 @@ class SheetBalanceSync(QObject):
                 fail(self.app)
                 self.finish('更新結果尚未確認，請重新讀取試算表；本次不會重複寫入。')
 
-    def use_platform_sample(self, value, choice_pending=False):
+    def use_platform_sample(self, value, read_at=None):
+        """The balance the opening just read. Read before this check began or
+        too long ago: left out, and read again when it is needed."""
         if not self.busy:
             return False
-        if choice_pending:
-            self.finish('今天的初始餘額尚待確認，請先完成選擇。')
-        else:
+        self._for_opening()
+        now=time.monotonic()
+        if self.app._cash_moved_since(read_at):
+            self.sample=None                # a trade closed after that read
+        elif read_at is None or (read_at >= self.started and now-read_at <= self.SAMPLE_KEEPS):
             self.sample=str(value)
+            self.sample_at=now if read_at is None else read_at
         return True
 
     def operation_reason(self):
@@ -207,7 +327,15 @@ class SheetBalanceSync(QObject):
             self.finish()  # changed profile: its own read starts a fresh job
             return
         if time.monotonic()-self.started > 180:
-            self.finish('重新同步尚未完成，請等目前操作結束後再重新讀取。')
+            if self.phase in ('queued','ready') and self._opening() and not self._typing():
+                # The question left open, or a slow login: never given up (the
+                # old balance stayed and nothing stopped an entry with it).
+                # The sheet read is old by now: all over again after that.
+                self.phase='queued'
+                self.started=time.monotonic()
+                self.sample=self.prefetch=None
+                return
+            self.finish('重新同步尚未完成，請等目前操作結束後再重新讀取。', again=self.phase in ('queued','ready'))
             return
         operation=self.operation_reason()
         if operation or self._modal_blocks():
@@ -225,7 +353,19 @@ class SheetBalanceSync(QObject):
                 or getattr(a,'_platform_keys_in_progress',None)):
             self._waited('platform_start')
             return
-        if self.phase == 'ready' and getattr(a,'_platform_preparation',None) is not None and self.sample is None:
+        ask=getattr(a,'_switch_open_ask',None)
+        if self.phase == 'ready' and ask is not None and time.monotonic()-ask['at'] < 10:
+            # Just switched: whether this 方案's platforms are open is being
+            # looked up (0.5 s). Not open -> it asks first, then the balance.
+            self._waited('platform_start')
+            return
+        if self.opened and self.phase in ('queued','ready') and (
+                a._close_followup_live() or getattr(a,'_deferred_close_balance',None) is not None):
+            # A trade closed meanwhile: that update writes its balance first.
+            self._waited('close')
+            return
+        if (self.phase == 'ready' and getattr(a,'_platform_preparation',None) is not None and self.sample is None
+                and not self.opened):
             self._waited('platform_preparation')
             return
         if self.phase == 'ready' and self.prefetch is not None and self.sample is None:
@@ -238,11 +378,17 @@ class SheetBalanceSync(QObject):
                     and box['platform'] == a.internal_platform.currentText()
                     and box['context'] == a._balance_context()):
                 self.sample=box['value']
+                self.sample_at=time.monotonic()
         if self.phase == 'queued':
             self.phase='starting'
             self._start_prefetch()
             a.read_sheet()
         elif self.phase == 'write':
+            if not self.write_over:
+                # Just over: what it read back may still be on its way here
+                # (told now and then that it was not confirmed, though it was).
+                self.write_over=True
+                return
             self.finish('沒有寫入餘額，試算表沒有變。請照剛才的說明處理後，再按「重新讀取」。' if getattr(a,'_nothing_written',False) is True
                         else '寫回結果尚未讀回確認，請重新讀取試算表；本次不會重複寫入。')
         elif self.phase == 'ready':
@@ -253,7 +399,7 @@ class SheetBalanceSync(QObject):
                 self.finish()
                 return
             account=a.store.data.get('platforms',{}).get(platform,{}).get('account_number',{}).get('internal')
-            if not account and self.sample is None:
+            if not account and self.sample is None and not self.opened:
                 # (「試算表已讀取」 was also said over 「…必須是數字」: the
                 # values of that read were not accepted)
                 self.finish(('試算表已讀取；' if getattr(a,'instruction',None) is not None else '')
@@ -265,12 +411,19 @@ class SheetBalanceSync(QObject):
                 a._balance_read_message=a.MANUAL_CASH_NOTE
                 self.finish()
                 return
-            if self.raw != tuple(e.text() for e in a.parameter_inputs.values()):
-                self.finish('輸入資料已變更，本次未自動載入餘額；請完成手動更新後再重新讀取。')
+            if self._typing():
+                self.finish(self.DRAFT_CHANGED)
                 return
+            if self.opened:
+                # What LAB itself left there (see _cash_drafts) is read anew.
+                for key,draft in zip(('internal_balance','daily_pnl'),self._cash_drafts()):
+                    if not draft:
+                        a.parameter_inputs[key].clear()
             self.balance_context=a._balance_context()
             self.phase='balance'
             a._pnl_from_start_pending=a._day_start_record() is not None
+            if self.sample is not None and time.monotonic()-self.sample_at > self.SAMPLE_KEEPS:
+                self.sample=None
             if self.sample is not None:
                 value=self.sample
                 self.sample=None
@@ -339,7 +492,7 @@ class SheetBalanceSync(QObject):
     def accept_balance(self):
         return (self.phase == 'balance' and self.context == self.app._trade_settings_context()
                 and self.balance_context == self.app._balance_context()
-                and self.raw == tuple(e.text() for e in self.app.parameter_inputs.values()))
+                and not self._typing())
 
     def balance_ready(self, value, pnl, changed):
         if self.phase != 'balance':
@@ -354,6 +507,7 @@ class SheetBalanceSync(QObject):
         else:
             self.expected=(value,pnl)
             self.phase='write'
+            self.write_over=False
             self.drop_held()   # the re-read after this write tells what is left
             # Written automatically: no 「按打勾寫回」 check left beside the
             # balance (same as the start-up 「開啟平台」 write-back).
@@ -372,8 +526,11 @@ class SheetBalanceSync(QObject):
             finally:
                 a._auto_parameter_update=False
 
-    def finish(self, message=None):
+    def finish(self, message=None, again=False):
+        if again and self.context == self.app._trade_settings_context():
+            self.not_read()
         self.phase=None
+        self.opened=False
         self.timer.stop()
         if self.marks is not None:
             try:
@@ -393,7 +550,7 @@ class SheetBalanceSync(QObject):
             self.app.log(f'手機開啟同步：{seconds:.1f} 秒後就緒。')
         if message:
             self.app._balance_read_message=message
-            self.app._publish_balance_note('phone' if self.source=='phone' else 'main',message)
+            self.app._publish_balance_note(self.source if self.source in ('phone','side') else 'main',message)
             # (the line at the bottom stayed at 「讀取場內…餘額中……」 after it was over)
             self.app.log(message.replace('\n',' '))
         if self.held:
