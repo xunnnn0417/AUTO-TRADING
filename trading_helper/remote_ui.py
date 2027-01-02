@@ -15,14 +15,15 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QListW
 from .remote_control import MobileServer, RemoteStore
 from .remote_mobile import ASSETS
 from .close_followup import public_closed_card
-from . import balance_audit, position_status
+from . import account_step, balance_audit, motion, position_status
 from .progress_ruler import is_size_note
 from .remote_tunnel import QuickTunnel, FixedTunnel
 
 FIELDS = ("internal_balance", "daily_pnl", "expected_sl_combined", "internal_entry_price")
 ACTIONS = {"direction", "stage", "profile", "product", "update", "fill_both", "fill_internal",
            "fill_external", "sync", "view_sl_tp", "rule", "option", "warning", "refresh_news",
-           "close_both", "read_balance", "rest_settings", "live_profile", "day_start_pnl", "balance_help", "refresh_sheet"}
+           "close_both", "read_balance", "rest_settings", "live_profile", "day_start_pnl", "balance_help", "refresh_sheet",
+           "account_step"}
 
 
 class DeviceList(QListWidget):
@@ -110,6 +111,7 @@ class RemoteController(QObject):
             pressed.append(self._order_pressed)
         # Phone progress card for 「填入兩邊」 (display only).
         self._fill_steps = None
+        self._pair_shown = None     # the entry (fill_progress id) this phone started
         from . import fill_progress
         fill_progress.add_listener(self._fill_step)
         self.both_entered.connect(self._push_both_entered)
@@ -121,6 +123,7 @@ class RemoteController(QObject):
         self.pip_stream = PipStream(self._render_pip_frame)
         keep_pip_address(self.store, self.pip_stream)
         self.server.pip_stream = self.pip_stream
+        self.server.ruler_way = self._ruler_way
         self._pip_bar = None
         self.pip_timer = QTimer(self)
         self.pip_timer.setInterval(1000 // FPS)
@@ -293,6 +296,20 @@ class RemoteController(QObject):
             return None
         from .trade_notice import fill_progress
         return fill_progress(steps)
+
+    def _pair_progress(self):
+        """The two lines of the same card (fill_progress.pair): an entry
+        started on the phone, or any 平倉. Display only."""
+        from .fill_progress import pair
+        state = pair()
+        if state is None:
+            return None
+        if state["kind"] == "enter":
+            if self.active and self.active.get("action") == "fill_both" and not state["over"]:
+                self._pair_shown = state["id"]
+            if self._pair_shown != state["id"]:
+                return None
+        return state
 
     def _error(self, text):
         if self.active:
@@ -499,12 +516,15 @@ class RemoteController(QObject):
         # phoneInput (e.g. 場內進場價) can be typed on the phone; any other
         # editor still means the step must be done on the computer.
         inputs = []
+        # Rows the phone draws itself (換新帳號, 出金…); their labels and
+        # editors on the computer are not sent a second time.
+        form = dialog.phone_form() if callable(getattr(dialog, "phone_form", None)) else None
         # Not marked for the phone and not part of its own operation: the
         # phone sees it, but only a plain message can be answered there.
         unsupported = dialog.property("desktopOnly") is True or (
             not shared and not owned and self._needs_desktop(dialog))
         for editor in dialog.findChildren(QLineEdit):
-            if not editor.isVisible():
+            if form is not None or not editor.isVisible():
                 continue
             if editor.isReadOnly() and dialog.property("phoneDialog") is True:
                 continue
@@ -522,7 +542,7 @@ class RemoteController(QObject):
                     price_grid=dialog.property("phonePriceGrid") is True,
                     close_selection=(selection_snapshot(dialog)
                                      if dialog.property("closeSelection") is True else None),
-                    buttons=[] if unsupported else buttons, checks=checks,
+                    form=form, buttons=[] if unsupported else buttons, checks=checks,
                     inputs=[] if unsupported else inputs, desktop_required=unsupported)
 
     def snapshot(self):
@@ -586,14 +606,19 @@ class RemoteController(QObject):
         daily_kind = app._daily_end_kind(app._balance_range_warning_detail())
         daily_title = app._daily_end_copy("", daily_kind)[0] if daily_kind else ""
         entry_available = available and not app._balance_warning_active() and not getattr(app, "_sheet_read_pending", False)
+        # (with a payout recorded, or a reset to wait for, 填入 only asks)
+        waits = account_step.waiting(app)
+        fill_available = entry_available or (available and bool(waits))
         ruler = app.account_ruler.state
         ruler_key = (ruler, getattr(app.account_ruler, 'counter_side', 'external'))
         if ruler_key != getattr(self, '_ruler_state', None):
-            from .progress_ruler import render_mobile_ruler
+            from .progress_ruler import mobile_ruler_key, render_mobile_ruler
             import hashlib
             self.server.ruler_image = render_mobile_ruler(ruler, ruler_key[1])
             self._ruler_state = ruler_key
             self._ruler_revision = hashlib.sha256(self.server.ruler_image).hexdigest()[:16]
+            self._ruler_key = mobile_ruler_key(ruler, self.server.ruler_image)
+            self._ruler_moved(ruler, ruler_key[1])
         return dict(
             profile=app.profiles.active_name, profiles=app.profiles.names(),
             stage=app.stage_selector.currentText(),
@@ -609,14 +634,18 @@ class RemoteController(QObject):
             values={key: value.text() for key, value in app.data_labels.items()},
             ruler=json.loads(json.dumps(asdict(ruler), default=str)) if ruler is not None else None,
             ruler_revision=getattr(self, '_ruler_revision', ''),
+            # The picture from which only the balance moved to this one.
+            ruler_from=getattr(self, '_ruler_from', ''),
+            ruler_key=getattr(self, '_ruler_key', []),
             warnings={"internal_balance": app._balance_warning_active() and not pnl_warning,
                       "daily_pnl": pnl_warning,
                       "expected_sl_combined": app._expected_sl_warning_values() is not None},
-            actions={"fill_both": entry_available and app.action_buttons["填入兩邊"].isEnabled(),
-                     "fill_internal": entry_available and app.action_buttons["填入場內"].isEnabled(),
-                     "fill_external": entry_available and app.action_buttons["填入場外"].isEnabled(),
+            actions={"fill_both": fill_available and app.action_buttons["填入兩邊"].isEnabled(),
+                     "fill_internal": fill_available and app.action_buttons["填入場內"].isEnabled(),
+                     "fill_external": fill_available and app.action_buttons["填入場外"].isEnabled(),
                      "update": available, "sync": available, "view_sl_tp": available,
                      "close_both": available,
+                     "account_step": available and bool(getattr(ruler, "key", "")),
                      "read_balance": available and app.internal_platform.currentText() in ("cTrader", "MT5")
                      and not getattr(app, "_balance_read_running", False),
                      "day_start_pnl": available and not getattr(app, "_balance_read_running", False)},
@@ -634,10 +663,11 @@ class RemoteController(QObject):
             health="無法操作" if not self._desktop_ok else "排隊中" if queued
                    else "執行中" if (busy and not syncing) or self.active else
                    f"請先處理電腦上的「{modal.windowTitle() or '確認'}」視窗" if modal and dialog_state is None else
-                   "請確認下方提示" if modal else "同步中" if syncing else daily_title if daily_title else "請確認場內倉位" if is_size_note(app._balance_range_warning_detail()) else "請調整場內餘額" if app._balance_warning_active()
+                   "請確認下方提示" if modal else "同步中" if syncing else waits if waits else daily_title if daily_title else "請確認場內倉位" if is_size_note(app._balance_range_warning_detail()) else "請調整場內餘額" if app._balance_warning_active()
                    else "等待交易資料" if app.instruction is None else "正常",
             phase=self.phase, dialog=dialog_state, news=news,
             fill_progress=self._fill_progress(),
+            pair=self._pair_progress(), motion=motion.chosen(),
             platform_opening=app.platform_launch_text() if hasattr(app, "platform_launch_text") else "",
             # Same as the side panel's 目前持倉: may be another 方案 with a position.
             live_pnl=(getattr(app, "live_pnl_payload", None) or {}).get("state"),
@@ -649,6 +679,36 @@ class RemoteController(QObject):
             news_error=calendar.error if calendar else "消息尚未載入",
             pip_stream=self.pip_stream.path,
         )
+
+    def _ruler_moved(self, state, side):
+        """Another 帳號進度 picture: does only the balance differ from the last
+        one of the same 方案 and sheet? Then a phone may show it going there."""
+        from .progress_ruler import AccountRuler
+        self._ruler_from, self._ruler_steps, self._ruler_strip = '', None, b''
+        if state is None:
+            return                          # being read again: the last one still counts
+        scope, last = getattr(self.app.account_ruler, 'scope', None), getattr(self, '_ruler_last', None)
+        self._ruler_last = (scope, side, state, self._ruler_revision)
+        if (last and scope is not None and last[:2] == (scope, side) and motion.chosen()
+                and last[2].balance != state.balance and AccountRuler._same_lines(last[2], state)):
+            self._ruler_from, self._ruler_steps = last[3], (last[2], state, self.server.ruler_image, side)
+
+    def _ruler_way(self, version, before):
+        """The strip of that, painted only when a phone asks (once per close,
+        about 50 ms of this thread); never while a platform is operated."""
+        from .windows import operating
+        if ((version, before) != (getattr(self, '_ruler_revision', ''), getattr(self, '_ruler_from', ''))
+                or not self._ruler_steps or operating()):
+            return b''
+        if not self._ruler_strip:
+            from .progress_ruler import render_mobile_ruler_way
+            try:
+                self._ruler_strip = render_mobile_ruler_way(*self._ruler_steps)
+            except Exception:               # only the way there: the picture itself is served as ever
+                from . import crash_log
+                crash_log.record('motion: the balance for a phone')
+                self._ruler_steps = None
+        return self._ruler_strip
 
     def _products(self, available, queueable):
         """商品 as the side panel shows it; without the sheet's list (old
@@ -1091,6 +1151,11 @@ class RemoteController(QObject):
         elif report:
             status = "completed" if report.get("success") else "needs_review"
             message = str(report.get("message") or "請核對兩側進場結果。")
+        elif item.get("step") and isinstance(getattr(self.app, "_step_said", None), str) and self.app._step_said:
+            # (said in a 快訊 or a window already; nothing of an entry ran)
+            status, message, quiet = "completed", self.app._step_said, True
+        elif item.get("step"):
+            status, message, quiet = "not_started", "沒有更改。", True
         elif any(t["status"] in {"failed", "stopped"} for t in tasks):
             status, message = "needs_review", "操作已停止，請核對目前結果；不會重送。"
             if nothing and tasks[-1]["status"] == "stopped":
@@ -1156,7 +1221,7 @@ class RemoteController(QObject):
 
     def _push_result(self, item):
         """Each result once, as soon as it is known."""
-        if item.get("told"):
+        if item.get("told") or item.get("step"):
             return
         if item["action"] == "sync" or item.get("single"):
             self._push_sync_result(item)
@@ -1404,6 +1469,9 @@ class RemoteController(QObject):
             return
         try:
             app, action, args = self.app, item["action"], item["args"]
+            app._step_said = ""
+            item["step"] = action == "account_step" or (
+                action.startswith("fill_") and bool(account_step.waiting(app)))
             if action == "balance_help":
                 # Reading Help changes only the introduction's seen marker.
                 # It must not depend on a trading-value snapshot remaining equal.
@@ -1449,6 +1517,7 @@ class RemoteController(QObject):
                 {"fill_both": app.fill_both, "fill_internal": lambda: app.fill_role("internal"),
                  "fill_external": lambda: app.fill_role("external"), "sync": app.sync_external_sl_tp,
                  "close_both": app.close_both_sides,
+                 "account_step": lambda: app.account_step_pressed("phone"),
                  "read_balance": lambda: app.balance_button_clicked("phone"),
                  "day_start_pnl": lambda: app.balance_button_clicked("phone"),
                  "view_sl_tp": app.show_internal_external_sl_tp}[action]()
@@ -1505,7 +1574,7 @@ class RemoteController(QObject):
             descriptor = self._dialog_snapshot()
             if (not descriptor or args.get("dialog") != self.dialog_id
                     or not self.dialog_id or self.dialog is self.consumed_dialog
-                    or set(args)-{"dialog", "button", "checks", "inputs"} or descriptor["desktop_required"]):
+                    or set(args)-{"dialog", "button", "checks", "inputs", "fields"} or descriptor["desktop_required"]):
                 raise ValueError("確認畫面已改變，請查看最新提示。")
             button = self.dialog_widgets.get(args.get("button"))
             if isinstance(button, QPushButton) and isinstance(button.property("phoneCopyText"), str):
@@ -1536,13 +1605,21 @@ class RemoteController(QObject):
                 if (not isinstance(editor, QLineEdit) or editor.property("phoneInput") is not True
                         or not isinstance(value, str) or len(value) > 40):
                     raise ValueError("輸入欄位已改變。")
+            form = callable(getattr(current, "apply_phone", None))
+            if "fields" in args:
+                if not form or not isinstance(args["fields"], dict):
+                    raise ValueError("輸入欄位已改變。")
+                if button.property("messageRole") == "accept":
+                    current.apply_phone(args["fields"])
             if self.active is None:
                 digest = self.store.digest(json.dumps(["dialog", args], sort_keys=True, ensure_ascii=False))
                 self.store.begin(device, identifier, "dialog", digest)
                 self.dialog_owner = device
                 self.active = dict(device=device, id=identifier, action="dialog", args={},
                                    errors=[], tasks=[], report=None, dialog_pending=True,
-                                   dialog_started_tasks=False, context=self._decision_context())
+                                   dialog_started_tasks=False, context=self._decision_context(), step=form)
+                if form:
+                    self.app._step_said = ""
                 self.last_busy = time.monotonic()
             for key, value in checks.items():
                 self.dialog_widgets[key].setChecked(value)

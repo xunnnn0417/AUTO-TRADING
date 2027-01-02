@@ -119,6 +119,99 @@ def holding(app, profile, rows) -> bool | None:
     return True if opened else None
 
 
+SIDES = ("internal", "external")
+ALONE_AGAIN_SECONDS = 10.0      # one side missing in a read: believed when the next one says so too
+LEFT_OPEN_SECONDS = 12 * 3600.0
+
+
+def sides(app, profile, rows) -> dict | None:
+    """{"open": (roles), "alone": bool} of one 方案; None: not known. alone:
+    both sides are traded here and only one of them is open. "unread": (roles)
+    when one side is open and the other one could not be read."""
+    ui = _ui(app, profile)
+    used = [role for role in SIDES if ui.get(role + "_platform") in ("cTrader", "MT5")]
+    if not used:
+        return None
+    opened, closed = open_since(rows, profile) or 0.0, last_closed(rows, profile) or 0.0
+    record = _records(app).get(profile)
+    first, last = (app.__dict__.setdefault(name, {}) for name in ("_one_side_first", "_sides_last_read"))
+    mine = [row for row in rows if row.get("profile") == profile]
+    newest = max(mine, key=lambda row: row.get("recorded_at") or 0, default={})
+    left = tuple(role for role in SIDES if role in (newest.get("left_open") or {}))
+    if not record:
+        first.pop(profile, None)
+    else:
+        answer, at = _inventory(app, profile)
+        row = next((row for row in record[2].get("rows") or () if row.get("name") == profile), None)
+        # A minimized cTrader is listed without having been read; its
+        # directions are then what LAB entered itself (none: it does not know).
+        found = tuple(role for role in SIDES if any(
+            side["role"] == role and (side.get("directions") or not side.get("check_on_close"))
+            for side in (row or {}).get("sides") or ()))
+        unread = ((row or {}).get("unread") or profile in (record[2].get("unknown") or ())
+                  or any(side["role"] not in found for side in (row or {}).get("sides") or ()))
+        fresh = at > max(opened, closed) and time.time() - at <= KNOWN_SECONDS
+        if fresh and unread and len(found) == 1 and len(used) == 2 and not is_open(newest) and not left:
+            return dict(open=found, alone=False, unread=tuple(role for role in used if role not in found))
+        if answer is not None and fresh and not unread:
+            last[profile] = (at, found)
+            if len(used) < 2 or len(found) != 1:
+                first.pop(profile, None)
+                return dict(open=found, alone=False)
+            # The two sides are read one after the other: an entry or a close
+            # in between looks like one side only. Asked again before it is said,
+            # both times after the last entry or close.
+            seen = first.get(profile)
+            if (seen is None or seen[0] != found or record[1] - seen[1] > KNOWN_SECONDS
+                    or seen[2] <= max(opened, closed)):
+                first[profile] = seen = (found, record[1], at)
+                _look_again(app)
+            if record[1] - seen[1] >= ALONE_AGAIN_SECONDS:
+                return dict(open=found, alone=True)
+    if is_open(newest) and newest.get("half") in SIDES and newest.get("entry_ticket") and len(used) == 2:
+        return dict(open=tuple(role for role in SIDES if role != newest["half"]), alone=True)
+    at, found = last.get(profile) or (0.0, left)
+    gone = at > closed and not found        # read empty since (and not readable now)
+    if left and len(used) == 2 and not gone and time.time() - closed <= LEFT_OPEN_SECONDS:
+        return dict(open=left, alone=len(left) == 1)
+    held = holding(app, profile, rows)
+    return None if held is None else dict(open=tuple(used) if held else (), alone=False)
+
+
+def _records(app) -> dict:
+    return getattr(getattr(getattr(app, "_close_inventory", None), "cache", None), "records", None) or {}
+
+
+def _look_again(app) -> None:
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(round(ALONE_AGAIN_SECONDS * 1200), app,
+                      lambda: app._close_inventory.tick(force=True))
+
+
+def ball(app) -> dict:
+    """What the small ball shows, {"open", "alone", "name"}: a 方案 with only
+    one side open first (any of them), then the one on the screen, then another
+    that is open. "open" None: not known."""
+    rows, active = app.close_history.rows(), app.profiles.active_name
+    from .close_inventory import likely_open
+    names = {row.get("profile") for row in rows if is_open(row)} | likely_open(app)
+    names |= {row.get("profile") for row in rows if row.get("left_open")
+              and time.time() - close_time(row) <= LEFT_OPEN_SECONDS}
+    for name, record in _records(app).items():
+        if record[2].get("rows"):
+            names.add(name)
+    found = {}
+    for name in [active, *sorted((names & set(app.profiles.names())) - {active})]:
+        value = sides(app, name, rows)
+        if value is not None:
+            found[name] = value
+    for wanted in (lambda value: value["alone"], lambda value: value["open"]):
+        name = next((name for name, value in found.items() if wanted(value)), None)
+        if name is not None:
+            return dict(found[name], name=name)
+    return dict(found.get(active) or dict(open=None, alone=False), name=active)
+
+
 def elapsed(seconds) -> str:
     """「6 分 12 秒」 - how long ago, counted up."""
     s = max(0, int(seconds))

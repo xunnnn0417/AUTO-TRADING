@@ -38,6 +38,7 @@ class IncidentChoiceTests(unittest.TestCase):
             _start_user_approved_incident_action=MagicMock(),
             _execute_user_approved_incident_action=MagicMock(),
             _start=MagicMock(),
+            can_update=lambda:True,
         )
         self.request=dict(item=replace(self.item),profile_name="test",sheet_url="sheet",
             internal_platform="cTrader",external_platform="MT5",symbol=self.item.symbol,
@@ -63,9 +64,23 @@ class IncidentChoiceTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed),patch.object(gui.QMessageBox,"warning") as warning:
                 self.fake._require_instruction=lambda:changed
-                gui.TradingHelperApp._start_user_approved_incident_action(self.fake,"close",self.request)
+                gui.TradingHelperApp._start_user_approved_incident_action(self.fake,"reenter",self.request)
                 warning.assert_called_once()
                 self.fake._start.assert_not_called()
+
+    def test_a_close_uses_the_values_of_the_order_not_those_of_now(self):
+        """2027-01-02: a close needs no entry values (a limit was reached and
+        the sheet gave none: the side left open could not be closed)."""
+        def none_now():
+            raise AutomationError("請先讀取 Google 試算表，再執行這項操作。")
+        for now in (none_now,lambda:replace(self.item,internal=replace(self.item.internal,lot=D("99")))):
+            with patch.object(gui.QMessageBox,"warning") as warning:
+                self.fake._start.reset_mock()
+                self.fake._require_instruction=now
+                gui.TradingHelperApp._start_user_approved_incident_action(self.fake,"close",self.request)
+                warning.assert_not_called()
+                self.fake._start.call_args.args[1]()
+                self.fake._execute_user_approved_incident_action.assert_called_with("close",self.request)
 
     def test_plan_sheet_platform_symbol_and_account_context_still_required(self):
         for changes in (dict(profile_name="other"),dict(sheet_url="other"),

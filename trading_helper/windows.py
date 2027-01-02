@@ -429,6 +429,11 @@ def operation_busy(what: str = ""):
                     pass
 
 
+def operating() -> bool:
+    """LAB is operating a platform right now (operation_busy)."""
+    return _BUSY["count"] > 0
+
+
 def release_left_on_top() -> None:
     """At start-up: give back what an operation cut short by LAB closing left
     on top. Only windows LAB put there (same window, same program)."""

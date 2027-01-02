@@ -116,6 +116,26 @@ class ClosedCardTests(unittest.TestCase):
         self.assertIn("+lpPnlRow(cc)+", page)          # closed card (canvas + record share it)
         self.assertIn('"<span>本筆 "+lpPnlHtml(row)', page)   # folded record line
 
+    def test_phone_has_the_colours_of_the_computer(self):
+        """White until 2027-01-01: the page refuses a style written in HTML."""
+        from PySide6.QtQml import QJSEngine
+        from PySide6.QtWidgets import QApplication
+        from trading_helper.live_pnl_view import GAIN, LOSS, MUTED
+        from trading_helper.remote_mobile import ASSETS
+        QApplication.instance() or QApplication([])
+        css, script = ASSETS["/app.css"][1], ASSETS["/app.js"][1]
+        for name, color in (("up", GAIN), ("down", LOSS), ("word", MUTED)):
+            self.assertIn(".pnl-%s{color:%s}" % (name, color), css)
+        begin = script.index("function lpPnlHtml")
+        engine = QJSEngine()
+        engine.evaluate(script[begin:script.index("function lpPnlRow", begin)])
+        row = engine.evaluate('lpPnlHtml({pnl_internal:"-$1,240.00",pnl_external:"約 +$1,260.00"})').toString()
+        self.assertIn('<span class="pnl-down">-$1,240.00</span>', row)
+        self.assertIn('約 </span><span class="pnl-up">+$1,260.00</span>', row)
+        self.assertIn('<span class="pnl-word">—</span>', engine.evaluate("lpPnlHtml({})").toString())
+        for url, (_kind, text) in ((u, a) for u, a in ASSETS.items() if isinstance(a[1], str)):
+            self.assertNotIn('style="', text.replace('setAttribute("style"', ""), url)
+
 
 class TradeRecordPnlTests(unittest.TestCase):
     def test_saved_and_shown_on_the_folded_line(self):

@@ -251,6 +251,7 @@ class MobileServer(QObject):
         self.public_origin = ""
         self.state = {}
         self.ruler_image = b''
+        self.ruler_way = None   # set by RemoteController: (revision, the one before) -> the balance on its way
         self.revision = 0
         self.lease = ""
         self.lease_until = 0.0
@@ -324,7 +325,7 @@ class MobileServer(QObject):
     # Display-only values that change many times a second. They never bump
     # the revision (a phone command must not be rejected because a P/L
     # number moved) and travel as a small separate message.
-    LIVE_KEYS = ("live_pnl", "live_profile", "live_choices", "position_status")
+    LIVE_KEYS = ("live_pnl", "live_profile", "live_choices", "position_status", "pair")
 
     def publish(self, state: dict):
         live = {key: state.get(key) for key in self.LIVE_KEYS}
@@ -532,6 +533,15 @@ class MobileServer(QObject):
                 self._respond(sock, 200 if authenticated else 401,
                               self.ruler_image if authenticated else b'Pairing required',
                               'image/png' if authenticated else 'text/plain')
+                return
+            way = re.fullmatch(r'/api/ruler-way\.png\?v=([a-f0-9]{16})&from=([a-f0-9]{16})', path)
+            if method == 'GET' and way and not length:
+                if not self.store.authenticate(self._cookie_token(headers.get('cookie', '')), origin):
+                    self._respond(sock, 401, b'Pairing required')
+                    return
+                strip = self.ruler_way(*way.groups()) if self.ruler_way else b''
+                self._respond(sock, 200 if strip else 404, strip or b'Not found',
+                              'image/png' if strip else 'text/plain')
                 return
             if method == "POST" and path.startswith("/api/passkey/"):
                 self._passkey_request(sock, path, headers, origin, raw[end+4:end+4+length])

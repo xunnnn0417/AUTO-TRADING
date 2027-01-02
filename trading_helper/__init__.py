@@ -1,3 +1,3 @@
 """Windows trading workflow helper MVP."""
 
-__version__ = "0.1.125"
+__version__ = "0.1.126"
