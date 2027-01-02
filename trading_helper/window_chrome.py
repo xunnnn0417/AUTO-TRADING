@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from . import motion, sounds
+
 
 def edge_hit_test(x: int, y: int, rect: tuple[int,int,int,int], border: int=7) -> int:
     """Windows edge/corner codes, pure and independently testable."""
@@ -289,6 +291,10 @@ class _RowsWidth(QObject):
 class ThemedDialog(FramelessNativeMixin, QDialog):
     """Dialog with the same compact title controls and resize behavior as LAB."""
 
+    # Set on a window that says something did not finish: it fades in, once,
+    # with a ring round its icon. A plain hint or a question does not.
+    not_done = False
+
     def setWindowTitle(self, title: str) -> None:
         super().setWindowTitle(title)
         title_label = getattr(self, "_chrome_title_label", None)
@@ -351,11 +357,19 @@ class ThemedDialog(FramelessNativeMixin, QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self.not_done:
+            self.not_done = False
+            motion.show_notice(self, getattr(self, "_icon_label", None))
+            sounds.play("fail")
         self._center_when_owner_hidden()
         if self.property("fitHeight"):
             self.fit_screen(int(self.property("fitHeight")))
         if sys.platform == "win32":
             QTimer.singleShot(0, self, self._ensure_taskbar_entry)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        motion.end_notice(self)
 
     def fit_screen(self, needed: int, *, scroll_rows: bool=False) -> None:
         """Be `needed` high, or as high as the screen allows. On a screen

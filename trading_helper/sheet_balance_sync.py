@@ -399,6 +399,12 @@ class SheetBalanceSync(QObject):
                 self.finish()
                 return
             account=a.store.data.get('platforms',{}).get(platform,{}).get('account_number',{}).get('internal')
+            from .account_step import never_read
+            if not account and never_read(a):
+                account=a._internal_account()       # (MT5: the number is in the bound title)
+                if not account and not a.store.data.get('platforms',{}).get(platform,{}).get('window_bound',{}).get('internal'):
+                    self.finish()       # (換新帳號 said it: bind it next)
+                    return
             if not account and self.sample is None and not self.opened:
                 # (「試算表已讀取」 was also said over 「…必須是數字」: the
                 # values of that read were not accepted)
@@ -555,3 +561,8 @@ class SheetBalanceSync(QObject):
             self.app.log(message.replace('\n',' '))
         if self.held:
             QTimer.singleShot(0, self, self.show_held)
+        # A limit that was reached is shown once it is checked (see
+        # gui._refresh_ruler): this check is over now.
+        refresh=getattr(self.app,'_refresh_ruler',None)
+        if callable(refresh) and getattr(self.app,'_ruler_end_waits',False) is True:
+            QTimer.singleShot(0, self, refresh)

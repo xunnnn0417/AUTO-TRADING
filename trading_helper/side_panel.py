@@ -5,7 +5,7 @@ import time
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, QSignalBlocker, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPalette, QPen, QRegion
 import shiboken6
 from PySide6.QtWidgets import (
@@ -95,6 +95,7 @@ class SideQuickPanel(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
         self.collapsed = False
+        self._ball = None       # position_status.ball(), while folded
         self._drag_offset = None
         self._drag_widgets = ()
         self._handle_press = None
@@ -397,6 +398,7 @@ class SideQuickPanel(QWidget):
         progress_layout.setSpacing(0)
         progress_layout.addWidget(progress)
         self.ruler = AccountRuler(compact=True)
+        self.ruler.key_pressed.connect(self._ruler_key)
         progress_layout.addWidget(self.ruler)
         root.addLayout(progress_layout)
 
@@ -549,10 +551,53 @@ class SideQuickPanel(QWidget):
         self.event_timer.stop()
         self.summary_timer.stop()
 
+    def _show_ball(self):
+        """Folded: which sides are open, and orange when it is only one."""
+        value = None
+        if self.collapsed:
+            try:
+                from .position_status import ball
+                value = ball(self.app)
+            except Exception:               # display only: the plain ball
+                value = None
+        if value == self._ball:
+            return
+        self._ball = value
+        tip = '按一下展開，長按拖動'
+        if value and value['alone']:
+            side, other = ('場內', '場外') if value['open'] == ('internal',) else ('場外', '場內')
+            tip = f"{value['name']}：只有{side}有持倉，{other}沒有\n{tip}"
+        elif value and value['open']:
+            word = '場內、場外都有持倉' if len(value['open']) == 2 else '持倉中'
+            if value.get('unread'):
+                side, other = ('場內', '場外') if value['open'] == ('internal',) else ('場外', '場內')
+                word = f'{side}有持倉，{other}沒有讀到'
+            tip = f"{value['name']}：{word}\n{tip}"
+        self.handle.setToolTip(tip)
+        self.update()
+
+    def _paint_ball_line(self, painter, shape):
+        """場內 is the left half of the line, 場外 the right one; both open:
+        one line. Only one of them: that one and the edge are orange."""
+        value = self._ball
+        if not value or value['open'] is None:
+            return
+        left, right = ('internal' in value['open']), ('external' in value['open'])
+        painter.setBrush(Qt.NoBrush)
+        if value['alone']:
+            painter.setPen(QPen(QColor('#e4ac70'), 1.5))
+            painter.drawRoundedRect(shape.adjusted(.4, .4, -.4, -.4), 10, 10)
+        for lit, begin, end in (((left, 8.6, 12.6), (right, 15.4, 19.4)) if not (left and right)
+                                else ((True, 8.6, 19.4),)):
+            color = '#e4ac70' if lit and value['alone'] else '#efeaff' if lit else '#7455c4'
+            painter.setPen(QPen(QColor(color), 2.4 if lit and value['alone'] else 1.8, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(begin, 24), QPointF(end, 24))
+
     def show_position_status(self):
         """The longest wording that fits beside 「已核對 …」."""
         from .position_status import side_choices
         value = getattr(self.app, 'position_status_value', None)
+        self._show_ball()
         self.live_bar.set_held(value['held'] if value else False)
         label, html = self.position_status_label, ''
         if value:
@@ -654,7 +699,10 @@ class SideQuickPanel(QWidget):
         self.stage_selector.setEnabled(not busy and source.isEnabled())
         self.stage_selector.setToolTip(source.toolTip())
         if (self.ruler.state != app.account_ruler.state
+                or self.ruler.scope != app.account_ruler.scope
+                or self.ruler.reading != app.account_ruler.reading
                 or self.ruler.placeholder != app.account_ruler.placeholder):
+            self.ruler.scope, self.ruler.reading = app.account_ruler.scope, app.account_ruler.reading
             self.ruler.set_state(app.account_ruler.state, app.account_ruler.placeholder)
         self.fill_button.setEnabled(not busy and app.action_buttons['填入兩邊'].isEnabled())
         self.close_both_button.setEnabled(not operation_busy(app, sync=False))   # a sync never locks 平倉
@@ -709,6 +757,16 @@ class SideQuickPanel(QWidget):
         else:
             self.app.reload_sheet_pressed("side")
         self.calendar.refresh()
+
+    def _ruler_key(self):
+        """進下一階段／出金／換新帳號: its window appears beside the panel."""
+        self.mark_origin()
+        self.app._side_action_active = True
+        try:
+            self.app.account_step_pressed('side')
+        finally:
+            self.app._side_action_active = False
+        self.sync_from_main()
 
     def open_main(self):
         self.set_collapsed(True)
@@ -1350,6 +1408,7 @@ class SideQuickPanel(QWidget):
         self.clearMask()
         self.body.setVisible(not collapsed)
         self.handle.setVisible(collapsed)
+        self._show_ball()
         self.layout().setContentsMargins(*((0, 0, 0, 0) if collapsed else (14, 10, 14, 10)))
         self._fit_contents()
         self.dock()
@@ -1696,6 +1755,7 @@ class SideQuickPanel(QWidget):
             # The rounded left cap extends beyond the right edge so the
             # parked handle meets the screen with no transparent gap.
             painter.drawRoundedRect(rect.adjusted(0, 0, 12, 0), 10, 10)
+            self._paint_ball_line(painter, rect.adjusted(0, 0, 12, 0))
         else:
             painter.drawRoundedRect(rect, 10, 10)
 

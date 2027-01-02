@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from typing import Mapping
 
+from . import crash_log, motion
 from .models import without_commas
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
-from .number_style import draw_big_number, number_font
+from .number_style import big_number_width, draw_big_number, number_font
 
 TEXT, SUB, MUTED = "#f5f5fa", "#c9c4d4", "#8d879b"
 GAIN, LOSS = "#55e597", "#ff6b74"
@@ -69,11 +70,39 @@ def account_size_note(size: object, balance: object, *, kind: str = "", pnl: obj
     if kind == "profit" and pnl is not None and pnl >= balance * Decimal("0.05"):
         return ""
     return (f"場內餘額 {money(balance)} {SIZE_NOTE_MARK} {size:,.0f}，不是今天達標或虧滿。"
-            "餘額沒有打錯的話，請到試算表「主要計算區」把場內倉位改成這個帳號的大小，再按「重新讀取」")
+            "餘額沒有打錯的話，請在電腦按「管理 → 帳號規模」，改成這個帳號的大小")
 
 
 def is_size_note(reason: object) -> bool:
     return SIZE_NOTE_MARK in str(reason or "")
+
+
+# What the sheet says about today, told apart when it is about the whole
+# account (added to its words where they are read).
+ACCOUNT_GOAL_MARK, ACCOUNT_LOST_MARK = "（帳號目標已達成）", "（已到帳號最大虧損）"
+
+
+def account_end_mark(kind: str, balance: object, floor: object, goal: object) -> str:
+    """kind ("profit" / "loss") = the sheet's own verdict. F7 / B9 of 運算區
+    are balances: at or past them it is the account, not only today."""
+    balance, floor, goal = decimal_value(balance), decimal_value(floor), decimal_value(goal)
+    if balance is None or floor is None or goal is None or not 0 <= floor < goal:
+        return ""
+    if kind == "profit" and balance >= goal:
+        return ACCOUNT_GOAL_MARK
+    return ACCOUNT_LOST_MARK if kind == "loss" and balance <= floor else ""
+
+
+# A limit is reached: (its name on the scale, good or bad, the words).
+ENDS = {
+    "today_goal": ("今天獲利目標", True, "今日目標達成"),
+    "daily_loss": ("每日最大虧損", False, "已到每日最大虧損"),
+    "account_goal": ("帳號獲利目標", True, "帳號目標達成"),
+    "max_loss": ("最大虧損", False, "已到最大虧損"),
+    "waiting": ("帳號獲利目標", True, "等待出金"),
+    "reset": ("", True, "等待帳號重設"),         # (the goal of the next stage is another one)
+}
+TODAY_ENDS = ("today_goal", "daily_loss")
 
 
 def approximate_orders(distance: Decimal, single: Decimal, *, win: bool) -> str:
@@ -109,6 +138,11 @@ class RulerState:
     sl_cash: Decimal
     # 今日盈虧 (shown under the big balance); None = unknown.
     daily_pnl: Decimal | None = None
+    # Which limit is reached (see ENDS; "" = none), the small line with it
+    # and the words on its button ("" = no button).
+    end: str = ""
+    sub: str = ""
+    key: str = ""
 
 
 def prioritized_markers(
@@ -250,11 +284,14 @@ def calculate_ruler_from_sheet(
     *,
     balance: Decimal | None,
     daily_pnl: Decimal | None,
+    over: bool = False,
 ) -> tuple[RulerState | None, str]:
     """Read balance thresholds and single-trade P/L directly from sheet cells.
 
     F7 and B9 are absolute equity levels, never amounts subtracted/added to B2.
     F6 and C20 are amounts relative to the day's starting balance.
+    over: the sheet says today (or the account) is over. Nothing is left to
+    win or to lose then: C20 / F2 may be 0 or less and E2 0, or no number.
     """
     if balance is None or daily_pnl is None:
         return None, "請先讀取場內餘額及每日盈虧"
@@ -272,6 +309,8 @@ def calculate_ruler_from_sheet(
     values = {cell: decimal_value(calc.get(cell)) for cell in labels}
     values["E2"] = decimal_value(main.get("E2"))
     values["F2"] = decimal_value(main.get("F2"))
+    if over:
+        values["E2"], values["F2"] = values["E2"] or Decimal(0), values["F2"] or Decimal(0)
     missing = [
         f"{'運算區' if cell in labels else '主要計算區'} {cell}"
         for cell, amount in values.items() if amount is None
@@ -284,8 +323,8 @@ def calculate_ruler_from_sheet(
     raw_loss, raw_win = values["E2"], values["F2"]
     if (
         initial <= 0 or maximum_floor < 0 or daily_limit <= 0
-        or target_balance <= 0 or daily_target <= 0
-        or raw_loss >= 0 or raw_win <= 0
+        or target_balance <= 0
+        or (not over and (daily_target <= 0 or raw_loss >= 0 or raw_win <= 0))
     ):
         return None, "考核門檻必須有效，且主要計算區 E2 應為負、F2 應為正"
     daily_start = balance - daily_pnl
@@ -308,8 +347,8 @@ def calculate_ruler_from_sheet(
     normal_sl, normal_tp = normal_trade_amounts(calc, main)
     sl_cash = max(sl_cash, normal_sl or 0)
     tp_cash = max(tp_cash, normal_tp or 0)
-    win_crossing = max(0, int((win_remaining / tp_cash).to_integral_value(rounding=ROUND_CEILING)))
-    loss_crossing = max(0, int((loss_remaining / sl_cash).to_integral_value(rounding=ROUND_CEILING)))
+    win_crossing = max(0, int((win_remaining / tp_cash).to_integral_value(rounding=ROUND_CEILING))) if tp_cash > 0 else 0
+    loss_crossing = max(0, int((loss_remaining / sl_cash).to_integral_value(rounding=ROUND_CEILING))) if sl_cash > 0 else 0
     return RulerState(
         markers=prioritized_markers(
             initial=initial, maximum_floor=maximum_floor,
@@ -360,6 +399,67 @@ def render_mobile_ruler(state, counter_side="external"):
     return bytes(output)
 
 
+def mobile_ruler_key(state, picture) -> list:
+    """Where the key is in render_mobile_ruler's picture: [left, top, width,
+    height] in percent, [] without one. The page lays its button over it."""
+    if state is None or not state.key or not picture:
+        return []
+    widget = AccountRuler(compact=True)
+    widget.resize(340, widget.minimumHeight())
+    widget.set_state(state)
+    key, high = widget.key_rect(), int.from_bytes(picture[20:24], "big") / 2      # (PNG: its height)
+    empty = widget.height() - high                              # the rows left out at the top
+    widget.deleteLater()
+    return [round(value * 100, 3) for value in (key.x() / 340, (key.y() - empty) / high, key.width() / 340,
+                                                key.height() / high)]
+
+
+# The balance on its way, for a phone: WAY_STEPS pictures of the two parts of
+# render_mobile_ruler that change, in its pixels. The number: this wide, down
+# to this row of the widget. The scale: this many rows, this far from the end.
+WAY_STEPS, WAY_WIDE, WAY_DOWN, WAY_SCALE, WAY_END = 10, 400, 100, 52, 154
+
+
+def render_mobile_ruler_way(old, new, picture, counter_side="external"):
+    """The balance going from old to new: the parts that change, one step below
+    the other, evenly in time (first: still the old balance; after the last:
+    picture, which is render_mobile_ruler(new)). Opaque: laid over picture."""
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint
+    from PySide6.QtGui import QImage, QRegion
+    widget = AccountRuler(compact=True)
+    widget.counter_side = counter_side
+    widget.resize(340, widget.minimumHeight())
+    widget.set_state(new)
+    page = QImage(680, widget.height() * 2, QImage.Format_ARGB32)   # (as picture: no coloured edges on the letters)
+    top = page.height() - int.from_bytes(picture[20:24], "big")     # empty rows left out (PNG: its height)
+    number = WAY_DOWN - top
+    image = QImage(680, WAY_STEPS * (number + WAY_SCALE), QImage.Format_RGB32)
+    image.fill(QColor("#09090c"))           # the page
+    widget._run, widget._run_from = True, (old.balance, old.daily_pnl)
+    painter, strip = QPainter(), QPainter(image)
+    try:
+        for step in range(WAY_STEPS):
+            widget._run_at = motion.BALANCE.valueForProgress(step / WAY_STEPS)
+            page.fill(QColor("#09090c"))
+            painter.begin(page)
+            painter.scale(2, 2)
+            widget.render(painter, QPoint(), QRegion(), QWidget.DrawChildren)
+            painter.end()
+            at = step * (number + WAY_SCALE)
+            strip.drawImage(0, at, page, 0, top, WAY_WIDE, number)
+            strip.drawImage(0, at + number, page, 0, page.height() - WAY_END, 680, WAY_SCALE)
+    finally:
+        strip.end()
+        widget._run = None
+        widget.deleteLater()
+    output = QByteArray()
+    buffer = QBuffer(output)
+    buffer.open(QIODevice.WriteOnly)
+    image.save(buffer, 'PNG', 80)           # 80: packed quickly, this is the window's thread
+    buffer.close()
+    return bytes(output)
+
+
 # The account-level limits sit under the scale at its two ends; the daily ones above.
 ACCOUNT_LIMITS = ("最大虧損", "帳號獲利目標")
 
@@ -372,6 +472,9 @@ class AccountRuler(QWidget):
     names/amounts attach to ONE geometric marker without misleading renaming.
     """
 
+    # The button that goes with a reached limit (state.key) was pressed.
+    key_pressed = Signal()
+
     def __init__(self, parent=None, *, compact: bool = False):
         super().__init__(parent)
         self.compact = compact
@@ -379,8 +482,17 @@ class AccountRuler(QWidget):
         self.placeholder = "等待試算表的帳號進度資料"
         self._hot_anchor: Decimal | None = None
         self._hot_segment: str | None = None
+        # Which 方案 and sheet the values are of (set before set_state; None:
+        # a balance never moves), and 「being read again」 for an empty state.
+        self.scope: tuple | None = None
+        self.reading = False
+        self._last: tuple | None = None         # (scope, state) last drawn
+        self._run = None                        # the balance on its way ...
+        self._run_from: tuple = (None, None)    # ... from this one and its 今日
+        self._run_at = 1.0
         self._hit_regions: list[tuple[QRectF, Decimal]] = []
         self._segment_regions: list[tuple[QRectF, str]] = []
+        self._key_hot = self._key_down = False
         self.setMouseTracking(True)
         # Big balance + 今日 (0-48), labels above the scale, the scale, labels
         # below it, then the two 「接近 N 單」 hints (axis + 46 .. + 62).
@@ -389,15 +501,76 @@ class AccountRuler(QWidget):
     AXIS = 104
 
     def set_state(self, state: RulerState | None, reason: str = "") -> None:
+        try:
+            self._follow_balance(state)
+        except Exception:               # only the way there: the values come in any case
+            crash_log.record("motion: move the balance")
+            self._run, self._run_at = None, 1.0
         self.state = state
         self.placeholder = reason or "尚未設定"
         self._hot_anchor = None
         self._hot_segment = None
+        if state is None or not state.key:
+            self._key_hot = self._key_down = False
+            self.unsetCursor()
         self.setToolTip(
             "\n".join(f"{name}：{money(v)}" for name, v in state.markers)
             if state else self.placeholder
         )
         self.update()
+
+    def _follow_balance(self, state: RulerState | None) -> None:
+        """Another balance of the same account: only the drawing goes there
+        from the old one (self.state is the new one at once)."""
+        last, self._last = self._last, (self.scope, state) if state else None
+        old = last[1] if last and self.scope is not None and last[0] == self.scope else None
+        if state is None:
+            if self.reading and old:
+                self._last = last               # empty only until it is read
+            self._end_run()
+        elif old and self._run and (old.balance, old.daily_pnl) == (state.balance, state.daily_pnl):
+            pass                                # same place to go to
+        elif (old and old.balance != state.balance and self._same_lines(old, state)
+              and motion.can_play(self)):
+            begin = self._shown() if self._run else (old.balance, old.daily_pnl)
+            self._end_run()
+            self._run_from, self._run_at = begin, 0.0
+            self._run = motion.start(self, motion.BALANCE_MS, self._run_step,
+                                     curve=motion.BALANCE, done=self._end_run)
+        else:
+            self._end_run()
+
+    @staticmethod
+    def _same_lines(old: RulerState, new: RulerState) -> bool:
+        """Every limit and goal where it was (the sheet rounds: 1 is nothing)."""
+        before = dict(old.markers)
+        return all(name == "當前餘額" or abs(before.get(name, Decimal("Infinity")) - value) < 1
+                   for name, value in new.markers)
+
+    def _run_step(self, value: float) -> None:
+        if not self.isVisible():
+            self._end_run()
+            return
+        self._run_at = value
+        self.update()
+
+    def _end_run(self) -> None:
+        run, self._run, self._run_at = self._run, None, 1.0
+        if run is not None:
+            run.stop()
+            run.deleteLater()
+            self.update()
+
+    def _shown(self) -> tuple[Decimal, Decimal | None]:
+        """The balance and 今日 to draw."""
+        state = self.state
+        if self._run is None:
+            return state.balance, state.daily_pnl
+        part = Decimal(str(round(self._run_at, 4)))
+
+        def between(a, b):
+            return b if a is None or b is None else (a + (b - a) * part).quantize(Decimal("0.01"))
+        return between(self._run_from[0], state.balance), between(self._run_from[1], state.daily_pnl)
 
     @staticmethod
     def _short_label(name: str) -> str:
@@ -449,8 +622,48 @@ class AccountRuler(QWidget):
             return inset + float((value - min_anchor) / span) * extent
         return groups, {anchor: x_for(anchor) for anchor, _ in groups}, x_for
 
+    KEY_TOP, KEY_HEIGHT = 30, 22
+
+    @staticmethod
+    def _key_font() -> QFont:
+        return QFont("Microsoft JhengHei UI", 8, QFont.DemiBold)
+
+    def key_rect(self) -> QRectF:
+        """Where the button is (empty: none): right, under the words."""
+        if not self.state or not self.state.key:
+            return QRectF()
+        width = QFontMetrics(self._key_font()).horizontalAdvance(self.state.key) + 30
+        return QRectF(self.width() - width - 1, self.KEY_TOP, width, self.KEY_HEIGHT)
+
+    def _on_key(self, event) -> bool:
+        # (two pixels around it count: it is only 22 high)
+        return bool(self.state and self.state.key) and self.key_rect().adjusted(-2, -2, 1, 2).contains(event.position())
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._on_key(event):
+            self._key_down = True
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._key_down:
+            self._key_down = False
+            self.update()
+            event.accept()
+            if self._on_key(event):
+                self.key_pressed.emit()
+            return
+        super().mouseReleaseEvent(event)
+
     def mouseMoveEvent(self, event) -> None:
         px, py = event.position().x(), event.position().y()
+        on_key = self._on_key(event)
+        if on_key != self._key_hot:
+            self._key_hot = on_key
+            self.setCursor(Qt.PointingHandCursor) if on_key else self.unsetCursor()
+            self.update()
         hovered = next(
             (anchor for bounds, anchor in reversed(self._hit_regions)
              if bounds.contains(px, py)), None)
@@ -472,13 +685,16 @@ class AccountRuler(QWidget):
     def leaveEvent(self, event) -> None:
         self._hot_anchor = None
         self._hot_segment = None
+        self._key_hot = False
+        self.unsetCursor()
         self.update()
         super().leaveEvent(event)
 
     def paintEvent(self, event) -> None:
         """Big balance + 今日 line, then ONE scale: milestone labels take turns
         above / below it, violet runs to the loss limit and silver to the goal, and
-        the two 「接近 N 單」 hints sit in the bottom corners."""
+        the two 「接近 N 單」 hints sit in the bottom corners. A limit that is
+        reached: the way the money went in green or red, and what it means."""
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -496,16 +712,18 @@ class AccountRuler(QWidget):
         risk = max(amounts["最大虧損"], amounts["每日最大虧損"])
         goal = min(amounts["今天獲利目標"], amounts["帳號獲利目標"])
         balance = self.state.balance
+        shown, pnl = self._shown()          # what is drawn; places to point at are the real ones
         width = self.width()
         axis = self.AXIS
         label_font = QFont("Microsoft JhengHei UI", 8)
 
         # -- big current balance and today's P/L under it --------------------
         hot_balance = self._hot_anchor == balance
-        big_w = draw_big_number(p, 1, 0, 30, money(balance),
-                                "#ffffff" if hot_balance else TEXT, 20 if self.compact else 22)
+        big = 20 if self.compact else 22
+        big_w = draw_big_number(p, 1, 0, 30, money(shown), "#ffffff" if hot_balance else TEXT, big)
+        if shown != balance:
+            big_w = big_number_width(money(balance), big)
         self._hit_regions.append((QRectF(0, 0, big_w + 4, 30), balance))
-        pnl = getattr(self.state, "daily_pnl", None)
         if pnl is not None:
             color = QColor(GAIN if pnl > 0 else LOSS if pnl < 0 else MUTED)
             x = 2.0
@@ -531,13 +749,28 @@ class AccountRuler(QWidget):
         p.setPen(QPen(QColor("#65616e"), 1.8))
         p.drawLine(QPointF(minimum_x, axis), QPointF(maximum_x, axis))
         current_x = x_for(balance)
+        shown_x = current_x if shown == balance else min(max(x_for(shown), minimum_x), maximum_x)
         lo = x_for(risk)
         hi = x_for(goal)
-        for side, left, right, base in (("loss", lo, current_x, LOSS_ROOM),
-                                        ("win", current_x, hi, WIN_ROOM)):
+        end = self.state.end if self.state.end in ENDS else ""
+        reached, good, words = ENDS.get(end, ("", True, ""))
+        tone = QColor(GAIN if good else LOSS)
+        if end:
+            p.setPen(QPen(QColor("#4a4653"), 2.2))
+            p.drawLine(QPointF(minimum_x, axis), QPointF(maximum_x, axis))
+            begin = (x_for(balance - (self.state.daily_pnl or 0)) if end in TODAY_ENDS
+                     else x_for(amounts["帳號初始餘額"]))
+            p.setPen(QPen(tone, 3, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(begin, axis), QPointF(shown_x, axis))
+            if end in TODAY_ENDS:
+                p.setPen(QPen(tone, 1.6))
+                p.drawLine(QPointF(begin, axis - 4), QPointF(begin, axis + 4))
+        for side, left, right, base in () if end else (
+                ("loss", lo, current_x, LOSS_ROOM), ("win", current_x, hi, WIN_ROOM)):
             hot = self._hot_segment == side
             p.setPen(QPen(QColor("#ffffff") if hot else QColor(base), 2.8 if hot else 2.2))
-            p.drawLine(QPointF(min(left, right), axis), QPointF(max(left, right), axis))
+            a, b = (left, shown_x) if side == "loss" else (shown_x, right)
+            p.drawLine(QPointF(min(a, b), axis), QPointF(max(a, b), axis))
             self._segment_regions.append((QRectF(min(left, right), axis - 10, max(abs(right - left), 6), 20), side))
 
         # -- milestone dots: a short bar through each -------------------------
@@ -549,7 +782,8 @@ class AccountRuler(QWidget):
                 lanes.append((coordinates[anchor], (anchor, labels)))
             x = coordinates[anchor]
             active = self._hot_anchor == anchor
-            if any(name == "當前餘額" for name, _ in nodes):
+            here = any(name == "當前餘額" for name, _ in nodes)
+            if here and (shown == balance or len(nodes) == 1):
                 continue                      # the violet diamond is drawn last
             if len(nodes) == 1 and nodes[0][0] == "帳號初始餘額":
                 size = 7 if active else 4
@@ -563,7 +797,8 @@ class AccountRuler(QWidget):
                 p.setPen(QPen(QColor("#ffffff") if active else QColor(NODE_EDGE), 1))
                 p.setBrush(QColor("#ffffff") if active else QColor(NODE_FILL))
                 p.drawEllipse(QPointF(x, axis), radius, radius)
-            self._hit_regions.append((QRectF(x-11, axis-11, 22, 22), anchor))
+            if not here:
+                self._hit_regions.append((QRectF(x-11, axis-11, 22, 22), anchor))
 
         # -- labels: today's two above the scale, each over its own dot; the
         #    account's two below it, pinned to the two ends ------------------
@@ -616,7 +851,7 @@ class AccountRuler(QWidget):
                 p.setFont(font)
                 for i, (name, value) in enumerate(nodes):
                     y = top + i * 27
-                    p.setPen(QColor("#ffffff") if active else QColor(MUTED))
+                    p.setPen(QColor("#ffffff") if active else tone if name == reached else QColor(MUTED))
                     p.drawText(QRectF(left, y, block_w, 13), align | Qt.AlignVCenter, self._short_label(name))
                     p.setPen(QColor("#ffffff") if active else QColor(SUB))
                     p.drawText(QRectF(left, y + 13, block_w, 14), align | Qt.AlignVCenter, money(value))
@@ -644,7 +879,9 @@ class AccountRuler(QWidget):
         side_name = getattr(self, "counter_side", "external")
         hint_y = axis + 46
         half = max(10.0, width / 2 - 4)
-        for side, text, align, left in (
+        if end:
+            self._paint_end(p, amounts, words, good, tone, end != "waiting" and end != "reset", hint_y)
+        for side, text, align, left in () if end else (
                 ("loss", "← " + self._segment_text(self.state.loss_hint, win=False, side=side_name),
                  Qt.AlignLeft, 0.0),
                 ("win", self._segment_text(self.state.win_hint, win=True, side=side_name) + " →",
@@ -662,12 +899,71 @@ class AccountRuler(QWidget):
         highlighted = self._hot_anchor == balance
         p.setPen(Qt.NoPen)
         for radius in (12, 10, 8, 6):
-            p.setBrush(QColor(124, 92, 255, 20))
-            p.drawEllipse(QPointF(current_x, axis), radius, radius)
+            halo = QColor(tone) if end else QColor(124, 92, 255)
+            halo.setAlpha(20)
+            p.setBrush(halo)
+            p.drawEllipse(QPointF(shown_x, axis), radius, radius)
         d = 7
-        p.setPen(QPen(QColor("#e3d9ff"), 1))
-        p.setBrush(QColor("#ffffff") if highlighted else QColor("#7752ed"))
-        p.drawPolygon(QPolygonF([QPointF(current_x, axis - d), QPointF(current_x + d, axis),
-                                 QPointF(current_x, axis + d), QPointF(current_x - d, axis)]))
+        p.setPen(QPen(QColor("#f5f5fa" if end else "#e3d9ff"), 1))
+        p.setBrush(QColor("#ffffff") if highlighted else tone if end else QColor("#7752ed"))
+        p.drawPolygon(QPolygonF([QPointF(shown_x, axis - d), QPointF(shown_x + d, axis),
+                                 QPointF(shown_x, axis + d), QPointF(shown_x - d, axis)]))
         self._hit_regions.append((QRectF(current_x-11, axis-11, 22, 22), balance))
         p.end()
+
+    def _left_over(self, amounts) -> tuple[tuple[str, str], tuple[str, str]]:
+        """The line at the bottom: (words, number) left and right."""
+        balance = self.state.balance
+        if self.state.end in TODAY_ENDS:
+            return (("離最大虧損還有", money(balance - amounts["最大虧損"])),
+                    ("離帳號目標還差", money(amounts["帳號獲利目標"] - balance)))
+        gain = balance - amounts["帳號初始餘額"]
+        return (("帳號總獲利" if gain >= 0 else "帳號總虧損",
+                 ("+" if gain > 0 else "-" if gain else "") + money(abs(gain))), ("", ""))
+
+    def _paint_end(self, p, amounts, words, good, tone, arrow, hint_y) -> None:
+        width, font = self.width(), QFont("Microsoft JhengHei UI", 8)
+        metrics = QFontMetrics(font)
+        p.setFont(font)
+        for (label, number), right in zip(self._left_over(amounts), (False, True)):
+            if not label:
+                continue
+            x = width - metrics.horizontalAdvance(label + "  " + number) - 1.5 if right else 0.0
+            p.setPen(QColor(MUTED))
+            p.drawText(QRectF(x, hint_y, width, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+            p.setPen(QColor(SUB))
+            p.drawText(QRectF(x + metrics.horizontalAdvance(label + "  "), hint_y, width, 16),
+                       Qt.AlignLeft | Qt.AlignVCenter, number)
+        # what happened, at the height of the big number (a little smaller
+        # where the number is smaller too)
+        big = QFont("Microsoft JhengHei UI")
+        big.setWeight(QFont.DemiBold)
+        big.setPointSizeF(10 if self.compact else 11)
+        p.setFont(big)
+        p.setPen(tone)
+        p.drawText(QRectF(0, 3, width - 1, 24), Qt.AlignRight | Qt.AlignVCenter, words)
+        if arrow:
+            size, top = (0.78, 9) if self.compact else (1.0, 7)
+            left = width - 1 - QFontMetrics(big).horizontalAdvance(words) - (26 if self.compact else 34)
+            p.setPen(QPen(tone, 1.7 if self.compact else 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            for line in ((((0, 9), (7, 13), (24, 3)), ((18, 2.2), (24.4, 2.8), (21.6, 8.6))) if good else
+                         (((0, 5), (7, 1), (24, 11)), ((21.6, 5.4), (24.4, 11.2), (18, 11.8)))):
+                p.drawPolyline(QPolygonF([QPointF(left + x * size, top + y * size) for x, y in line]))
+        key = self.key_rect()
+        p.setFont(font)
+        p.setPen(QColor(MUTED))
+        p.drawText(QRectF(0, hint_y if self.state.key else 32, width - 1, 16), Qt.AlignRight | Qt.AlignVCenter, self.state.sub)
+        if not self.state.key:
+            return
+        hot = self._key_hot or self._key_down
+        p.setPen(QPen(QColor("#7a6ea8" if hot else "#4b4363"), 1))
+        p.setBrush(QColor("#1b1826" if self._key_down else "#2f2942" if hot else "#231f30"))
+        p.drawRoundedRect(key.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6)
+        p.setFont(self._key_font())
+        p.setPen(QColor("#efeaf8"))
+        p.drawText(key.adjusted(10, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, self.state.key)
+        p.setPen(QPen(QColor("#b9aee0"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(Qt.NoBrush)
+        x, y = key.right(), key.top()
+        p.drawPolyline(QPolygonF([QPointF(x - 13, y + 7.5), QPointF(x - 9.5, y + 11), QPointF(x - 13, y + 14.5)]))

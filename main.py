@@ -158,8 +158,6 @@ def main() -> None:
     from PySide6.QtCore import QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
-    from trading_helper.gui import TradingHelperApp, ThemedMessageBox as QMessageBox
-    from trading_helper.update_ui import UpdateController
 
     qt = QApplication(sys.argv)
     # Qt's own words (the file chooser, the right-click menu of a box) in Chinese.
@@ -175,6 +173,7 @@ def main() -> None:
         if mutex:
             ctypes.windll.kernel32.CloseHandle(mutex)
         if not focus_running_instance():
+            from trading_helper.gui import ThemedMessageBox as QMessageBox
             QMessageBox.warning(
                 None,
                 "對沖小幫手",
@@ -182,6 +181,12 @@ def main() -> None:
                 "請查看螢幕右側的側邊快捷；若仍無反應，請先關閉舊的小幫手再重新開啟。",
             )
         sys.exit(0)
+    # Before everything that takes time: a picture of its own thread.
+    from trading_helper import start_picture
+    start_picture.begin()
+    from trading_helper.gui import TradingHelperApp, ThemedMessageBox as QMessageBox
+    from trading_helper.update_ui import UpdateController
+    start_picture.step(1)
     app = TradingHelperApp()
     # Only closing the main window ends the helper. With Qt's default, a
     # parentless popup closed while the main window was hidden for an
@@ -193,6 +198,7 @@ def main() -> None:
     lab_guard.watch(app)
     app.main_window_closed.connect(qt.quit)
     show_main_window(app)
+    start_picture.done()
     QTimer.singleShot(100, app.initialize_side_panel)
     updater = UpdateController(app, APP_BASE)
     qt._update_controller = updater

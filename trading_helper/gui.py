@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
-    QSizePolicy, QSpacerItem,
+    QSizePolicy, QSlider, QSpacerItem,
     QSpinBox,
     QStackedWidget,
     QTabWidget,
@@ -79,8 +79,9 @@ from PySide6.QtWidgets import (
 from .automation import (
     PlatformAutomation, CTraderDecimalInputSuggestion, ContractConverted,
 )
+from . import account_step
 from .sheet_preferences import (
-    PRODUCT_SETTING, TRADE_RULES, product_label, read_trade_settings, redraw_expected_sl,
+    PRODUCT_SETTING, SIZE_SETTING, TRADE_RULES, product_label, read_trade_settings, redraw_expected_sl,
     write_trade_setting,
 )
 from .auto_entry import (
@@ -132,7 +133,8 @@ from .margin_check import (
     check_margin, mt5_quote_factory, percent_text, read_ctrader_day_high,
 )
 from .models import InvalidInternalTakeProfit, NothingWritten, TradeInstruction, ValidationError, without_commas
-from . import fill_progress
+from . import fill_progress, sounds, start_picture
+from .pair_hint import OperationHint
 from .automation import REQUIRED_POINTS
 from .sheets import (
     MISSING_SPREADSHEET_URL_MESSAGE, SheetReader, plain_sheet_error, plain_sheet_link, sheet_place,
@@ -140,6 +142,7 @@ from .sheets import (
 )
 from .trading_day import trading_day_key
 from .compact_controls import SmallDisclosureButton
+from . import motion
 from . import platform_launch
 from .ui_theme import (
     DIALOG_THEME, FILE_CHOOSER_THEME, MAIN_THEME, install_checkmark_only_indicator, themed_icon,
@@ -147,7 +150,8 @@ from .ui_theme import (
 from .delayed_help import DelayedHoverHelp
 from .calibration_status import completion
 from .progress_ruler import (
-    AccountRuler, SHEET_RULER_REFERENCES, SHEET_NORMAL_TRADE_REFERENCES, account_size_note,
+    ACCOUNT_GOAL_MARK, ACCOUNT_LOST_MARK, AccountRuler, SHEET_RULER_REFERENCES,
+    SHEET_NORMAL_TRADE_REFERENCES, account_end_mark, account_size_note,
     calculate_ruler_from_sheet, decimal_value, is_size_note, money,
 )
 from .window_chrome import (
@@ -690,6 +694,7 @@ class ThemedMessageBox(ThemedDialog):
             else QtMessageBox.Ok
         )
         box = cls(parent)
+        box.not_done = icon == QtMessageBox.Critical
         box.setWindowTitle(str(title))
         box.setIcon(icon)
         box.setText(str(text))
@@ -980,6 +985,26 @@ def toast_ms(text: str, ms: int) -> int:
     """How long a 快訊 stays: long text about 0.12 s per character more, at
     most 20 s; short notes (countdowns) keep their time."""
     return max(ms, min(20000, ms + 120 * (len(text) - 20))) if len(text) > 20 else ms
+
+
+# The small buttons in 顯示設定 of which one is chosen.
+CHOICE_STYLE = (
+    "QPushButton{border-radius:6px;padding:0;min-height:0;font-size:12px;"
+    "background:#1c1b23;color:#c9c3d6;border:1px solid #34303d;}"
+    "QPushButton:hover{border-color:#6f5fae;}"
+    "QPushButton:checked{background:#6f54d8;color:#ffffff;border-color:#8d77ea;}")
+
+
+def begin_pair(app, entry: bool, sync: bool, roles=("internal", "external")) -> None:
+    """A fill starts: its two lines, or the one (display only, never in its way)."""
+    lots = directions = None
+    try:
+        item = app.instruction
+        lots = {role: str(getattr(item, role).lot) for role in ("internal", "external")}
+        directions = {"internal": item.internal_direction, "external": item.external_direction}
+    except Exception:
+        pass
+    fill_progress.begin("enter", roles, entry=entry, sync=sync, lots=lots, directions=directions)
 
 
 def flash_toast(parent: QWidget, text: str, ms: int = 2000, *, logged: bool = False,
@@ -1611,6 +1636,7 @@ class UiSignals(QObject):
     live_pnl_closed = Signal(object)
     entry_countdown = Signal(object)
     operation_hint_text = Signal(str)
+    pair_step = Signal(str)        # fill_progress: one more step of an operation with two sides
     single_entry_done = Signal(object)
     internal_targets_set = Signal(object)   # (方案, 場內 SL/TP record) while syncing
     internal_targets_left = Signal(str)     # 場內 not changed and not as the program
@@ -1620,6 +1646,7 @@ class UiSignals(QObject):
     close_balance_watch = Signal(object)
     next_sl_prepared = Signal(object)
     close_selection_read = Signal(object)  # read-only holdings available for selection
+    account_step = Signal(object)          # a sheet write / balance read of account_step is over
 
 
 class ProfileItemDelegate(QStyledItemDelegate):
@@ -1978,6 +2005,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.profiles = ProfileStore(self.store.data)
         self.store.data = self.profiles.load_profile()
         self.store.save()
+        start_picture.step(2)
         self._profile_switching = False
         self.reader = SheetReader()
         self.instruction: TradeInstruction | None = None
@@ -2089,6 +2117,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.operation_finished.connect(self._restore_after_operation)
         self.signals.operation_minimized.connect(self._minimize_after_operation)
         self.signals.window_binding_result.connect(self._on_window_binding_result)
+        self.signals.account_step.connect(self._account_step_result)
         self.signals.auto_entry_result.connect(self._queue_auto_entry_result)
         self._window_binding_dialog = None
         self._auto_entry_receipt = None
@@ -2120,6 +2149,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self.signals.close_cash_refused.connect(self._close_cash_refused)
         self.signals.external_price_result.connect(self._show_external_price_result)
         self.signals.operation_hint_text.connect(self.set_operation_hint_text)
+        self.signals.pair_step.connect(self._show_pair_step)
+        self._tell_pair_step = self.signals.pair_step.emit
+        fill_progress.add_listener(self._tell_pair_step)
         self.signals.single_entry_done.connect(self._show_single_entry_done)
         self.signals.internal_targets_set.connect(
             lambda value: self._remember_internal_targets(*value))
@@ -2188,12 +2220,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 QMessageBox.warning(self, '手機連線', str(exc))
 
     OPERATION_HINT = "操作進行中｜按 ESC 或右鍵停止"
+    # Said by several steps that know no better: with the two lines up, the
+    # strip says which step it is instead.
+    PLAIN_HINTS = (OPERATION_HINT, "操作進行中｜完成前不能停止", "正在進場｜完成前不能停止", "正在平倉｜完成前不能停止")
 
     def _entry_started(self) -> None:
         """Any thread: the first order (or 平倉) is about to be clicked - from
         here it is finished, never stopped half way."""
         word = "平倉" if getattr(self, "_active_task_name", "") == "兩邊平倉" else "進場"
         self.signals.operation_hint_text.emit(f"正在{word}｜完成前不能停止")
+        fill_progress.notify("committed")
 
     def _say_covered(self, name) -> None:
         """Any thread: a click waits because of 「name」 / it is gone ('')."""
@@ -2209,28 +2245,55 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._operation_restore_maximized = False
         self._operation_screen = None
         self._calibration_dialog_active = False
-        self.operation_hint = QLabel(self.OPERATION_HINT)
-        self.operation_hint.setWindowFlags(
-            Qt.Tool
-            | Qt.FramelessWindowHint
-            | Qt.WindowStaysOnTopHint
-            | Qt.WindowDoesNotAcceptFocus
-        )
-        self.operation_hint.setAlignment(Qt.AlignCenter)
-        self.operation_hint.setMinimumHeight(32)
+        self.operation_hint = OperationHint(self.OPERATION_HINT)
+        self.operation_ending = OperationHint()     # its last picture, for a moment after it
+        self._pair_heard = (0, frozenset())
         # Stays above the platform LAB puts on top during an operation.
         _windows_module.KEEP_ABOVE_PLATFORM[:] = [int(self.operation_hint.winId())]
-        self.operation_hint.setStyleSheet(
-            "QLabel {"
-            "background: rgba(20, 20, 20, 210);"
-            "color: white;"
-            "padding: 6px 18px;"
-            "border: 1px solid rgba(235, 232, 240, 90);"
-            "border-radius: 5px;"
-            "font-size: 12px;"
-            "}"
-        )
         self.operation_hint.adjustSize()
+
+    def _show_pair_step(self, step: str) -> None:
+        """Window thread: an operation with two sides got one step further."""
+        try:
+            pair = fill_progress.pair()
+            if pair is None:
+                return
+            self._hear_pair(pair)
+            if pair["over"]:
+                return                      # shown by _show_operation_ending
+            self.operation_hint.show_pair(pair)
+            self.set_operation_hint_text(pair["say"] + pair["stop"])
+        except Exception:                   # display only
+            crash_log.record("operation strip")
+
+    def _hear_pair(self, pair: dict) -> None:
+        """場內 in / out: the lower tone, 場外: the higher one - each once."""
+        number, heard = self._pair_heard
+        if number != pair["id"]:
+            heard = frozenset(pair["before"])       # 補進: that side was in already
+        for role in pair["moved"]:
+            if role not in heard:
+                sounds.play(role)
+        late = {"late"} if pair["over"] and pair["late"] else set()
+        if late - heard:
+            sounds.play("fail")
+        self._pair_heard = (pair["id"], heard.union(pair["moved"], late))
+
+    def _show_operation_ending(self) -> None:
+        """Both are in (or only one): still to be read when the windows are back."""
+        try:
+            pair = fill_progress.pair()
+            self.operation_hint.show_pair(None)
+            if pair is None or not pair["over"] or self.operation_hint.isHidden():
+                return
+            screen = self._operation_screen
+            if screen is None or not shiboken6.isValid(screen):
+                screen = self.screen()
+            self.operation_ending.linger(
+                pair, pair["say"], screen.availableGeometry(),
+                fill_progress.LATE_SECONDS if pair["late"] else fill_progress.ENDED_SECONDS)
+        except Exception:                   # display only
+            crash_log.record("operation strip")
 
     def _hide_for_operation(self) -> None:
         news_dialog = getattr(self, '_news_alert_dialog', None)
@@ -2248,6 +2311,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._operation_restore_maximized = self.isMaximized()
         screen = self.screen()
         self._operation_screen = screen
+        self.operation_ending.hide()
+        fill_progress.put_away()
         self.hide()
         if screen is not None:
             area = screen.availableGeometry()
@@ -2261,6 +2326,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._park_notices()
 
     def set_operation_hint_text(self, text: str) -> None:
+        pair = self.operation_hint.pair
+        if pair is not None and text in self.PLAIN_HINTS:
+            pair = fill_progress.pair() or pair
+            text = pair["say"] + pair["stop"]
         set_waiting_label(self.operation_hint, text)
         self.operation_hint.adjustSize()
         screen = self._operation_screen
@@ -2278,6 +2347,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _restore_after_operation(self) -> None:
         self._unpark_notices()
+        self._show_operation_ending()
         self.operation_hint.hide()
         self.set_operation_hint_text(self.OPERATION_HINT)   # not the last one's words
         panel = getattr(self, "side_panel", None)
@@ -2514,6 +2584,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         for label, icon_name, callback in (
             ("建立新方案", "plus", self.create_profile),
             ("重新命名目前方案", "edit", self.rename_profile),
+            ("帳號規模", "gear", lambda: account_step.choose_size(self)),
         ):
             action = self.profile_manage_menu.addAction(
                 themed_icon(icon_name, "#c4d6e8", 16), label
@@ -2646,11 +2717,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             button.setCheckable(True)
             button.setAutoExclusive(True)
             button.setFixedSize(34, 28)
-            button.setStyleSheet(
-                "QPushButton{border-radius:6px;padding:0;min-height:0;font-size:12px;"
-                "background:#1c1b23;color:#c9c3d6;border:1px solid #34303d;}"
-                "QPushButton:hover{border-color:#6f5fae;}"
-                "QPushButton:checked{background:#6f54d8;color:#ffffff;border-color:#8d77ea;}")
+            button.setStyleSheet(CHOICE_STYLE)
             button.setChecked(key == chosen)
             button.clicked.connect(lambda _=False, k=key: self._side_live_size_chosen(k))
             size_layout.addWidget(button)
@@ -2658,12 +2725,21 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         size_layout.addStretch(1)
         size_row.setFixedHeight(34)
         display_layout.addWidget(size_row)
+        self.motion_checkbox = QCheckBox("動畫", display_container)
+        self.motion_checkbox.setToolTip("換分頁、按按鈕、進場和平倉、沒有完成的視窗、餘額更新時的小動畫，手機也一樣。\n"
+                                        "Windows 的「動畫效果」關掉時也不會播。")
+        self.motion_checkbox.setChecked(self._shared_setting("motion", True) is not False)
+        motion.allow(self.motion_checkbox.isChecked())
+        self.motion_checkbox.toggled.connect(self._motion_changed)
+        display_layout.addWidget(self.motion_checkbox)
+        display_layout.addWidget(self._build_sound_settings(display_container))
         self.always_on_top = QCheckBox("保持最上層", display_container)
         self.always_on_top.setChecked(False)
         self.always_on_top.toggled.connect(self.set_always_on_top)
         display_layout.addWidget(self.always_on_top)
         for option in (self.tv_draw_internal, self.show_calibration_badges,
-                       self.side_panel_checkbox, self.side_live_two, self.always_on_top):
+                       self.side_panel_checkbox, self.side_live_two, self.motion_checkbox,
+                       self.always_on_top):
             install_checkmark_only_indicator(option)
         display_action = QWidgetAction(display_menu)
         display_action.setDefaultWidget(display_container)
@@ -3624,6 +3700,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         ruler_layout.addLayout(ruler_heading)
         self.account_ruler = AccountRuler(self.ruler_section)
         self.account_ruler.setObjectName("accountRulerScale")
+        self.account_ruler.key_pressed.connect(lambda: self.account_step_pressed("main"))
         ruler_layout.addWidget(self.account_ruler)
         self.ruler_win_label = QLabel("再止盈幾單結束　—", self.ruler_section)
         self.ruler_loss_label = QLabel("再止損幾單結束　—", self.ruler_section)
@@ -3971,6 +4048,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         names = {"交易": 0, "編輯": 1, "紀錄": 2, "消息": 3}
         if name not in names:
             return
+        old = self.main_pages.currentIndex()
+        picture = motion.leave_page(self.main_pages) if old != names[name] else None
         self.main_pages.setCurrentIndex(names[name])
         if name == '消息':
             self.news_badge.hide()
@@ -3982,6 +4061,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             button.blockSignals(True)
             button.setChecked(key == name)
             button.blockSignals(False)
+        if picture is not None:
+            tabs = list(self.page_nav.values())
+            motion.enter_page(self.main_pages, picture, self.title_bar, tabs[old], self.page_nav[name])
 
     def toggle_maximized(self) -> None:
         """Native-style titlebar maximize/restore; keep existing window state."""
@@ -4126,6 +4208,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             # fill both sides again instead of making the user start over.
             self._refill_offer = False
             box = QMessageBox(self)
+            box.not_done = True
             box.setWindowTitle("填入沒有完成")
             box.setIcon(QMessageBox.Critical)
             box.setText(summarize_interruption_reason(message, next_step=True)
@@ -4762,6 +4845,82 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         panel = getattr(self, "side_panel", None)
         if panel is not None:
             panel.show_two_changed(bool(checked))
+
+    def _build_sound_settings(self, parent) -> QWidget:
+        """音效：關閉／三種音色, 音量, 按鈕聲 (off unless chosen)."""
+        saved = self._shared_setting("sound", {})
+        saved = saved if isinstance(saved, dict) else {}
+        box = QWidget(parent)
+        rows = QVBoxLayout(box)
+        rows.setContentsMargins(0, 2, 0, 2)
+        rows.setSpacing(8)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(QLabel("音效", box))
+        self.sound_buttons = {}
+        chosen = saved.get("voice", sounds.FIRST_VOICE)
+        for voice in (sounds.OFF, *sounds.VOICES):
+            button = QPushButton(voice, box)
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setFixedSize(44, 28)
+            button.setStyleSheet(CHOICE_STYLE)
+            button.setChecked(voice == chosen)
+            button.clicked.connect(lambda _=False: self._sound_changed())
+            row.addWidget(button)
+            self.sound_buttons[voice] = button
+        if not any(button.isChecked() for button in self.sound_buttons.values()):
+            self.sound_buttons[sounds.FIRST_VOICE].setChecked(True)
+        row.addStretch(1)
+        rows.addLayout(row)
+        box.setToolTip("進場、平倉、止盈、止損、沒有完成時的短聲音。\n"
+                       "場內是低的那聲、場外是高的那聲，兩聲都有才是兩邊都好了。")
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(QLabel("音量", box))
+        self.sound_volume = QSlider(Qt.Horizontal, box)
+        self.sound_volume.setRange(5, 100)
+        self.sound_volume.setFixedWidth(118)
+        self.sound_volume.setStyleSheet(
+            "QSlider{background:transparent;min-height:18px;}"
+            "QSlider::groove:horizontal{height:4px;border-radius:2px;background:#34303d;}"
+            "QSlider::sub-page:horizontal{border-radius:2px;background:#7a5fe6;}"
+            "QSlider::sub-page:horizontal:disabled{background:#4a4460;}"
+            "QSlider::handle:horizontal{width:12px;height:12px;margin:-4px 0;border-radius:6px;background:#ece8f4;}"
+            "QSlider::handle:horizontal:disabled{background:#706a7a;}")
+        volume = saved.get("volume", sounds.FIRST_VOLUME)
+        self.sound_volume.setValue(max(5, min(100, volume)) if type(volume) is int else sounds.FIRST_VOLUME)
+        self._sound_settled = QTimer(self)      # a dragged slider is one change
+        self._sound_settled.setSingleShot(True)
+        self._sound_settled.setInterval(250)
+        self._sound_settled.timeout.connect(self._sound_changed)
+        self.sound_volume.valueChanged.connect(lambda _: self._sound_settled.start())
+        row.addWidget(self.sound_volume)
+        self.sound_press = QCheckBox("按鈕也要聲音", box)
+        self.sound_press.setChecked(saved.get("press") is True)
+        self.sound_press.toggled.connect(lambda _: self._sound_changed())
+        install_checkmark_only_indicator(self.sound_press)
+        row.addWidget(self.sound_press)
+        row.addStretch(1)
+        rows.addLayout(row)
+        self._apply_sound()
+        return box
+
+    def _apply_sound(self) -> dict:
+        voice = next((name for name, button in self.sound_buttons.items() if button.isChecked()), sounds.OFF)
+        value = dict(voice=voice, volume=self.sound_volume.value(), press=self.sound_press.isChecked())
+        for control in (self.sound_volume, self.sound_press):
+            control.setEnabled(voice != sounds.OFF)
+        sounds.configure(**value)
+        return value
+
+    def _sound_changed(self) -> None:
+        self._set_shared_setting("sound", self._apply_sound())
+        sounds.play("done", again=True)         # how it sounds now
+
+    def _motion_changed(self, checked) -> None:
+        self._set_shared_setting("motion", bool(checked))
+        motion.allow(checked)
 
     def _side_live_size_chosen(self, key) -> None:
         self._set_shared_setting("side_live_size", key)
@@ -6040,6 +6199,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         body = "\n".join(part for part in (
             f"{name} · {closed_clock(card)}", notice_line(card),
             ("" if card.get("internal_closed_confirmed_at") else "場內平倉確認中 · ") + "餘額更新中") if part)
+        # As 場內 sees it: 場外止盈 is 場內止損. Closed by hand: none.
+        outcome = card.get("outcome")
+        if outcome in ("tp", "sl"):
+            sounds.play(outcome if card.get("side") == "internal" else "sl" if outcome == "tp" else "tp")
         self._send_held_close(name)         # an earlier close still waiting
         item = self.__dict__.setdefault("_held_closes", {})[name] = (card.get("close_id"), title, body)
         QTimer.singleShot(self.CLOSE_PUSH_WAIT_MS, self, lambda: self._send_held_close(name, item))
@@ -6767,6 +6930,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     self._read_profile_balance(name, config, platform))).quantize(Decimal("0.01"))
             for left in range(self.SAME_BALANCE_RETRIES, -1, -1):
                 read_at, value = on_platform()
+                if account_step.left_alone(self, value, config):
+                    result.update(kind="left", value=str(value))    # (settled once it is switched to)
+                    self.signals.after_close_background.emit(result)
+                    return
                 pnl = start = None
                 if value != shown or not left:
                     with self._cash_writing(name):
@@ -6821,7 +6988,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     {**sheet, "worksheet": tab_name, "_worksheet_name_override": True}, list(cells))
             state, _reason = calculate_ruler_from_sheet(ruler_values, balance=value, daily_pnl=pnl)
             told = "；".join(str(v).strip() for v in warnings.values() if str(v).strip())
-            told = self._size_instead(told, ruler_values.get("運算區", {}).get("B2"), value, pnl)
+            limits = ruler_values.get("運算區", {})
+            told = self._size_instead(told, limits.get("B2"), value, pnl)
+            told += account_end_mark(self._daily_end_kind(told), value, limits.get("F7"), limits.get("B9"))
             result.update(kind="done", value=str(value), pnl=str(pnl), state=state, warnings=told)
         except Exception as exc:
             result.update(kind="error", error=plain_sheet_error(exc)[:300])
@@ -6922,6 +7091,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if result.get("balance_before_retry") is not None:
                 result["close_card"]["balance_before_retry"] = result["balance_before_retry"]
         kind = result.get("kind")
+        if kind == "left":
+            card = self._close_followup_card(name)
+            if card is not None:
+                card.update(balance_recovery_pending=False, balance_may_move=False)
+            self.log(f"方案「{name}」的場內餘額是 {result['value']}：在等出金或帳號重設，先不寫回，切到這個方案再確認。")
+            return
         if kind == "same":
             self._after_close_same_balance(name, result["value"])
             return
@@ -7009,7 +7184,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if (card and batch and card.get('close_id') in batch['ids']
                 and card.get('close_reason') in ('手動平倉','休市前平倉')):
             self._join_held_close(card)
-            daily_end = title in (self._daily_end_copy('', 'profit')[0], self._daily_end_copy('', 'loss')[0])
+            daily_end = title in [self._daily_end_copy('', kind)[0] for kind in ('profit', 'loss', 'goal', 'blown')]
             self._update_close_result_batch(card, body, attention=title if daily_end else '', confirm=daily_end)
             return
         if card is not None:
@@ -7188,8 +7363,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 body += "\n場內持倉已結束，場內餘額與每日獲利／虧損已更新。"
             else:
                 body = (f"方案：{self.profiles.active_name}\n" +
-                        ("今日獲利目標已達成，請勿繼續進場。" if kind == "profit" else
-                         "已達每日最大虧損限制，請於下一交易日再繼續。") +
+                        {"profit": "今日獲利目標已達成，請勿繼續進場。",
+                         "goal": "帳號目標已達成，請勿繼續進場。",
+                         "blown": "場內餘額已到最大虧損，這個帳號不能再進場。"}.get(
+                             kind, "已達每日最大虧損限制，請於下一交易日再繼續。") +
                         "\n場內平倉尚待確認；場內餘額與每日獲利／虧損已更新。")
             balance = self._cash_reference_values()[0]
             if card is not None and balance is not None:
@@ -7234,19 +7411,26 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     @staticmethod
     def _daily_end_kind(reason: str) -> str:
-        """Use only explicit sheet verdicts, never infer completion from TP/SL."""
+        """Use only explicit sheet verdicts, never infer completion from TP/SL.
+        "goal" / "blown": the whole account is at its 目標 / 最大虧損, not
+        only today (marked by LAB beside the sheet's words, see
+        account_end_mark)."""
         text = str(reason or "")
         if "今日已達到每日最大虧損" in text:
-            return "loss"
+            return "blown" if ACCOUNT_LOST_MARK in text else "loss"
         if "已達到獲利目標" in text:
-            return "profit"
+            return "goal" if ACCOUNT_GOAL_MARK in text else "profit"
         return ""
 
     @staticmethod
     def _daily_end_copy(profile: str, kind: str) -> tuple[str, str]:
-        title = "今日獲利目標已達成" if kind == "profit" else "已達每日最大虧損限制"
-        body = ("本方案今日交易已完成，無須繼續進場。" if kind == "profit" else
-                "本方案今日交易已結束，請於下一交易日再繼續。")
+        title, body = {
+            "profit": ("今日獲利目標已達成", "本方案今日交易已完成，無須繼續進場。"),
+            "goal": ("帳號目標已達成", "這個帳號的目標已經達成，無須繼續進場。\n"
+                                    "下一步：按「帳號進度」右邊的按鍵。"),
+            "blown": ("已到帳號最大虧損", "場內餘額已到最大虧損，這個帳號不能再進場。\n"
+                                     "確定結束的話，按「帳號進度」右邊的「換新帳號」。"),
+        }.get(kind, ("已達每日最大虧損限制", "本方案今日交易已結束，請於下一交易日再繼續。"))
         return title, (f"方案：{profile}\n" if profile else "") + body
 
     # Every event of the whole program comes through here (the filter is on
@@ -7260,6 +7444,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def eventFilter(self, watched, event) -> bool:
         if event.type() not in self._FILTERED_EVENTS:
             return False
+        if (event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease)
+                and isinstance(watched, (QPushButton, QToolButton)) and event.button() == Qt.LeftButton):
+            self._show_pressed(watched, event)
         import shiboken6
         popup = getattr(self, "_balance_intro_popup", None)
         if (popup is not None and shiboken6.isValid(popup) and popup.isVisible()
@@ -7335,6 +7522,20 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             event.accept()
             return True
         return super().eventFilter(watched, event)
+
+    def _show_pressed(self, button, event) -> None:
+        """The main window's buttons (not the tabs, not －□✕) give way a
+        little. The button itself gets the same event right after this."""
+        try:
+            if event.type() == QEvent.MouseButtonRelease:
+                motion.release(button, button.rect().contains(event.position().toPoint()))
+            elif (button.window() is self and not isinstance(button, WindowChromeButton)
+                    and button not in self.page_nav.values()):
+                motion.press(button)
+            if event.type() != QEvent.MouseButtonRelease and button.window() is self:
+                sounds.play("press")
+        except Exception:               # the click itself is never lost to its picture
+            crash_log.record("motion: a pressed button")
 
     def _queue_auto_entry_result(self, report: dict) -> None:
         """Qt thread: wait for operation_minimized, then show the receipt."""
@@ -7576,6 +7777,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # is automatically minimized after fill-both.
         dialog = ThemedDialog()
         dialog.setObjectName("autoEntryResultDialog")
+        dialog.not_done = not report.get("success")
         dialog.setProperty("phoneDialog", True)
         dialog.setWindowFlags(Qt.Dialog | Qt.WindowStaysOnTopHint)
         dialog.setWindowTitle(str(report.get("title") or "開倉結果待確認"))
@@ -7694,10 +7896,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         selected_symbol=item.symbol if item is not None else None
         account_ids=request.get("account_ids")
         receipt=getattr(self,"_auto_entry_receipt",None)
-        try:
-            current_item=self._require_instruction()
-        except (AutomationError, ValueError):
-            current_item=None
+        # 「平掉場內／場外」 closes the order named in the request: account,
+        # order number, lots and an empty other side are read again before
+        # anything is pressed. The sheet's numbers of now do not matter to it
+        # (at a limit it gives none at all, and the side left open stayed
+        # open). 「補進」 is an entry and needs them unchanged.
+        current_item=item
+        if action=="reenter":
+            try:
+                current_item=self._require_instruction()
+            except (AutomationError, ValueError):
+                current_item=None
         if (item is None or not internal_platform or not external_platform
                 or not isinstance(account_ids,dict)
                 or not account_ids.get("internal")
@@ -7715,6 +7924,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 "請重新核對；本次未平倉或補進。"
             )
             return
+        if action=="close":
+            # As 「兩邊平倉」: one thing at a time (the window stays open). A
+            # 「填入」 pressed before, still waiting for the sheet or a price,
+            # would start by itself once this side is closed.
+            if not self.can_update():
+                QMessageBox.warning(
+                    receipt or self,"平倉",
+                    "目前正在執行其他操作，請等它完成後再按一次。這次沒有平倉。"
+                )
+                return
+            self._margin_wait_token=None
+            self._balance_reentry_pending=None
         if receipt is not None:
             receipt.close()
         title="異常後平倉" if action=="close" else "異常後補進"
@@ -7765,6 +7986,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         trade_entry=half_closed=None
         if action=="close":
             role=request["confirmed_role"]
+            fill_progress.begin("close",(role,))
             port.close_whole_side=self._close_confirmed_side
             closed=flow.run_single_leg_close_test(
                 item,internal_platform,external_platform,
@@ -7775,6 +7997,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 require_other_empty=True,
                 operation="user",
             )
+            fill_progress.notify("closed_"+role)
             half_closed=dict(profile=request["profile_name"],role=role,ticket=closed.ticket,
                              platforms=dict(internal=internal_platform,external=external_platform))
             title="已平倉並確認兩邊皆無持倉"
@@ -7787,6 +8010,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 "external" if request["confirmed_role"]=="internal"
                 else "internal"
             )
+            fill_progress.begin("enter",("internal","external"),sync=True,
+                                done=("entered_"+request["confirmed_role"],))
             internal,external=flow.run_single_leg_test(
                 item,internal_platform,external_platform,
                 request["profile_name"],request["sheet_url"],
@@ -7872,6 +8097,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _show_external_price_result(self, result: dict[str, str]) -> None:
         dialog = ThemedDialog(self)
+        dialog.not_done = True
         dialog.setWindowTitle("場外止盈止損")
         dialog.setProperty("phoneDialog", True)
         dialog.setProperty("noticeText", "場外手數不符，未開單。\n" + "\n".join(label+"："+result.get(key, "") for label,key in (("場內進場價","entry"),("場外止損價","sl"),("場外止盈價","tp"))))
@@ -8000,11 +8226,15 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if stop_counts and is_fill and self.emergency.event.is_set():
             self._say_reentry_stopped()
             return
+        if is_fill and account_step.refuses_entry(self, name):
+            return
         pause_live = pause_live or broker_operation  # platform operations always pause
-        if broker_operation and self._balance_warning_active():
+        # A close is never stopped by what stops an entry (as 「兩邊平倉」).
+        uses_values = broker_operation and name != "異常後平倉"
+        if uses_values and self._balance_warning_active():
             self._show_balance_warning()
             return
-        if broker_operation and getattr(self, "_trade_settings_busy", False):
+        if uses_values and getattr(self, "_trade_settings_busy", False):
             QMessageBox.warning(self, "正在更新設定", "設定讀回完成後，請再操作。")
             return
         # Only the side this task touches must be a real platform; the other
@@ -8197,6 +8427,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             finally:
                 if is_fill or name == "兩邊平倉":
                     self.emergency.release()     # entry / close over: stopping works again
+                    fill_progress.finish()
                 if self.emergency.event.is_set() and outcome == "completed":
                     outcome = "stopped"
                 with self._update_lock:
@@ -8265,6 +8496,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if context != self._trade_settings_context():
             return
         self._trade_settings = settings
+        account_step.follow_size(self)
         selector = self.stage_selector
         selector.blockSignals(True)
         selector.clear()
@@ -8329,7 +8561,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         # 固定場內止盈 / 最小交易日目標 override 來回打: never leave both on.
         turn_off_first = [c for c in ("E14", "B6") if rules.get(c)] if cell == "C2" and value else []
         also_off_c2 = cell in ("E14", "B6") and bool(value) and bool(rules.get("C2"))
-        if cell not in ("A4", PRODUCT_SETTING):
+        if cell not in ("A4", PRODUCT_SETTING, SIZE_SETTING):
             label, detail, off_detail = TRADE_RULES[cell]
             action = "啟用" if value else "關閉"
             title = "調整交易規則"
@@ -8550,7 +8782,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             cells = self.reader.read_a1_values(config, ["A6", "B2", "C6"])
         except Exception:
             return reason
-        return self._size_instead(reason, cells.get("B2"), cells.get("C6"), cells.get("A6"))
+        told = self._size_instead(reason, cells.get("B2"), cells.get("C6"), cells.get("A6"))
+        if told != reason:
+            return told
+        try:
+            limits = self.reader.read_a1_values(
+                {**config, "worksheet": "運算區", "_worksheet_name_override": True}, ["F7", "B9"])
+        except Exception:
+            return reason               # (not known: then it is today's, as the sheet says)
+        return reason + account_end_mark(
+            self._daily_end_kind(reason), cells.get("C6"), limits.get("F7"), limits.get("B9"))
 
     @staticmethod
     def _size_instead(reason: str, size, balance, pnl) -> str:
@@ -8803,6 +9044,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         if str(self.store.data["sheet"].get("spreadsheet_url", "")).strip()
                         # (a 方案 with no link yet was told to read again)
                         else f"{profile_name}：還沒貼試算表網址，暫停進場。請到「編輯 → 試算表設定」貼上網址。")
+            elif kind and account_step.waiting(self):
+                text = f"{profile_name}：試算表已重新讀取。{account_step.waiting(self)}，先鎖住不能進場。"
             elif kind:
                 title, body = self._daily_end_copy("", kind)
                 text = f"{profile_name}：試算表已重新讀取。{title}，{body}"
@@ -8853,6 +9096,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._send_after_close_summary()
         elif kind and not switching:
             def tell_day_end():
+                if account_step.waiting(self):
+                    return          # (said already: that is what the 方案 waits after)
                 if self._new_account_question_due():
                     # Worked out from the other account's 初始餘額: asked first.
                     self._new_account_pending["tell"] = (kind, tell_day_end)
@@ -8906,11 +9151,23 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._confirm_ruler_field(key, repaint=False)
         self._refresh_ruler()
 
+    def account_step_pressed(self, origin: str = "main") -> None:
+        """進下一階段／出金／改金額／換新帳號 (the key in 帳號進度)."""
+        if origin == "main":
+            self._side_last_origin = False
+        account_step.pressed(self, origin)
+
+    def _account_step_result(self, data) -> None:
+        account_step.result(self, data)
+
     def _refresh_ruler(self) -> None:
         """Read ONLY Enter-confirmed overrides; never trigger sheet IO."""
         if not hasattr(self, "account_ruler"):
             return
         self._refresh_balance_warning()
+        # Of the same 方案 and sheet only the balance moves to its new place.
+        self.account_ruler.scope = self._trade_settings_context()[:4]
+        self.account_ruler.reading = getattr(self, "_sheet_read_pending", False)
         item = self.instruction
         display = self._display_trade_values if self._balance_warning_active() else None
         if item is None and display is None:
@@ -8931,18 +9188,18 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             if self.ruler_sheet_values is None:
                 state, reason = None, self.ruler_sheet_status or "等待試算表兩個分頁的數值"
             else:
-                state, reason = calculate_ruler_from_sheet(
-                    self.ruler_sheet_values,
-                    balance=balance,
-                    daily_pnl=pnl,
-                )
+                state, reason = account_step.ruler_state(
+                    self, calculate_ruler_from_sheet, self.ruler_sheet_values, balance=balance, daily_pnl=pnl,
+                    drafts=bool(new_balance or new_pnl))
         except (ValueError, InvalidOperation, AutomationError):
             state, reason = None, "交易參數正在編輯，請輸入有效數字"
         self.account_ruler.counter_side = self._close_counter_side()
         self.account_ruler.set_state(state, reason)
-        if state is None:
+        if state is None or state.end:
             self.ruler_win_label.setText("再止盈幾單結束　—")
             self.ruler_loss_label.setText("再止損幾單結束　—")
+            self.ruler_win_label.setToolTip("")
+            self.ruler_loss_label.setToolTip("")
         else:
             self.ruler_win_label.setText(
                 self.account_ruler._segment_text(state.win_hint, win=True, side=self.account_ruler.counter_side)
@@ -9515,6 +9772,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
 
     def _launch_fill(self, roles: tuple[str, ...], *, sl_retried: bool = False) -> None:
         """Perform UI preflight before starting any broker-window clicks."""
+        if account_step.blocks_entry(self):
+            return
         if not self._entry_sl_ready():
             side = getattr(self, "_side_fill_active", False) is True
             if not sl_retried and self._prepare_sl_then(
@@ -10070,6 +10329,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 return
 
             def task() -> None:
+                begin_pair(self, False, False, (role,))
                 item = self._require_instruction()
                 recheck_products(self)
                 self.automation.fill(platforms[role], role, item)
@@ -11141,6 +11401,16 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 self._after_close_notice("目前持倉已結束", "自動讀取餘額失敗，請手動讀取並更新。", result=card)
                 return
             value = Decimal(result["value"]).quantize(Decimal("0.01"))
+            if account_step.left_alone(self, value):
+                # The payout left, or the firm reset the account: no result
+                # of the trade that closed before.
+                self._close_followup_owner = None
+                account_step.trade_is_over(self)
+                entry = self.parameter_inputs["internal_balance"]
+                if entry.text().strip() == "~":
+                    entry.clear()
+                account_step.balance_read(self, value, origin)
+                return
             before = getattr(self, "_balance_before_close", None)
             if before is not None and abs(Decimal(str(before)) - value) < Decimal("0.01"):
                 left = getattr(self, "_same_balance_retries", 0)
@@ -11190,9 +11460,17 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             QMessageBox.warning(self, "讀取場內餘額", self._balance_read_message)
             return
         value = Decimal(result["value"]).quantize(Decimal("0.01"))
+        if origin in ("main", "side", "phone", "sync") and account_step.balance_read(self, value, origin):
+            return
         before_start, account_changed = self._day_start_record(), False
         if origin in ("main", "side", "phone", "sync"):
-            account_changed = self._use_known_day_start()
+            # (換新帳號 just put the size there; 「known」 would be the same
+            # login before the firm started it anew)
+            account_changed = not account_step.start_is_size(self) and self._use_known_day_start()
+            if (not account_changed and self._day_start_of_other() and account_step.start_is_size(self)
+                    and before_start[0] == value):
+                # 換新帳號: it starts at its size, as it was written.
+                self._record_day_start(self.profiles.active_name, value)
             stood = self._sheet_internal_balance()
             self._maybe_record_day_start(value, fill_pnl=False, notify=False)
             if self._sheet_internal_balance() != stood:
@@ -11506,7 +11784,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if self._ask_new_account_day_start(value, self._day_start_record()[0]):
             self._set_new_account_start(pending["key"], value)
             return
-        text = ("今日盈虧目前還是用前一個帳號的初始餘額算的。\n"
+        text = (("今日盈虧目前是用帳號規模當初始餘額算的。\n" if account_step.start_is_size(self)
+                 else "今日盈虧目前還是用前一個帳號的初始餘額算的。\n") +
                 "請到設定把「今天初始餘額」改成這個帳號今天開始時的餘額，再重新讀取。")
         self.log(text.replace("\n", ""))
         self._flash_with_phone(text, 6000)
@@ -11541,7 +11820,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         box.setProperty("phoneDialog", True)
         box.setIcon(QMessageBox.Question)
         box.setText(f"場內換成另一個帳號了，目前場內餘額：{value:,.2f}\n"
-                    f"今天的初始餘額 {before:,.2f} 是前一個帳號的。\n"
+                    + (f"今天的初始餘額 {before:,.2f} 是帳號規模。\n" if account_step.start_is_size(self)
+                       else f"今天的初始餘額 {before:,.2f} 是前一個帳號的。\n") +
                     "這個帳號今天平倉過了嗎？")
         traded = box.addButton("平倉過了，我自己設定初始餘額", QMessageBox.RejectRole)
         fresh = box.addButton(f"還沒，以 {value:,.2f} 為起點，今日盈虧 0.00", QMessageBox.AcceptRole)
@@ -12012,6 +12292,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         self._close_half_pushed, self._close_press_at = set(), time.monotonic()
         self._close_both_phone = phone
         self._close_both_rest = rest
+        fill_progress.begin("close", {entry[0] for entry in plan})
         scopes = {(entry[1].rsplit("｜", 1)[0] if "｜" in entry[1] else self.profiles.active_name,
                    entry[0], entry[2]) for entry in plan}
         self._close_both_target_tickets = {
@@ -12071,7 +12352,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self.signals.operation_hint_text.emit(
                 f"{side} 還沒平，" + ("先等它平掉" if waiting else "正在再試") + "｜完成前不能停止")
             self.signals.close_half.emit(line)
-        done = {}                               # label -> result text
+            if not waiting:
+                fill_progress.notify("late_" + entry[0])
+        done = fill_progress.ClosedSides([entry[1] for entry in plan])     # label -> result text
         sides = close_sides(plan, account, aliases)
         for group in close_groups(plan, account, aliases):
             try:
@@ -12400,6 +12683,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             raise AutomationError("下一筆預期 SL 尚未準備完成，請先讀取並確認交易數值。")
         role, platform = request["role"], request["platform"]
         side = "場內" if role == "internal" else "場外"
+        begin_pair(self, True, False, (role,))
         item = self._require_instruction()
         journal = AutoEntryJournal(APP_DIR / "demo_auto_entry_journal.json")
         port = DemoUiBrokerPort(self.automation, self.log)
@@ -12862,6 +13146,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         refreshed_confirmation=None,
     ) -> None:
         """Fill both sides first; start guarded entry only after readback."""
+        begin_pair(self, auto_entry_requested, sync_sl_tp)
         if not self._entry_sl_ready():
             raise AutomationError("下一筆 SL 尚未準備完成，未填寫或送單。")
         item = self._require_instruction()
@@ -14406,6 +14691,12 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                         ).get(role, "")
                         if previous_account:
                             raise AutomationError("無法確認新視窗帳號，原綁定已保留。")
+                        if account_step.number_wanted(self, role):
+                            raise AutomationError(
+                                "還沒讀到新帳號的號碼，場內先不綁定，避免單子送進舊帳號。"
+                                "cTrader 還沒登入的話，請登入新帳號後再綁定一次；"
+                                "已經登入就把 cTrader 放到最大，再綁定一次。"
+                                "還是讀不到，就按「校準 cTrader」設定「帳號數字位置」。")
                         account_message = ("；還沒讀到帳號號碼：cTrader 還沒登入的話，請登入後再綁定一次；"
                                            "已經登入就把 cTrader 放到最大，再綁定一次")
                     launch, launch_note = self._launch_for_binding(
@@ -14542,6 +14833,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         QApplication.alert(dialog, 4000)
         if result.get("ok"):
             self._refresh_calibration_badges()
+            account_step.bound(self, str(result.get("role")))
 
     def _sheet_source(self) -> tuple:
         """Where the trade values are read from: another value here means
@@ -14559,25 +14851,28 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             self._refresh_calibration_badges()
             self.log("設定已儲存。")
             if self._sheet_source() != source:
-                # The numbers on screen were read from the sheet that was set
-                # before: 填入 would have used them (2026-12-25). Gone at once,
-                # whether or not the new read can start now.
-                self.instruction = None
-                self._fill_waiting_for_sheet = None
-                # ... and off the screen too: when the new sheet cannot be
-                # read, the old sheet's lots and stops stayed there.
-                self.sheet_instruction = None
-                self._display_trade_values = None
-                for entry in self.parameter_inputs.values():
-                    entry.clear()
-                    entry.setPlaceholderText("")
-                for label in self.data_labels.values():
-                    label.setText("-")
-                self.log("試算表設定已變更，重新讀取試算表。")
-                self.read_sheet()
+                self._sheet_source_changed()
             elif getattr(dialog, "read_after_save", False) is True:
                 # The guide says so: the sheet may just have been shared.
                 self.read_sheet()
+
+    def _sheet_source_changed(self) -> None:
+        # The numbers on screen were read from the sheet that was set
+        # before: 填入 would have used them (2026-12-25). Gone at once,
+        # whether or not the new read can start now.
+        self.instruction = None
+        self._fill_waiting_for_sheet = None
+        # ... and off the screen too: when the new sheet cannot be
+        # read, the old sheet's lots and stops stayed there.
+        self.sheet_instruction = None
+        self._display_trade_values = None
+        for entry in self.parameter_inputs.values():
+            entry.clear()
+            entry.setPlaceholderText("")
+        for label in self.data_labels.values():
+            label.setText("-")
+        self.log("試算表設定已變更，重新讀取試算表。")
+        self.read_sheet()
 
     def _show_sheet_title(self, value) -> None:
         name, title = value
@@ -14904,6 +15199,9 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
             row, old, pnl = self._profile_sheet_cash(sheet)
             if old is not None and abs(Decimal(str(old)) - value) < Decimal("0.01"):
                 return False, pnl, old
+            waits = account_step.left_alone(self, value, config)
+            if waits:
+                return waits, pnl, old          # settled once it is switched to
             values, after = {"internal_balance": format(value, "f")}, None
             if name in self.profiles.names():
                 if self._manual_cash_today(name):
@@ -14997,6 +15295,10 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                 lines.append(f"{name}：{value}（選好今天的初始餘額後，才會更新試算表）")
             elif kind == "same":
                 lines.append(f"{name}：{value}（跟試算表一樣）")
+            elif kind == "payout":
+                lines.append(f"{name}：{value}（等待出金：切到這個方案再確認）")
+            elif kind == "reset":
+                lines.append(f"{name}：{value}（等待帳號重設：切到這個方案就會重新開始）")
             elif kind == "test":
                 lines.append(f"{name}：{value}（測試方案，不寫回）")
             elif kind == "closing":
@@ -15205,7 +15507,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         clear, differ = [], []
         for item in results:
             name = item["profile"]
-            if item.get("kind") in ("test", "closing", "manual", "error"):
+            if item.get("kind") in ("test", "closing", "manual", "error", "payout", "reset"):
                 # (error: the sheet's balance of before is not known - the one
                 # read now was taken as the start, a loss since was gone)
                 continue
@@ -15219,6 +15521,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
                     continue
                 if active and self._cash_reference_values() == (None, None):
                     continue                    # its sheet is not read (yet): the check after that asks
+                if active and account_step.left_alone(self, Decimal(item["value"])):
+                    continue                    # (its own check settles the payout / the reset)
                 changed = self._pnl_is_todays(name, self._profile_config(name))
             except Exception:
                 continue                        # 方案 cannot be loaded: do not ask
@@ -15831,6 +16135,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
     def _save_bound_account(self, platform: str, role: str, account_number: str) -> None:
         platform_config = self.store.data["platforms"][platform]
         platform_config.setdefault("account_number", {})[role] = account_number
+        if role == "internal":
+            self.store.data["ui"].pop("new_number_wanted", None)
         self.store.save()
         self.profiles.save_profile(self.profiles.active_name, self.store.data)
     def switch_profile(self, name: str) -> None:
@@ -16547,6 +16853,8 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         if self._fill_waiting_for_sheet and "balance_reentry" in self._fill_waiting_for_sheet:
             self._fill_waiting_for_sheet = None
         QApplication.instance().removeEventFilter(self)
+        fill_progress.remove_listener(self._tell_pair_step)
+        self.operation_ending.hide()
         inventory = getattr(self, '_close_inventory', None)
         if inventory is not None:
             inventory.stop()

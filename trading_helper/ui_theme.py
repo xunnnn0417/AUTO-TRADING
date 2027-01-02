@@ -10,6 +10,8 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QProxyStyle, QStyle
 
+from . import motion
+
 
 ICON_PATHS: dict[str, str] = {
     "home": '<path d="m3 10 9-7 9 7v10H3Z"/><path d="M9 20v-7h6v7"/>',
@@ -50,6 +52,52 @@ ICON_PATHS: dict[str, str] = {
 class CheckmarkOnlyIndicatorStyle(QProxyStyle):
     """Draw a transparent checkbox with an outline and a separate checkmark."""
 
+    def __init__(self):
+        super().__init__()
+        self._clicked = False       # the user's own click is drawn stroke by stroke
+        self._painted = None        # the state last seen on screen
+        self._run = None
+        self._at = 1.0
+
+    def follow(self, box) -> None:
+        """box: the parent of this style."""
+        box.pressed.connect(self._box_pressed)
+        box.released.connect(self._box_released)
+
+    def _box_pressed(self) -> None:
+        self._clicked = True
+
+    def _box_released(self) -> None:
+        # Let go beside it, or already painted (a question was asked first).
+        self._clicked = self.parent().isChecked() != self._painted
+
+    def _stroke(self, checked: bool) -> float:
+        """How far the tick (or its going away) is: 1 = there, nothing moves."""
+        if self._painted is not None and checked != self._painted:
+            self._end_stroke()
+            if self._clicked and motion.can_play(self.parent()):
+                self._at = 0.0
+                self._run = motion.start(
+                    self, motion.TICK_MS if checked else motion.UNTICK_MS, self._stroke_step,
+                    curve=motion.TICK if checked else None, done=self._end_stroke)
+            self._clicked = False
+        self._painted = checked
+        return self._at
+
+    def _stroke_step(self, value: float) -> None:
+        if not self.parent().isVisible():
+            self._end_stroke()
+            return
+        self._at = value
+        self.parent().update()
+
+    def _end_stroke(self) -> None:
+        run, self._run, self._at = self._run, None, 1.0
+        if run is not None:
+            run.stop()
+            run.deleteLater()
+            self.parent().update()
+
     def drawPrimitive(self, element, option, painter, widget=None):
         if element != QStyle.PrimitiveElement.PE_IndicatorCheckBox:
             return super().drawPrimitive(element, option, painter, widget)
@@ -74,7 +122,10 @@ class CheckmarkOnlyIndicatorStyle(QProxyStyle):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRoundedRect(rect, 2.5, 2.5)
 
-        if checked:
+        at = self._stroke(checked) if self.parent() is not None else 1.0
+        if checked or at < 1.0:
+            if not checked:
+                check_color.setAlphaF(check_color.alphaF() * (1.0 - at))
             painter.setPen(QPen(
                 check_color, 1.6, Qt.PenStyle.SolidLine,
                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin,
@@ -83,7 +134,15 @@ class CheckmarkOnlyIndicatorStyle(QProxyStyle):
             check.moveTo(rect.left() + 2.0, rect.center().y())
             check.lineTo(rect.left() + 4.2, rect.bottom() - 2.1)
             check.lineTo(rect.right() - 1.8, rect.top() + 2.1)
-            painter.drawPath(check)
+            if checked and at < 1.0:
+                corner, tip = check.elementAt(1), check.pointAtPercent(at)
+                part = QPainterPath(check.pointAtPercent(0))
+                if tip.x() > corner.x:
+                    part.lineTo(corner.x, corner.y)
+                part.lineTo(tip)
+                check = part
+            if at > 0.0 or not checked:
+                painter.drawPath(check)
         painter.restore()
 
 
@@ -91,6 +150,7 @@ def install_checkmark_only_indicator(widget) -> None:
     """Apply the check-only painting to one checkbox without changing state."""
     style = CheckmarkOnlyIndicatorStyle()
     style.setParent(widget)
+    style.follow(widget)
     widget.setStyle(style)
     widget._checkmark_only_indicator_style = style
     widget.setProperty("checkmarkOnlyIndicator", True)

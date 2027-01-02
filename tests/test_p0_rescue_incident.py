@@ -212,7 +212,7 @@ class IncidentDialogTest(unittest.TestCase):
             external_platform=SimpleNamespace(currentText=lambda:"MT5"),
             test_asset_checkboxes={},test_scenario_checkboxes={},
             _auto_entry_receipt=SimpleNamespace(close=MagicMock()),
-            _start=MagicMock(),
+            _start=MagicMock(),can_update=lambda:True,
         )
         request={
             "item":item,"profile_name":"exam","sheet_url":"sheet",

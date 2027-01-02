@@ -24,7 +24,7 @@ class FakePreferencesReader:
     def _open_gspread_worksheet(self,config):return self.ws
     def _run_gspread(self,operation):return operation()
     def metadata(self,params):
-        assert params['ranges']==["'計算區'!"+c for c in ("A4","C2","B6","E14","D2")]
+        assert params['ranges']==["'計算區'!"+c for c in ("A4","C2","B6","E14","D2","B2")]
         blocks=[]
         for ref,(row,col) in {"A4":(3,0),"C2":(1,2),"B6":(5,1),"E14":(13,4)}.items():
             rule=({"type":"ONE_OF_RANGE","values":[{"userEnteredValue":"='階段來源'!$E$1:$E$3"}]}

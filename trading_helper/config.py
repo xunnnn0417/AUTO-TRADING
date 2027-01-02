@@ -438,6 +438,10 @@ class ProfileStore:
         # 隨機 TP/SL 點數: ticked for a new scheme, but its range is never
         # copied - the scheme confirms its own (until then filling asks).
         fresh["ui"]["random_tpsl"] = {"enabled": True}
+        # A payout (or a reset) the other scheme waits for is its own.
+        fresh["ui"].pop("payout", None)
+        fresh["ui"].pop("account_reset", None)
+        fresh["ui"].pop("new_number_wanted", None)
         # Even if created by duplicating another scheme, defaults start
         # from native cTrader input until this scheme explicitly opts in.
         set_ctrader_mode_for_profile(fresh, name, "native")
