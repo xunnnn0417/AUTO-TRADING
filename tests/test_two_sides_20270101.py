@@ -13,8 +13,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QImage
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from tests import test_close_together_20261222 as together
@@ -342,7 +341,7 @@ class WindowTests(unittest.TestCase):
         self.w.internal_platform.setCurrentText("cTrader")
         self.w.external_platform.setCurrentText("MT5")
 
-    def run_task(self, name, *told, kind="enter", roles=BOTH, fails=False, **options):
+    def run_task(self, name, *told, kind="enter", roles=BOTH, fails=False, over_first=False, **options):
         w, words = self.w, []
 
         def task():
@@ -352,10 +351,27 @@ class WindowTests(unittest.TestCase):
                 words.append(steps.pair()["say"])
             if fails:
                 raise gui.AutomationError("offline failure")
+        before = set(threading.enumerate())
         w._start(name, task)
+        workers = set(threading.enumerate()) - before
+        if over_first:
+            for worker in workers:
+                worker.join(6)
+        # Only a worker that has ended has told everything.
+        self.assertTrue(pump(lambda: not any(worker.is_alive() for worker in workers), 6))
         self.assertTrue(pump(lambda: not w._active_tasks and w.operation_hint.isHidden(), 6))
-        pump(lambda: False, .05)    # (over at once here: what it told last is still on its way)
+        app.processEvents()
         return words
+
+    def test_over_before_the_window_saw_it_begin_it_is_still_heard_and_shown(self):
+        """(the window took this one away as the one before)"""
+        self.run_task("填入兩邊", "entered_internal", "entered_external", over_first=True)
+        self.assertEqual(self.heard, ["internal", "external"])
+        self.assertEqual(self.w.operation_ending.text(), "兩邊都進了")
+        self.assertTrue(self.w.operation_ending.isVisible())
+        self.run_task("填入兩邊", "committed", "entered_external", fails=True, over_first=True)
+        self.assertEqual(self.heard, ["internal", "external", "external", "fail"])
+        self.assertEqual(self.w.operation_ending.text(), "場外進了，場內沒有確認到")
 
     def test_the_end_stays_a_moment_on_its_own_strip(self):
         self.run_task("填入兩邊", "form_internal", "form_external", "committed", "entered_internal", "entered_external")
@@ -517,14 +533,17 @@ class SoundTests(unittest.TestCase):
 
     def test_nobody_waits_for_it_and_too_late_is_dropped(self):
         sounds.configure("木琴", 45)
-        began = time.monotonic()
-        sounds.play("tp")
-        self.assertLess(time.monotonic() - began, .1)
-        self.names(1)
+        go_on, heard = threading.Event(), sounds._out
+        with patch.object(sounds, "_out", lambda path: (go_on.wait(10), heard(path))):
+            sounds.play("tp")
+            sounds.play("sl")
+            self.assertEqual(self.out, [])          # back already, the first one is not over yet
+            go_on.set()
+            self.assertEqual(self.names(2), ["tp", "sl"])
         with sounds._LOCK:
-            sounds._NOTES.put(("sl", "木琴", 45, time.monotonic() - 10))
+            sounds._NOTES.put(("fail", "木琴", 45, time.monotonic() - 10))
         sounds.play("internal")
-        self.assertEqual(self.names(2), ["tp", "internal"])
+        self.assertEqual(self.names(3), ["tp", "sl", "internal"])
 
     def test_a_sound_that_fails_is_written_down_and_the_next_one_plays(self):
         sounds.configure("木琴", 45)
@@ -753,7 +772,8 @@ class StartPictureTests(unittest.TestCase):
         self.assertTrue(window.closed)
         self.assertIsNot(window.thread, threading.main_thread())
         self.assertEqual(window.lights[0], 1.0)                 # clear from the first moment
-        self.assertLess(window.lights[-1], .3)
+        self.assertLess(window.lights[-1], 1)                   # fades (how far: as many pictures as fit in)
+        self.assertEqual(window.lights, sorted(window.lights, reverse=True))
 
     def test_the_line_only_ever_goes_forward(self):
         picture = start_picture.StartPicture((0, 0, 1920, 1080), 1)

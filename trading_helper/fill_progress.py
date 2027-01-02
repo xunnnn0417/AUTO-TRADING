@@ -116,10 +116,12 @@ def finish(stopped: bool = False) -> None:
     _tell("over")
 
 
-def put_away() -> None:
-    """Another operation starts: the end of the one before is no longer shown."""
+def put_away(seen: int | None = None) -> None:
+    """Another operation starts: the end of the one before is no longer shown.
+    seen: the last one the window knows. A newer one is this very operation,
+    over before the window came to it: that one stays."""
     with _LOCK:
-        if _PAIR[0] is not None and _PAIR[0]["over"]:
+        if _PAIR[0] is not None and _PAIR[0]["over"] and (seen is None or _PAIR[0]["id"] <= seen):
             _PAIR[0] = None
 
 

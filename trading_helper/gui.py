@@ -2312,7 +2312,7 @@ class TradingHelperApp(CloseLifecycleMixin, FramelessNativeMixin, QMainWindow):
         screen = self.screen()
         self._operation_screen = screen
         self.operation_ending.hide()
-        fill_progress.put_away()
+        fill_progress.put_away(self._pair_heard[0])
         self.hide()
         if screen is not None:
             area = screen.availableGeometry()
