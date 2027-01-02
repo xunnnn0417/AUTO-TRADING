@@ -1,5 +1,6 @@
 """A window that stays frozen: where in Windows it is stuck is written down."""
 import ctypes
+import sys
 import tempfile
 import threading
 import time
@@ -74,7 +75,7 @@ class WhereItIsStuckTests(unittest.TestCase):
         self.assertEqual(ended, [True])
         self.assertIn("DelayExecution", text)
         self.assertRegex(text, r"blocked for [01]\.\d s")
-        self.assertIn("python312.dll", text)
+        self.assertIn("python%d%d.dll" % sys.version_info[:2], text)
         self.assertIn("RtlUserThreadStart", text)            # walked all the way to the start
         self.assertNotIn("could not be read", text)
 
